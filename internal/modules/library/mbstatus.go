@@ -28,19 +28,22 @@ const (
 )
 
 const (
-	// mbFresh is how long one probe answers for. Every page load and
-	// reconnect checks the Status parts, and MusicBrainz allows one
-	// request a second.
+	// mbFresh is how long a healthy probe answers for. Every page load and
+	// reconnect checks Status, and MusicBrainz allows one request a second.
 	mbFresh = 30 * time.Second
-	// mbTimeout covers the wait for the limiter as well as the call.
+	// mbFailedFresh is how long a failed probe answers for; after ten seconds,
+	// the next Status request probes MusicBrainz again.
+	mbFailedFresh = 10 * time.Second
+	// mbTimeout covers the wait for the limiter, the call and Ping retries.
 	mbTimeout = 10 * time.Second
 )
 
 // mbProbe keeps the last probe. Callers that come during one wait for it
 // instead of asking again.
 type mbProbe struct {
-	mu   sync.Mutex
-	last MusicBrainzJSON
+	mu      sync.Mutex
+	last    MusicBrainzJSON
+	timeout time.Duration // overrides mbTimeout in tests
 }
 
 // getMusicBrainz asks MusicBrainz now, or gives the last probe while it is
@@ -54,11 +57,19 @@ func (m *Module) pingMB(ctx context.Context) MusicBrainzJSON {
 	p := &m.mb
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.last.CheckedAt.IsZero() && time.Since(p.last.CheckedAt) < mbFresh {
+	fresh := mbFresh
+	if !p.last.OK {
+		fresh = mbFailedFresh
+	}
+	if !p.last.CheckedAt.IsZero() && time.Since(p.last.CheckedAt) < fresh {
 		return p.last
 	}
 	// The probe goes on after its caller leaves, since others may wait on it.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mbTimeout)
+	timeout := mbTimeout
+	if p.timeout > 0 {
+		timeout = p.timeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	took, err := m.MB.Ping(ctx)
 	out := MusicBrainzJSON{OK: err == nil, LatencyMS: took.Milliseconds(), CheckedAt: time.Now().UTC()}

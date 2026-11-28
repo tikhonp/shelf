@@ -28,7 +28,8 @@ const row = (over: Partial<LibraryAlbum> = {}): LibraryAlbum => ({
 })
 const detail = (over: Partial<LibraryAlbumDetail> = {}): LibraryAlbumDetail => ({ ...row(), tracks: [track(1), track(2)], stale: false, ...over })
 const suggestions = {
-  anchor: null, tracks: [], covers: [], notes: [{ field: 'genre', message: 'Navidrome shows the first genre.' }], unavailable: [{ source: 'MusicBrainz', message: 'down' }],
+  anchor: null, tracks: [], covers: [], notes: [{ field: 'genre', message: 'Navidrome shows the first genre.' }],
+  unavailable: [{ source: 'MusicBrainz', message: "MusicBrainz doesn't answer, so its suggestions are missing." }],
   album: [{ field: 'genre', values: ['Folk'], source: 'Qobuz', sources: ['Qobuz'], confidence: 71 }],
 }
 const routes = (over: Record<string, unknown> = {}) => ({
@@ -226,6 +227,23 @@ test('a suggestion, a note and a silent service all show, and pressing one adds 
   expect(w.text()).toContain('Navidrome shows the first genre.')
   await w.find('.sug').trigger('click')
   expect(w.find('.lib-save').text()).toContain('1 CHANGE')
+  w.unmount()
+})
+
+test('unavailable services show busy and catalog reasons directly', async () => {
+  const unavailable = {
+    ...suggestions,
+    unavailable: [
+      { source: 'MusicBrainz', message: 'MusicBrainz is busy, so its suggestions are missing.' },
+      { source: 'Cover Art Archive', message: 'The Cover Art Archive is busy.' },
+      { source: 'Catalog', message: 'Catalog: token expired' },
+    ],
+  }
+  const { w } = await at('/library/7', { '/api/library/albums/7/suggestions': unavailable })
+  expect(w.text()).toContain('MusicBrainz is busy, so its suggestions are missing.')
+  expect(w.text()).toContain('The Cover Art Archive is busy.')
+  expect(w.text()).toContain('Catalog: token expired')
+  expect(w.text()).not.toContain("MusicBrainz doesn't answer")
   w.unmount()
 })
 

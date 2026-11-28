@@ -37,6 +37,8 @@ type services struct {
 	queries  []string
 	mbCalls  atomic.Int32
 	down     bool
+	busy     bool
+	busyPath string
 	lyricsOn bool
 }
 
@@ -46,10 +48,14 @@ func (s *services) handle(w http.ResponseWriter, r *http.Request) {
 	if q := r.URL.Query().Get("query"); q != "" {
 		s.queries = append(s.queries, q)
 	}
-	down := s.down
+	down, busy, busyPath := s.down, s.busy, s.busyPath
 	s.mu.Unlock()
 	if down {
 		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if busy || busyPath != "" && strings.HasPrefix(r.URL.Path, busyPath) {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	send := func(name string) {
@@ -159,7 +165,7 @@ func suggestRig(t *testing.T) (*rig, *services, *catalog) {
 	t.Cleanup(sv.srv.Close)
 	cache := lookups{db: r.m.store.db, now: time.Now}
 	r.m.MB = musicbrainz.New("test", cache)
-	r.m.MB.Base, r.m.MB.CoverBase, r.m.MB.Limit, r.m.MB.Retry = sv.srv.URL+"/ws/2", sv.srv.URL+"/caa", musicbrainz.NewLimiter(0), nil
+	r.m.MB.Base, r.m.MB.CoverBase, r.m.MB.Limit, r.m.MB.Retry, r.m.MB.CoverRetry = sv.srv.URL+"/ws/2", sv.srv.URL+"/caa", musicbrainz.NewLimiter(0), nil, nil
 	r.m.Lyrics = lrclib.New("test", cache)
 	r.m.Lyrics.Base = sv.srv.URL + "/lrclib"
 	cat := &catalog{album: blueItem()}
@@ -567,7 +573,7 @@ func TestSuggestionsWhenServicesFail(t *testing.T) {
 	for _, u := range s.Unavailable {
 		got[u.Source] = u.Message
 	}
-	if got[srcMB] == "" || got["Catalog"] != "Catalog: token expired" || len(got) != 2 {
+	if got[srcMB] != "MusicBrainz doesn't answer, so its suggestions are missing." || got["Catalog"] != "Catalog: token expired" || len(got) != 2 {
 		t.Fatalf("unavailable %+v", s.Unavailable)
 	}
 	if s.Anchor != nil || len(s.Covers) != 0 {
@@ -577,6 +583,33 @@ func TestSuggestionsWhenServicesFail(t *testing.T) {
 	var n int
 	if err := r.m.store.db.R.Get(&n, `SELECT count(*) FROM library_lookups`); err != nil || n != 0 {
 		t.Fatalf("%d lookups stored, %v", n, err)
+	}
+	// A 503 after retries reports MusicBrainz as busy instead of not answering.
+	sv.mu.Lock()
+	sv.down, sv.busy = false, true
+	sv.mu.Unlock()
+	s = r.suggest(id, "")
+	got = map[string]string{}
+	for _, u := range s.Unavailable {
+		got[u.Source] = u.Message
+	}
+	if got[srcMB] != "MusicBrainz is busy, so its suggestions are missing." {
+		t.Fatalf("busy unavailable %+v", s.Unavailable)
+	}
+	// Cover Art Archive overload keeps the MusicBrainz anchor and tag suggestions.
+	sv.mu.Lock()
+	sv.busy, sv.busyPath = false, "/caa/"
+	sv.mu.Unlock()
+	s = r.suggest(id, "")
+	if s.Anchor == nil || !s.Anchor.Matched || len(s.Album) == 0 || len(s.Covers) != 0 {
+		t.Fatalf("anchor %+v, album %d, covers %+v", s.Anchor, len(s.Album), s.Covers)
+	}
+	got = map[string]string{}
+	for _, u := range s.Unavailable {
+		got[u.Source] = u.Message
+	}
+	if got[srcCAA] != "The Cover Art Archive is busy." || got[srcMB] != "" {
+		t.Fatalf("caa busy unavailable %+v", s.Unavailable)
 	}
 }
 

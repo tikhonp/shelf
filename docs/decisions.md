@@ -205,6 +205,7 @@ The design's own decisions are in [ui/design/README.md](ui/design/README.md): th
 | MusicBrainz tests use answers written by hand in the API's shape, with made-up IDs, checked once against real answers. | MusicBrainz answered "busy" while the tests were written, and made-up IDs can't be mistaken for real data. |
 | The ISRC way uses a recording search by `isrc:`, not the ISRC lookup. | The lookup's JSON leaves out releases, even with `inc=releases`. |
 | Suggestions don't use `SHELF_PROXY_URL`. | MusicBrainz, the Cover Art Archive and LRCLIB need no account and serve every country. |
+| MusicBrainz 503 retries wait at least `Retry-After` (up to 6 seconds) plus jitter on base pauses of 1, 1.2, 2.7 and 4.7 seconds, while Cover Art Archive retries twice after 1 and 2 seconds. `Ping` retries a 503 twice after 1 and 1.2 seconds, and the Status probe caches failures for 10 seconds instead of 30. | MusicBrainz's global `ws/2` rate limit resets every 2 seconds. Fixed 2- and 4-second retries landed back in the exhausted end of each window, and a zero-retry `Ping` kept Status amber for 30 seconds during normal global traffic. Separate archive retries limit how long Cover Art Archive overload delays tag suggestions. |
 
 ## Deployment
 

@@ -134,3 +134,21 @@ func TestFailedFingerprintStoresNothing(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestAudioReportsMusicBrainzErrorWhenCandidateLookupFails(t *testing.T) {
+	r, sv, _ := printRig(t, blueID)
+	id := r.blueAlbum(map[string][]string{"ALBUM": {"Nothing Like It"}}, map[string][]string{"ALBUM": {"Nothing Like It"}})
+	r.suggest(id, "")
+	r.startJobs()
+	r.drain()
+	// Text search returns empty, and the cached AcoustID candidate's release
+	// lookup fails with 503.
+	sv.mu.Lock()
+	sv.busyPath = "/ws/2/release/" + blueID
+	sv.mu.Unlock()
+	got := r.suggest(id, "")
+	if got.Anchor != nil || len(got.Unavailable) != 1 || got.Unavailable[0].Source != srcMB ||
+		got.Unavailable[0].Message != "MusicBrainz is busy, so its suggestions are missing." {
+		t.Fatalf("unavailable %+v, anchor %+v", got.Unavailable, got.Anchor)
+	}
+}

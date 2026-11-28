@@ -100,7 +100,11 @@ func (m *Module) mbSuggestions(ctx context.Context, s *subject, staged string, c
 	a, err := m.findAnchor(ctx, s, staged)
 	if err != nil {
 		m.log.Warn("library: MusicBrainz", "album", s.row.ID, "error", err)
-		col.fail(srcMB, "MusicBrainz doesn't answer, so its suggestions are missing.")
+		msg := "MusicBrainz doesn't answer, so its suggestions are missing."
+		if errors.Is(err, musicbrainz.ErrBusy) {
+			msg = "MusicBrainz is busy, so its suggestions are missing."
+		}
+		col.fail(srcMB, msg)
 	}
 	if a == nil {
 		return
@@ -118,7 +122,11 @@ func (m *Module) mbSuggestions(ctx context.Context, s *subject, staged string, c
 		m.offerCover(ctx, col, cover.Image, cover.Preview, srcCAA, a.P*a.fit, a.ID)
 	case !errors.Is(err, musicbrainz.ErrNotFound):
 		m.log.Warn("library: Cover Art Archive", "release", a.ID, "error", err)
-		col.fail(srcCAA, "The Cover Art Archive doesn't answer.")
+		msg := "The Cover Art Archive doesn't answer."
+		if errors.Is(err, musicbrainz.ErrBusy) {
+			msg = "The Cover Art Archive is busy."
+		}
+		col.fail(srcCAA, msg)
 	}
 }
 
@@ -200,7 +208,13 @@ func (m *Module) findAnchor(ctx context.Context, s *subject, staged string) (*an
 	}
 	// Audio is the last resort, and only once the text lookups have really
 	// found nothing.
-	return try(byPrint, m.printed(ctx, s)), nil
+	if a := try(byPrint, m.printed(ctx, s)); a != nil {
+		return a, nil
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return nil, nil
 }
 
 // byISRC asks for the releases of a few of the album's codes and tries

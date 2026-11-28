@@ -229,10 +229,10 @@ Every MusicBrainz suggestion comes from one release, the anchor. Accepting field
 
 ### Lookups
 
-- **MusicBrainz** answers one request a second from each client. One limiter in shelf holds every call to that, and a bulk caller lets the editor's calls go first. After a 503, shelf asks again 2 and then 4 seconds later. Every call names shelf, its version and `SHELF_PUBLIC_URL` in the User-Agent, as MusicBrainz asks.
+- **MusicBrainz** answers one request a second from each client. One limiter in shelf holds every call to that, and a bulk caller lets the editor's calls go first. After a 503, shelf waits at least the response's `Retry-After` (up to 6 seconds) and retries up to four times with jittered pauses of 1, 1.2, 2.7 and 4.7 seconds, varying the delay so retries can land in the next open 2-second global window. Cover Art Archive calls retry a 503 up to twice after 1 and 2 seconds. Every call names shelf, its version and `SHELF_PUBLIC_URL` in the User-Agent, as MusicBrainz asks.
 - **Cache.** shelf stores answers from MusicBrainz, the Cover Art Archive and LRCLIB in `library_lookups` by request. A found answer serves for 30 days and a "not found" for a day. shelf stores no other answer. The `library.retention` job removes old answers and old offers.
 - **Time.** An album's lookups stop after 40 seconds, and shelf lists a service still busy then as not answering.
-- **Status.** `GET /api/library/musicbrainz` looks up Various Artists without the cache, waits for the limiter like the editor, and doesn't retry. Its answer serves every caller for 30 seconds, since each page load checks Status. When MusicBrainz is busy, answers with errors or doesn't answer, the Library part on Status turns its lamp amber and says that editing and saving still work.
+- **Status.** `GET /api/library/musicbrainz` looks up Various Artists without the cache, waits for the limiter like the editor, and retries a 503 up to twice after jittered pauses of 1 and 1.2 seconds (or longer when `Retry-After` asks, up to 6 seconds). A healthy answer serves every caller for 30 seconds and a failed one for 10 seconds, since each page load checks Status. When MusicBrainz is busy, answers with errors or doesn't answer, the Library part on Status turns its lamp amber and says that editing and saving still work.
 
 ## The editor
 
@@ -492,10 +492,10 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | A proposal for a field no file holds, such as Album artists, gets an All fields row for its tape; a staged field gets one too; a held field never gets two | `web/src/lib/tags.test.ts` |
 | ReplayGain in FLAC and M4A, audio not decoded twice, a file ffmpeg can't read | `TestRunWritesReplayGain`, `TestRunMeasureFailureSkipsTheAlbum` |
 | Gates, pooled blocks against one decode, no signal, a stopped decode, tag formats | `loudness`: `TestIntegratedGates`, `TestPoolMatchesOneDecode`, `TestParseKeepsThePeakAndSkipsNoSignal`, `TestAnalyzeStopsWithItsContext`, `TestFormats` |
-| AcoustID as the last resort, a miss, a failure, no key, MusicBrainz down | `TestAudioFindsTheAnchorWhenTextFindsNothing`, `TestAudioThatFindsNothingIsKeptAsAMiss`, `TestFailedFingerprintStoresNothing`, `TestNoKeyNoFingerprint`, `TestAudioDoesNothingWhenMusicBrainzFails`, `TestAudioWaitsForTextLookups` |
+| AcoustID as the last resort, a miss, a failure, no key, MusicBrainz down, candidate lookup busy | `TestAudioFindsTheAnchorWhenTextFindsNothing`, `TestAudioThatFindsNothingIsKeptAsAMiss`, `TestFailedFingerprintStoresNothing`, `TestNoKeyNoFingerprint`, `TestAudioDoesNothingWhenMusicBrainzFails`, `TestAudioWaitsForTextLookups`, `TestAudioReportsMusicBrainzErrorWhenCandidateLookupFails` |
 | The key out of the address, the service's errors, fpcalc failing | `acoustid`: `TestLookupKeepsTheKeyOutOfTheAddress`, `TestLookupReportsTheServiceError`, `TestFingerprint` |
-| The client's cache, retries and decoding; links; the limiter's spacing and the editor going first | `TestReleaseAndCache`, `TestShapes`, `TestParseRelease`, `TestLimiterSpacesCalls`, `TestLimiterLetsTheEditorGoFirst` in `musicbrainz`, `TestGet` in `lrclib` |
-| The Status probe: no cache, no retry, busy, errors, down, one probe for 30 seconds | `TestPing` in `musicbrainz`, `TestMusicBrainzStatus` |
+| The client's cache, retries, `Retry-After` and jitter, Cover Art Archive retries, contended limiter retries, and decoding; links; the limiter's spacing and the editor going first | `TestReleaseAndCache`, `TestRetryAfterAndJitter`, `TestCoverRetrySeparateFromMusicBrainz`, `TestRetryWithContendedLimiter`, `TestShapes`, `TestParseRelease`, `TestLimiterSpacesCalls`, `TestLimiterLetsTheEditorGoFirst` in `musicbrainz`, `TestGet` in `lrclib` |
+| The Status probe: no cache, transient 503 recovery, deadline while retrying a 503, busy, errors, down, 30-second healthy and 10-second failed caching | `TestPing` in `musicbrainz`, `TestMusicBrainzStatus` |
 | Clear and retention keep a matching Save until the agents module reads it, and skip the catch-up with agents disabled | `TestHistoryRemovalCatchesUpMatchingSave` |
 | Clear stops at the reader's cursor and below unfinished changes, keeps a Save that finishes during the catch-up, and deletes nothing when the reader fails or times out | `TestHistoryReaderTrimBoundary` |
 

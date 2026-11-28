@@ -108,13 +108,140 @@ func TestReleaseAndCache(t *testing.T) {
 		t.Fatalf("bad ID: %v", err)
 	}
 
-	// A service that stays busy is an error, and nothing is cached.
+	// A service that stays busy wraps ErrBusy, and nothing is cached.
 	busy = 5
-	if _, err := c.SearchReleases(bg, "release:x", 5); err == nil || errors.Is(err, ErrNotFound) {
+	if _, err := c.SearchReleases(bg, "release:x", 5); !errors.Is(err, ErrBusy) || errors.Is(err, ErrNotFound) {
 		t.Fatalf("busy: %v", err)
 	}
 	if len(cache.m) != 2 {
 		t.Fatalf("cache holds %d", len(cache.m))
+	}
+}
+
+func TestRetryAfterAndJitter(t *testing.T) {
+	now := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	headers := []string{
+		"2", // delta-seconds > base
+		now.Add(4 * time.Second).Format(http.TimeFormat), // HTTP-date > base
+		"60",                          // capped at maxRetryAfter
+		"10000000000",                 // would overflow int64 * time.Second if unclamped
+		"999999999999999999999999999", // exceeds int64 range
+		"-5",                          // non-positive falls back to base
+		"not-a-date",                  // invalid falls back to base
+		"",                            // empty falls back to base
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		i := int(calls.Add(1)) - 1
+		if i < len(headers) {
+			if headers[i] != "" {
+				w.Header().Set("Retry-After", headers[i])
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(fixture(t, "release-blue.json"))
+	}))
+	defer srv.Close()
+
+	var slept []time.Duration
+	c := New("test", nil)
+	c.Base, c.Limit = srv.URL, NewLimiter(0)
+	c.Retry = []time.Duration{
+		time.Second, time.Second, time.Second, time.Second,
+		time.Second, 1200 * time.Millisecond, 2700 * time.Millisecond, 4700 * time.Millisecond,
+	}
+	c.now = func() time.Time { return now }
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	c.jitter = func(spread time.Duration) time.Duration { return spread / 2 }
+
+	if _, err := c.Release(bg, "11111111-1111-4111-8111-111111111111", false); err != nil {
+		t.Fatal(err)
+	}
+	want := []time.Duration{
+		2*time.Second + 250*time.Millisecond,         // Retry-After 2s + cap(500ms)/2
+		4*time.Second + 250*time.Millisecond,         // HTTP-date 4s + cap(500ms)/2
+		maxRetryAfter + 250*time.Millisecond,         // capped 6s + cap(500ms)/2
+		maxRetryAfter + 250*time.Millisecond,         // overflow-safe clamp + cap(500ms)/2
+		maxRetryAfter + 250*time.Millisecond,         // ErrRange clamp + cap(500ms)/2
+		1200*time.Millisecond + 200*time.Millisecond, // base 1.2s + (400ms)/2
+		2700*time.Millisecond + 250*time.Millisecond, // base 2.7s + cap(500ms)/2
+		4700*time.Millisecond + 250*time.Millisecond, // base 4.7s + cap(500ms)/2
+	}
+	if !slices.Equal(slept, want) {
+		t.Fatalf("slept %v, want %v", slept, want)
+	}
+}
+
+func TestCoverRetrySeparateFromMusicBrainz(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	c := New("test", nil)
+	c.CoverBase, c.Limit = srv.URL, NewLimiter(0)
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+
+	if _, err := c.FrontCover(bg, "11111111-1111-4111-8111-111111111111"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("cover busy: %v", err)
+	}
+	if got, want := int(calls.Load()), len(c.CoverRetry)+1; got != want {
+		t.Fatalf("cover made %d calls, want %d (Retry has %d)", got, want, len(c.Retry))
+	}
+}
+
+func TestRetryWithContendedLimiter(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/artist/") {
+			_, _ = w.Write([]byte(`{"id":"` + VariousArtists + `"}`))
+			return
+		}
+		_, _ = w.Write(fixture(t, "release-blue.json"))
+	}))
+	defer srv.Close()
+
+	const every = 20 * time.Millisecond
+	c := New("test", nil)
+	c.Base, c.Limit = srv.URL, NewLimiter(every)
+	c.Retry = []time.Duration{25 * time.Millisecond, 35 * time.Millisecond}
+	c.PingRetry = []time.Duration{25 * time.Millisecond, 35 * time.Millisecond}
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = c.Release(bg, "11111111-1111-4111-8111-111111111111", false)
+	}()
+	go func() {
+		defer wg.Done()
+		_, errs[1] = c.Ping(bg)
+	}()
+	wg.Wait()
+	elapsed := time.Since(start)
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("%d calls, want 4", calls.Load())
+	}
+	// Four calls through a 20ms limiter span at least three intervals.
+	if elapsed < 3*every-5*time.Millisecond {
+		t.Fatalf("elapsed %v < %v", elapsed, 3*every)
 	}
 }
 
@@ -274,16 +401,25 @@ func TestPing(t *testing.T) {
 	var calls atomic.Int32
 	var path string
 	status := http.StatusOK
+	busy := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		path = r.URL.Path
+		if busy > 0 {
+			busy--
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(`{"id":"` + VariousArtists + `"}`))
 	}))
 	defer srv.Close()
 	cache := &memCache{}
 	c := New("test", cache)
-	c.Base, c.Limit, c.Retry = srv.URL, NewLimiter(0), []time.Duration{time.Millisecond}
+	c.Base, c.Limit = srv.URL, NewLimiter(0)
+	c.PingRetry = []time.Duration{time.Millisecond, time.Millisecond}
+	c.sleep = func(context.Context, time.Duration) error { return nil }
 
 	// Every ping asks, since a cached answer would hide a service that is down.
 	for range 2 {
@@ -295,11 +431,81 @@ func TestPing(t *testing.T) {
 		t.Fatalf("%d calls to %s, cache holds %d", calls.Load(), path, len(cache.m))
 	}
 
-	// A 503 returns ErrBusy at once, with no retry.
+	// Transient 503s recover within PingRetry.
+	busy = 2
+	if _, err := c.Ping(bg); err != nil || calls.Load() != 5 {
+		t.Fatalf("transient busy: %v after %d calls", err, calls.Load())
+	}
+
+	// Sustained 503s exhaust PingRetry and return ErrBusy.
 	status = http.StatusServiceUnavailable
-	if _, err := c.Ping(bg); !errors.Is(err, ErrBusy) || calls.Load() != 3 {
+	if _, err := c.Ping(bg); !errors.Is(err, ErrBusy) || calls.Load() != 8 {
 		t.Fatalf("busy: %v after %d calls", err, calls.Load())
 	}
+
+	// Running out of time while pausing to retry a 503 preserves both ErrBusy
+	// and the deadline error.
+	c.sleep = func(context.Context, time.Duration) error { return context.DeadlineExceeded }
+	if _, err := c.Ping(bg); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pause deadline after 503: %v", err)
+	}
+
+	// Running out of time waiting on the limiter for a retry preserves ErrBusy,
+	// while a deadline before the first response does not.
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+	var limAttempt atomic.Int32
+	l := NewLimiter(time.Second)
+	l.sleep = func(context.Context, time.Duration) error {
+		if limAttempt.Add(1) > 1 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	c.Limit = l
+	if _, err := c.Ping(bg); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("limiter deadline after 503: %v", err)
+	}
+	l.sleep = func(context.Context, time.Duration) error { return context.DeadlineExceeded }
+	if _, err := c.Ping(bg); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBusy) {
+		t.Fatalf("limiter deadline before first response: %v", err)
+	}
+	c.Limit = NewLimiter(0)
+
+	// Expiring while a retry HTTP request is in flight preserves ErrBusy for
+	// both Ping and get, while a transport error on a live context does not.
+	var inflightCalls atomic.Int32
+	hold := make(chan struct{})
+	inflight := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if inflightCalls.Add(1)%2 == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(hold)
+		inflight.Close()
+	}()
+	cInflight := New("test", nil)
+	cInflight.Base, cInflight.Limit = inflight.URL, NewLimiter(0)
+	cInflight.Retry = []time.Duration{time.Millisecond}
+	cInflight.PingRetry = []time.Duration{time.Millisecond}
+	cInflight.sleep = func(context.Context, time.Duration) error { return nil }
+
+	ctx1, cancel1 := context.WithTimeout(bg, 40*time.Millisecond)
+	defer cancel1()
+	if _, err := cInflight.Ping(ctx1); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ping in-flight deadline after 503: %v", err)
+	}
+	ctx2, cancel2 := context.WithTimeout(bg, 40*time.Millisecond)
+	defer cancel2()
+	if _, err := cInflight.Release(ctx2, "11111111-1111-4111-8111-111111111111", false); !errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("get in-flight deadline after 503: %v", err)
+	}
+
 	status = http.StatusBadGateway
 	var se *StatusError
 	if _, err := c.Ping(bg); !errors.As(err, &se) || se.Code != http.StatusBadGateway {

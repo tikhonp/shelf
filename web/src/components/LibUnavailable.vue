@@ -7,7 +7,7 @@ const editor = useEditor()
 <template>
   <div v-for="u in editor.suggestions?.unavailable ?? []" :key="u.source" class="note gap">
     <span class="led warn"></span>
-    <div class="two grow"><span class="bold">{{ u.source }} doesn't answer</span><span class="sub">Its suggestions are missing. The others still show.</span></div>
+    <span class="bold grow">{{ u.message || `${u.source} doesn't answer` }}</span>
   </div>
   <div v-if="editor.suggestions?.anchor?.reason" class="note gap">
     <span class="led warn"></span>

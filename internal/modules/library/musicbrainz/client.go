@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,8 +28,10 @@ const (
 )
 
 const (
-	callTimeout = 20 * time.Second
-	maxAnswer   = 16 << 20
+	callTimeout   = 20 * time.Second
+	maxAnswer     = 16 << 20
+	maxRetryAfter = 6 * time.Second
+	maxJitter     = 500 * time.Millisecond
 )
 
 // ErrNotFound is an ID or a search the service has nothing for.
@@ -52,20 +56,99 @@ type Client struct {
 	HTTP      *http.Client
 	Limit     *Limiter
 	Cache     Cache
-	// Retry are the pauses before asking again after a 503, which is how
-	// MusicBrainz says a client went too fast or it is busy.
+	// Retry are the base pauses before asking MusicBrainz again after a 503.
+	// They avoid multiples of two seconds because MusicBrainz's global rate
+	// limit resets every two seconds; jitter and Retry-After apply on top.
 	Retry []time.Duration
+	// CoverRetry are the base pauses before asking the Cover Art Archive again
+	// after a 503, kept shorter so archive overload does not hold up tag
+	// suggestions.
+	CoverRetry []time.Duration
+	// PingRetry are the base pauses before asking again after a 503 during
+	// Ping, so one busy reply from MusicBrainz's global window does not mark
+	// it down while sustained overload still returns ErrBusy.
+	PingRetry []time.Duration
+
+	// now, sleep, and jitter are the clock and randomness. Tests replace them.
+	now    func() time.Time
+	sleep  func(ctx context.Context, d time.Duration) error
+	jitter func(spread time.Duration) time.Duration
 }
 
 // New returns a client of the public services.
 func New(userAgent string, cache Cache) *Client {
-	return &Client{Base: DefaultBase, CoverBase: DefaultCoverBase, UserAgent: userAgent, HTTP: &http.Client{},
-		Limit: NewLimiter(time.Second), Cache: cache, Retry: []time.Duration{2 * time.Second, 4 * time.Second}}
+	return &Client{
+		Base: DefaultBase, CoverBase: DefaultCoverBase, UserAgent: userAgent, HTTP: &http.Client{},
+		Limit:      NewLimiter(time.Second),
+		Cache:      cache,
+		Retry:      []time.Duration{time.Second, 1200 * time.Millisecond, 2700 * time.Millisecond, 4700 * time.Millisecond},
+		CoverRetry: []time.Duration{time.Second, 2 * time.Second},
+		PingRetry:  []time.Duration{time.Second, 1200 * time.Millisecond},
+	}
+}
+
+type response struct {
+	status     int
+	body       []byte
+	retryAfter time.Duration
+}
+
+func (c *Client) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) pause(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	return sleepCtx(ctx, d)
+}
+
+func (c *Client) retryWait(base, retryAfter time.Duration) time.Duration {
+	wait := max(base, min(retryAfter, maxRetryAfter))
+	if wait <= 0 {
+		return 0
+	}
+	spread := min(wait/3, maxJitter)
+	if spread <= 0 {
+		return wait
+	}
+	if c.jitter != nil {
+		return wait + c.jitter(spread)
+	}
+	return wait + rand.N(spread)
+}
+
+func parseRetryAfter(h string, now time.Time) time.Duration {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(h, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs >= int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(h, "-") {
+		return maxRetryAfter
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return min(d, maxRetryAfter)
+		}
+	}
+	return 0
 }
 
 // get reads base+path into out, through the cache. limited calls wait for
 // the limiter.
-func (c *Client) get(ctx context.Context, base, path string, q url.Values, limited bool, out any) error {
+func (c *Client) get(ctx context.Context, base, path string, q url.Values, limited bool, retries []time.Duration, out any) error {
 	u := base + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -83,43 +166,51 @@ func (c *Client) get(ctx context.Context, base, path string, q url.Values, limit
 	for attempt := 0; ; attempt++ {
 		if limited && c.Limit != nil {
 			if err := c.Limit.Wait(ctx); err != nil {
+				if attempt > 0 {
+					return fmt.Errorf("musicbrainz: %s: %w: %w", path, ErrBusy, err)
+				}
 				return err
 			}
 		}
-		status, body, err := c.do(ctx, u)
+		resp, err := c.do(ctx, u)
 		if err != nil {
+			if attempt > 0 && ctx.Err() != nil {
+				return fmt.Errorf("musicbrainz: %s: %w: %w", path, ErrBusy, err)
+			}
 			return err
 		}
 		switch {
-		case status == http.StatusOK:
-			if err := json.Unmarshal(body, out); err != nil {
+		case resp.status == http.StatusOK:
+			if err := json.Unmarshal(resp.body, out); err != nil {
 				return fmt.Errorf("musicbrainz: the answer to %s: %w", path, err)
 			}
 			if c.Cache != nil {
-				c.Cache.Put(ctx, u, status, body)
+				c.Cache.Put(ctx, u, resp.status, resp.body)
 			}
 			return nil
-		case status == http.StatusNotFound || status == http.StatusBadRequest && strings.Contains(string(body), "Invalid mbid"):
+		case resp.status == http.StatusNotFound || resp.status == http.StatusBadRequest && strings.Contains(string(resp.body), "Invalid mbid"):
 			if c.Cache != nil {
 				c.Cache.Put(ctx, u, http.StatusNotFound, nil)
 			}
 			return ErrNotFound
-		case status == http.StatusServiceUnavailable && attempt < len(c.Retry):
-			if err := sleepCtx(ctx, c.Retry[attempt]); err != nil {
-				return err
+		case resp.status == http.StatusServiceUnavailable && attempt < len(retries):
+			if err := c.pause(ctx, c.retryWait(retries[attempt], resp.retryAfter)); err != nil {
+				return fmt.Errorf("musicbrainz: %s: %w: %w", path, ErrBusy, err)
 			}
+		case resp.status == http.StatusServiceUnavailable:
+			return fmt.Errorf("musicbrainz: %s: %w", path, ErrBusy)
 		default:
-			return fmt.Errorf("musicbrainz: %s answered %d", path, status)
+			return fmt.Errorf("musicbrainz: %s answered %d", path, resp.status)
 		}
 	}
 }
 
-func (c *Client) do(ctx context.Context, u string) (int, []byte, error) {
+func (c *Client) do(ctx context.Context, u string) (response, error) {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return 0, nil, err
+		return response{}, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
 	req.Header.Set("Accept", "application/json")
@@ -133,39 +224,58 @@ func (c *Client) do(ctx context.Context, u string) (int, []byte, error) {
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return 0, nil, fmt.Errorf("musicbrainz: %w", err)
+		return response{}, fmt.Errorf("musicbrainz: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
-		return 0, nil, fmt.Errorf("musicbrainz: %w", err)
+		return response{}, fmt.Errorf("musicbrainz: %w", err)
 	}
-	return resp.StatusCode, body, nil
+	return response{
+		status:     resp.StatusCode,
+		body:       body,
+		retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.nowTime()),
+	}, nil
 }
 
 // Ping looks up Various Artists, an artist that always exists and has a
 // small answer, and says how long MusicBrainz took. It skips the cache,
-// which would answer even while the service is down. It doesn't retry, so
-// a busy service shows as busy. The time leaves out the wait for the
-// limiter.
+// which would answer even while the service is down, and retries a 503
+// according to PingRetry. The time leaves out the wait for the limiter
+// and any retry pauses.
 func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
-	if c.Limit != nil {
-		if err := c.Limit.Wait(ctx); err != nil {
-			return 0, err
+	u := c.Base + "/artist/" + VariousArtists + "?fmt=json"
+	var took time.Duration
+	for attempt := 0; ; attempt++ {
+		if c.Limit != nil {
+			if err := c.Limit.Wait(ctx); err != nil {
+				if attempt > 0 {
+					return took, fmt.Errorf("%w: %w", ErrBusy, err)
+				}
+				return 0, err
+			}
+		}
+		start := time.Now()
+		resp, err := c.do(ctx, u)
+		took = time.Since(start)
+		switch {
+		case err != nil:
+			if attempt > 0 && ctx.Err() != nil {
+				return took, fmt.Errorf("%w: %w", ErrBusy, err)
+			}
+			return took, err
+		case resp.status == http.StatusOK:
+			return took, nil
+		case resp.status == http.StatusServiceUnavailable && attempt < len(c.PingRetry):
+			if err := c.pause(ctx, c.retryWait(c.PingRetry[attempt], resp.retryAfter)); err != nil {
+				return took, fmt.Errorf("%w: %w", ErrBusy, err)
+			}
+		case resp.status == http.StatusServiceUnavailable:
+			return took, ErrBusy
+		default:
+			return took, &StatusError{Code: resp.status}
 		}
 	}
-	start := time.Now()
-	status, _, err := c.do(ctx, c.Base+"/artist/"+VariousArtists+"?fmt=json")
-	took := time.Since(start)
-	switch {
-	case err != nil:
-		return took, err
-	case status == http.StatusOK:
-		return took, nil
-	case status == http.StatusServiceUnavailable:
-		return took, ErrBusy
-	}
-	return took, &StatusError{Code: status}
 }
 
 // StatusError is an answer Ping doesn't expect.
@@ -191,7 +301,7 @@ func (c *Client) Release(ctx context.Context, id string, works bool) (Release, e
 		inc = classicalInc
 	}
 	var r Release
-	err := c.get(ctx, c.Base, "/release/"+id, url.Values{"inc": {inc}, "fmt": {"json"}}, true, &r)
+	err := c.get(ctx, c.Base, "/release/"+id, url.Values{"inc": {inc}, "fmt": {"json"}}, true, c.Retry, &r)
 	return r, err
 }
 
@@ -200,7 +310,7 @@ func (c *Client) SearchReleases(ctx context.Context, query string, limit int) ([
 	var out struct {
 		Releases []Hit `json:"releases"`
 	}
-	err := c.get(ctx, c.Base, "/release", url.Values{"query": {query}, "limit": {fmt.Sprint(limit)}, "fmt": {"json"}}, true, &out)
+	err := c.get(ctx, c.Base, "/release", url.Values{"query": {query}, "limit": {fmt.Sprint(limit)}, "fmt": {"json"}}, true, c.Retry, &out)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -217,7 +327,7 @@ func (c *Client) ISRC(ctx context.Context, isrc string) ([]Hit, error) {
 		} `json:"recordings"`
 	}
 	q := url.Values{"query": {"isrc:" + Phrase(isrc)}, "limit": {"10"}, "fmt": {"json"}}
-	err := c.get(ctx, c.Base, "/recording", q, true, &out)
+	err := c.get(ctx, c.Base, "/recording", q, true, c.Retry, &out)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -247,7 +357,7 @@ func (c *Client) FrontCover(ctx context.Context, release string) (Cover, error) 
 			Thumbnails map[string]string `json:"thumbnails"`
 		} `json:"images"`
 	}
-	if err := c.get(ctx, c.CoverBase, "/release/"+release, nil, false, &out); err != nil {
+	if err := c.get(ctx, c.CoverBase, "/release/"+release, nil, false, c.CoverRetry, &out); err != nil {
 		return Cover{}, err
 	}
 	for _, im := range out.Images {
