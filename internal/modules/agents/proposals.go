@@ -17,7 +17,7 @@ import (
 	"github.com/tikhonp/shelf/internal/libraryport"
 )
 
-const proposalBodyLimit = 2 << 20
+const proposalBodyLimit = 8 << 20
 
 type textFields struct {
 	Title         string      `json:"title"`

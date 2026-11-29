@@ -27,7 +27,7 @@ const WriteJob = "library.write"
 
 // Limits of a Save request.
 const (
-	maxEdits = 500
+	maxEdits = 2000
 )
 
 // The Navidrome changes a Save asks the owner to confirm, because a star or

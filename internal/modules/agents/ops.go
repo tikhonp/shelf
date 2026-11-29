@@ -17,13 +17,13 @@ import (
 
 // Limits of one revision.
 const (
-	maxOps        = 30
-	maxEdits      = 500
-	maxValues     = 100
-	maxValueLen   = 2000
-	maxLyricsLen  = 64 << 10
+	maxOps        = 100
+	maxEdits      = 2000
+	maxValues     = 200
+	maxValueLen   = 4096
+	maxLyricsLen  = 128 << 10
 	maxEvidence   = 20
-	maxRequires   = 30
+	maxRequires   = 100
 	maxTitle      = 200
 	maxReason     = 4000
 	maxUncertain  = 2000

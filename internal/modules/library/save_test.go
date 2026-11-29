@@ -237,7 +237,7 @@ func TestSaveRefuses(t *testing.T) {
 		"conflict":       {save, saveBody{Tracks: []trackEdits{{ID: stale.ID, Revision: stale.Revision, Edits: []editJSON{title}}}}, http.StatusConflict, ReasonConflict, stale.ID, ""},
 		"unknown field":  {save, saveBody{Tracks: everyTrack(d, editJSON{Field: "nope", Values: []string{"x"}})}, http.StatusUnprocessableEntity, ReasonRefused, d.Tracks[0].ID, "nope"},
 		"nothing to do":  {save, saveBody{Tracks: everyTrack(d, editJSON{Field: "album", Values: []string{"Blue"}})}, http.StatusUnprocessableEntity, ReasonRefused, 0, ""},
-		"too many edits": {save, saveBody{Tracks: everyTrack(d, slices.Repeat([]editJSON{title}, 300)...)}, http.StatusBadRequest, "", 0, ""},
+		"too many edits": {save, saveBody{Tracks: everyTrack(d, slices.Repeat([]editJSON{title}, maxEdits/len(d.Tracks)+1)...)}, http.StatusBadRequest, "", 0, ""},
 	} {
 		rec := r.post(tc.path, tc.body)
 		if rec.Code != tc.code {

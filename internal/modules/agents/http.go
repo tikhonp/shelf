@@ -3,6 +3,7 @@ package agents
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/jmoiron/sqlx"
@@ -187,7 +188,7 @@ func (m *Module) description(c *echo.Context) error {
 			"POST /proposals": {
 				"run_id": "from POST /runs", "album_id": "the album", "title": "required, up to 200 characters", "reason": "required, up to 4000 characters, saying what changes and why",
 				"uncertainties": "what you could not confirm, up to 2000 characters", "confidence": "0 to 100, or omit", "evidence": "up to 20 proposal evidence items",
-				"base": "[{track_id, revision}] for every track an op touches, every album track for a cover op", "ops": "1 to 30 ops",
+				"base": "[{track_id, revision}] for every track an op touches, every album track for a cover op", "ops": fmt.Sprintf("1 to %d ops", maxOps),
 				"group":        "optional label shared by the proposals of one pass, up to 100 characters",
 				"follow_up_of": "optional ID of the proposal whose declined op this repeats", "follow_up_reason": "required with follow_up_of: the new evidence",
 			},
@@ -301,7 +302,7 @@ func (m *Module) bootstrap(c *echo.Context) error {
 	if e != nil {
 		return e
 	}
-	return c.JSON(201, map[string]any{"protocol": 1, "run_id": run, "connection": conn, "library": map[string]any{"name": "Music Shelf", "review_base": m.reviewBase(c)}, "memory": memory, "learning": lj, "outstanding": out, "feedback_after": l.Events, "limits": map[string]any{"ops_per_proposal": maxOps, "pending_per_connection": pendingPerConnection, "daily": daily}, "usage": u})
+	return c.JSON(201, map[string]any{"protocol": 1, "run_id": run, "connection": conn, "library": map[string]any{"name": "Music Shelf", "review_base": m.reviewBase(c)}, "memory": memory, "learning": lj, "outstanding": out, "feedback_after": l.Events, "limits": map[string]any{"ops_per_proposal": maxOps, "edits_per_proposal": maxEdits, "pending_per_connection": pendingPerConnection, "daily": daily}, "usage": u})
 }
 func (m *Module) albums(c *echo.Context) error {
 	lib, e := m.lib()

@@ -756,3 +756,57 @@ func TestRevisionKeepsAnOpTheFilesCameToHold(t *testing.T) {
 		t.Fatal(res.Body.String())
 	}
 }
+
+func TestCheckOpsLimits(t *testing.T) {
+	tracks := map[int64]libraryport.Track{}
+	for id := int64(1); id <= 40; id++ {
+		tracks[id] = libraryport.Track{ID: id, Path: fmt.Sprintf("a/%02d.flac", id), Revision: "r1"}
+	}
+	makeOps := func(n int) []Op {
+		ops := make([]Op, n)
+		for i := range n {
+			ops[i] = Op{ID: fmt.Sprintf("op-%d", i), Type: "tag", TagKey: fmt.Sprintf("K%d", i), Tracks: []OpTrack{{TrackID: 1, Values: []string{"v"}}}}
+		}
+		return ops
+	}
+	if err := checkOps(makeOps(maxOps), tracks); err != nil {
+		t.Fatalf("at maxOps (%d): %v", maxOps, err)
+	}
+	if err := checkOps(makeOps(maxOps+1), tracks); err == nil {
+		t.Fatalf("over maxOps (%d) should fail", maxOps+1)
+	}
+
+	// Build ops totalling exactly maxEdits (50 ops * 40 tracks = 2000) and maxEdits+1.
+	allTracks := make([]OpTrack, 0, len(tracks))
+	for id := int64(1); id <= int64(len(tracks)); id++ {
+		allTracks = append(allTracks, OpTrack{TrackID: id, Values: []string{"v"}})
+	}
+	perOp := len(allTracks)
+	ops := make([]Op, maxEdits/perOp)
+	for i := range ops {
+		ops[i] = Op{ID: fmt.Sprintf("e-%d", i), Type: "tag", TagKey: fmt.Sprintf("E%d", i), Tracks: allTracks}
+	}
+	if err := checkOps(ops, tracks); err != nil {
+		t.Fatalf("at maxEdits (%d): %v", maxEdits, err)
+	}
+	ops = append(ops, Op{ID: "extra", Type: "tag", TagKey: "EXTRA", Tracks: []OpTrack{{TrackID: 1, Values: []string{"v"}}}})
+	if err := checkOps(ops, tracks); err == nil {
+		t.Fatalf("over maxEdits (%d) should fail", maxEdits+1)
+	}
+
+	val := func(field string, n int) Op {
+		return Op{ID: "v", Type: "tag", Field: field, Tracks: []OpTrack{{TrackID: 1, Values: []string{strings.Repeat("a", n)}}}}
+	}
+	if err := checkOps([]Op{val("comment", maxValueLen)}, tracks); err != nil {
+		t.Fatalf("at maxValueLen: %v", err)
+	}
+	if err := checkOps([]Op{val("comment", maxValueLen+1)}, tracks); err == nil {
+		t.Fatalf("over maxValueLen should fail")
+	}
+	if err := checkOps([]Op{val("lyrics", maxLyricsLen)}, tracks); err != nil {
+		t.Fatalf("at maxLyricsLen: %v", err)
+	}
+	if err := checkOps([]Op{val("lyrics", maxLyricsLen+1)}, tracks); err == nil {
+		t.Fatalf("over maxLyricsLen should fail")
+	}
+}
