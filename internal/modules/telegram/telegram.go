@@ -138,7 +138,7 @@ func (m *Module) Run(ctx context.Context) error {
 	return nil
 }
 
-func (m *Module) connect(ctx context.Context) (*tgbot.Bot, *models.User, error) {
+func (m *Module) connect(ctx context.Context) (*tgbot.Bot, *models.BotFullInfo, error) {
 	pause := connectWait
 	for {
 		client, err := newClient(m.cfg, m.dispatch, m.onPollError)
@@ -170,7 +170,7 @@ func (m *Module) onPollError(err error) {
 // serve starts the bot on tg: the client for its calls and the editor on
 // the hub's download events. The returned wait blocks until both have
 // stopped after ctx ends.
-func (m *Module) serve(ctx context.Context, tg TG, me *models.User) (wait func()) {
+func (m *Module) serve(ctx context.Context, tg TG, me *models.BotFullInfo) (wait func()) {
 	m.b.setClient(tg, me)
 	events, stop := m.hub.Subscribe(downloads.Topic)
 	done := make(chan struct{})
@@ -243,7 +243,7 @@ type bot struct {
 
 	mu       sync.Mutex
 	tg       TG
-	me       *models.User
+	me       *models.BotFullInfo
 	confirms map[msgKey]confirmation
 	// claimed holds the messages that became a status message after a tap,
 	// so a second tap on the same button queues nothing.
@@ -254,7 +254,7 @@ type bot struct {
 // connected.
 var errNotConnected = errors.New("telegram: the bot is not connected")
 
-func (b *bot) setClient(tg TG, me *models.User) {
+func (b *bot) setClient(tg TG, me *models.BotFullInfo) {
 	b.mu.Lock()
 	b.tg, b.me = tg, me
 	b.mu.Unlock()
@@ -266,7 +266,7 @@ func (b *bot) client() TG {
 	return b.tg
 }
 
-func (b *bot) identity() *models.User {
+func (b *bot) identity() *models.BotFullInfo {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.me
