@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import type { Download, DownloadStatus } from '../api/types'
 import { useNow } from '../lib/clock'
-import { finishedAt, kindWord, originWord, resultWord, size, took } from '../lib/format'
+import { downloadResultWord, finishedAt, kindWord, originWord, partialSummary, size, took } from '../lib/format'
 import { usePhone } from '../lib/viewport'
 import { useDownloads } from '../stores/downloads'
 import { useSources } from '../stores/sources'
@@ -28,9 +28,16 @@ const open = (d: Download) => void router.push(`/downloads/${d.id}`)
 
 // note is the second line: why it failed, how far it got, or who made it.
 function note(d: Download): string {
-  if (d.status === 'partial') return [d.artist, `${d.tracks_done} of ${d.tracks_total} tracks`].filter(Boolean).join(' · ')
+  if (d.status === 'partial') return [d.artist, partialSummary(d)].filter(Boolean).join(' · ')
   if (d.status === 'skipped') return 'Already downloaded'
   return d.error || d.artist
+}
+
+function phonePartial(d: Download): string {
+  const parts = [`${d.tracks_done} of ${d.tracks_total}`]
+  if (d.tracks_failed > 0 && d.tracks_unavailable > 0) parts.push(`${d.tracks_failed} failed`)
+  if (d.tracks_unavailable > 0) parts.push(`${d.tracks_unavailable} unavailable`)
+  return parts.join(' · ')
 }
 
 async function toggle(d: Download) {
@@ -58,8 +65,8 @@ watch(
         <span class="ttl small"><span class="ell">{{ d.title || d.url }}</span></span>
         <span class="sub ell">{{ [d.artist, sources.name(d.source), finishedAt(d.finished_at, now), `By ${d.author || 'Unknown'}`].filter(Boolean).join(' · ') }}</span>
         <span class="line g8 extra">
-          <span class="pill" :class="pills[d.status]">{{ resultWord(d.status) }}</span>
-          <span class="xs t2 ell">{{ d.status === 'failed' ? d.error : d.status === 'partial' ? `${d.tracks_done} of ${d.tracks_total}` : originWord(d.origin, d.origin_user) }}</span>
+          <span class="pill" :class="pills[d.status]">{{ downloadResultWord(d) }}</span>
+          <span class="xs t2 ell">{{ d.status === 'failed' ? d.error : d.status === 'partial' ? phonePartial(d) : originWord(d.origin, d.origin_user) }}</span>
         </span>
       </RouterLink>
       <button v-if="retryable(d)" type="button" class="key icon" :aria-label="`Retry ${d.title}`" @click="downloads.retry(d.id)"><Icon name="retry" /></button>
@@ -80,7 +87,7 @@ watch(
         </span>
         <span role="cell" class="two opt"><span class="src">{{ sources.name(d.source) }}</span><span class="xs t3">{{ `${originWord(d.origin, d.origin_user)} · By ${d.author || 'Unknown'}` }}</span></span>
         <span role="cell" class="t2 sm opt">{{ kindWord(d.kind) }}</span>
-        <span role="cell"><span class="pill" :class="pills[d.status]">{{ resultWord(d.status) }}</span></span>
+        <span role="cell"><span class="pill" :class="pills[d.status]">{{ downloadResultWord(d) }}</span></span>
         <span role="cell" class="r num t2 sm opt">{{ took(d.started_at, d.finished_at) }}</span>
         <span role="cell" class="r num t2 sm opt">{{ size(d.bytes) }}</span>
         <span role="cell" class="r line g4 acts">
@@ -91,7 +98,7 @@ watch(
       <template v-if="expanded.includes(d.id)">
         <RouterLink v-for="c in downloads.details[d.id]?.children ?? []" :key="c.id" class="row child plain" :to="`/downloads/${c.id}`">
           <span class="ell">{{ c.title || c.url }}</span>
-          <span class="pill" :class="pills[c.status]">{{ resultWord(c.status) }}</span>
+          <span class="pill" :class="pills[c.status]">{{ downloadResultWord(c) }}</span>
         </RouterLink>
       </template>
     </template>

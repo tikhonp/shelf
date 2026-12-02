@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { useAlbumHistory } from '../lib/albumHistory'
 import { useNow } from '../lib/clock'
-import { ago, count, resultWord } from '../lib/format'
+import { ago, count, downloadResultWord } from '../lib/format'
 import { changeTagWords, changeTitle, stateClass, stateWord } from '../lib/history'
 import { historyNote } from '../lib/notes'
 import { useEditor } from '../stores/editor'
@@ -67,7 +67,7 @@ onBeforeUnmount(() => {
         <div class="lib-h flat"><span>Download</span></div>
         <RouterLink v-for="d in downloads" :key="d.id" class="row ah-prow" :to="`/downloads/${d.id}`">
           <span class="two"><span class="ttl"><span class="ell">Downloaded from {{ sources.name(d.source) }}</span></span><span class="sub ell"><span class="by">By {{ d.author || 'Unknown' }}</span> · {{ ago(downloadedAt(d), now) }}</span></span>
-          <span class="lib-q"><span class="pill" :class="d.status === 'running' ? 'run' : d.status">{{ resultWord(d.status) }}</span><span v-if="d.format" class="sub num">{{ sources.formatLabel(d.source, d.format) }}</span></span>
+          <span class="lib-q"><span class="pill" :class="d.status === 'running' ? 'run' : d.status">{{ downloadResultWord(d) }}</span><span v-if="d.format" class="sub num">{{ sources.formatLabel(d.source, d.format) }}</span></span>
         </RouterLink>
       </template>
     </div>

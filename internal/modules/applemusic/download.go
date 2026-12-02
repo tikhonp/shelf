@@ -69,11 +69,27 @@ func (s *Source) Download(ctx context.Context, req source.DownloadRequest, rep s
 	if len(rel.item.Tracks) == 0 {
 		return res, fmt.Errorf("%s has no songs; music videos are not supported yet", rel.item.Title)
 	}
+	avail := rel.availableCount()
+	if avail == 0 {
+		rep.Plan(rel.item.Tracks)
+		for _, t := range rel.item.Tracks {
+			rep.Done(t.Position, source.TrackResult{Unavailable: true})
+		}
+		if req.Ref.Kind == source.KindTrack {
+			return res, fmt.Errorf("%s is not available on Apple Music", rel.item.Title)
+		}
+		return res, fmt.Errorf("%s has no available songs on Apple Music", rel.item.Title)
+	}
 	// amdl would fail every song, and leave a folder of lyrics and a cover.
 	if f.ID == FormatAtmos && !hasAtmos(rel.item) {
 		return res, fmt.Errorf("%s has no Dolby Atmos version", rel.item.Title)
 	}
 	rep.Plan(rel.item.Tracks)
+	for _, t := range rel.item.Tracks {
+		if t.Unavailable {
+			rep.Done(t.Position, source.TrackResult{Unavailable: true})
+		}
+	}
 	// amdl names its folders only when it ends, so all of its folder is
 	// busy while it runs.
 	rep.Working(s.dir)
@@ -86,13 +102,13 @@ func (s *Source) Download(ctx context.Context, req source.DownloadRequest, rep s
 	pos := 0
 	line := func(l string) {
 		if n := tr.Line(l); n > 0 {
-			if pos = rel.position(n); pos > 0 {
+			if pos = rel.position(n); pos > 0 && !rel.unavailable(pos) {
 				rep.Start(pos)
 			}
 		}
 		if bar, rest := amdl.SplitBar(l); bar != "" {
 			full := strings.Contains(bar, "100%")
-			if n, ok := amdl.Bar(bar); ok && pos > 0 && (full || time.Since(lastProgress) >= progressEvery) {
+			if n, ok := amdl.Bar(bar); ok && pos > 0 && !rel.unavailable(pos) && (full || time.Since(lastProgress) >= progressEvery) {
 				lastProgress = time.Now()
 				rep.Progress(pos, n)
 			}
@@ -107,22 +123,46 @@ func (s *Source) Download(ctx context.Context, req source.DownloadRequest, rep s
 	out, err := s.runner.Run(ctx, link, formatFlags[f.ID], line)
 	// A song can fail once and pass on the next try, as when Apple's key
 	// server refuses a key. amdl skips the files it finished, so a second
-	// run costs little.
+	// run costs little. Skip the second pass only when every available song
+	// is verified on disk and only catalog-unavailable songs failed.
 	var ee *amdl.ExitError
+	var recovered []writtenTrack
+	hasRecovered := false
 	if errors.As(err, &ee) && amdl.FailedPass(out.Tail) {
-		log.Warn("A song failed, so amdl runs once more: %s", strings.Join(ee.Lines, " | "))
-		tr.Again()
-		pos = 0
-		out, err = s.runner.Run(ctx, link, formatFlags[f.ID], line)
+		if out.Listed {
+			recovered = existingTracks(out.Tracks)
+		} else {
+			recovered = s.recoverWritten(req.MusicDir, rel, tr)
+		}
+		if !rel.allAvailableWritten(req.MusicDir, recovered) {
+			log.Warn("A song failed, so amdl runs once more: %s", strings.Join(ee.Lines, " | "))
+			tr.Again()
+			pos = 0
+			out, err = s.runner.Run(ctx, link, formatFlags[f.ID], line)
+		} else {
+			hasRecovered = true
+			unavail := len(rel.item.Tracks) - avail
+			switch unavail {
+			case 0:
+				log.Info("Skipping second amdl pass; all songs are already on disk")
+			case 1:
+				log.Info("Skipping second amdl pass; remaining 1 song is unavailable on Apple Music")
+			default:
+				log.Info("Skipping second amdl pass; remaining %d songs are unavailable on Apple Music", unavail)
+			}
+		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return res, err
 		}
 		var written []writtenTrack
-		if out.Listed {
+		switch {
+		case hasRecovered:
+			written = recovered
+		case out.Listed:
 			written = existingTracks(out.Tracks)
-		} else {
+		default:
 			written = s.recoverWritten(req.MusicDir, rel, tr)
 		}
 		done := s.collect(req, f.ID, rel, written, tr, rep, &res, true)
@@ -144,19 +184,70 @@ func (s *Source) Download(ctx context.Context, req source.DownloadRequest, rep s
 	return res, nil
 }
 
-// hasAtmos reports whether an item may have a Dolby Atmos version. It may
-// when the item or one of its songs says so, or when a song's traits are
-// unknown.
+// hasAtmos reports whether an item may have a Dolby Atmos version. When tracks
+// are present, it checks only available songs so an album-level flag from
+// unreleased tracks does not trigger a failing Atmos run.
 func hasAtmos(it source.Item) bool {
-	if it.Quality.Atmos {
-		return true
+	if len(it.Tracks) == 0 {
+		return it.Quality.Atmos
 	}
 	for _, t := range it.Tracks {
+		if t.Unavailable {
+			continue
+		}
 		if t.Quality.Atmos || t.Quality.IsZero() {
 			return true
 		}
 	}
 	return false
+}
+
+func (r release) availableCount() int {
+	n := 0
+	for _, t := range r.item.Tracks {
+		if !t.Unavailable {
+			n++
+		}
+	}
+	return n
+}
+
+func (r release) unavailable(pos int) bool {
+	for _, t := range r.item.Tracks {
+		if t.Position == pos {
+			return t.Unavailable
+		}
+	}
+	return false
+}
+
+// allAvailableWritten reports whether every catalog-available track matches a
+// verified file in written under musicDir.
+func (r release) allAvailableWritten(musicDir string, written []writtenTrack) bool {
+	tracks := r.item.Tracks
+	assigned := map[int]bool{}
+	cursor := 0
+	for _, w := range written {
+		path, err := filepath.Rel(musicDir, w.path)
+		if err != nil || !filepath.IsLocal(path) {
+			continue
+		}
+		pos := 0
+		if w.pos > 0 && !assigned[w.pos] {
+			pos = w.pos
+		} else {
+			pos = match(tracks, assigned, &cursor, w.song)
+		}
+		if pos > 0 {
+			assigned[pos] = true
+		}
+	}
+	for _, t := range tracks {
+		if !t.Unavailable && !assigned[t.Position] {
+			return false
+		}
+	}
+	return true
 }
 
 // position is the track position of amdl's item number n.
@@ -234,6 +325,10 @@ func (s *Source) collect(req source.DownloadRequest, format string, rel release,
 	}
 	for _, t := range tracks {
 		if assigned[t.Position] {
+			continue
+		}
+		if t.Unavailable {
+			rep.Done(t.Position, source.TrackResult{Unavailable: true})
 			continue
 		}
 		task := rel.task(t.Position, tr)
@@ -404,18 +499,24 @@ func sanitizeAMDLName(s string) string {
 }
 
 func match(tracks []source.Track, assigned map[int]bool, cursor *int, song string) int {
-	same := func(i int) bool {
-		return !assigned[tracks[i].Position] && strings.EqualFold(strings.TrimSpace(tracks[i].Title), strings.TrimSpace(song))
-	}
-	for i := *cursor; i < len(tracks); i++ {
-		if same(i) {
-			*cursor = i + 1
-			return tracks[i].Position
+	// Prefer available tracks so a listed file for an available duplicate title
+	// never steals the slot of an earlier unavailable track of the same name.
+	for _, allowUnavail := range []bool{false, true} {
+		same := func(i int) bool {
+			return !assigned[tracks[i].Position] &&
+				(allowUnavail || !tracks[i].Unavailable) &&
+				strings.EqualFold(strings.TrimSpace(tracks[i].Title), strings.TrimSpace(song))
 		}
-	}
-	for i := 0; i < *cursor && i < len(tracks); i++ {
-		if same(i) {
-			return tracks[i].Position
+		for i := *cursor; i < len(tracks); i++ {
+			if same(i) {
+				*cursor = i + 1
+				return tracks[i].Position
+			}
+		}
+		for i := 0; i < *cursor && i < len(tracks); i++ {
+			if same(i) {
+				return tracks[i].Position
+			}
 		}
 	}
 	// A single song is whatever amdl wrote, whatever its name.

@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useAlbumHistory } from '../lib/albumHistory'
 import { useNow } from '../lib/clock'
-import { ago, count, longDate, resultWord } from '../lib/format'
+import { ago, count, downloadResultWord, longDate } from '../lib/format'
 import { changeTags, changeTitle, keyWord, reversible, runNote, stateClass, stateWord } from '../lib/history'
 import { useEditor } from '../stores/editor'
 import { useHistory } from '../stores/history'
@@ -72,7 +72,7 @@ const { openId, downloads, missingChange, toggle, downloadedAt } = useAlbumHisto
             <span class="sub ell"><span class="by">By {{ d.author || 'Unknown' }}</span><template v-if="d.format"> · {{ sources.formatLabel(d.source, d.format) }}</template></span>
           </span>
           <span role="cell"></span>
-          <span role="cell"><span class="pill" :class="d.status === 'running' ? 'run' : d.status">{{ resultWord(d.status) }}</span></span>
+          <span role="cell"><span class="pill" :class="d.status === 'running' ? 'run' : d.status">{{ downloadResultWord(d) }}</span></span>
           <RouterLink class="key sm r" :to="`/downloads/${d.id}`">Open</RouterLink>
         </div>
       </div>

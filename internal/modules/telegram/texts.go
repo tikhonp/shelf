@@ -110,9 +110,24 @@ func textDone(parts ...string) string {
 
 func textNothingToDownload() string { return "Done: nothing to download" }
 
-// textPartial is "Done with errors: 11 of 12 tracks".
-func textPartial(done, total int, noun string) string {
-	return fmt.Sprintf("Done with errors: %d of %s", done, count(total, noun))
+// textPartial is "Done with errors: 11 of 12 tracks", adding counts when some
+// tracks were unavailable alongside real failures.
+func textPartial(done, total int, noun string, failed, unavailable int) string {
+	base := fmt.Sprintf("Done with errors: %d of %s", done, count(total, noun))
+	if failed > 0 && unavailable > 0 {
+		return fmt.Sprintf("%s (%d failed, %d unavailable)", base, failed, unavailable)
+	}
+	return base
+}
+
+// textIncomplete is "Incomplete: 5 of 50 tracks (45 unavailable)", or
+// "Incomplete: 30 of 34 albums" for an artist or label collection.
+func textIncomplete(done, total int, noun string, unavailable int) string {
+	base := fmt.Sprintf("Incomplete: %d of %s", done, count(total, noun))
+	if unavailable > 0 {
+		return fmt.Sprintf("%s (%d unavailable)", base, unavailable)
+	}
+	return base
 }
 
 func textFailedWith(why string) string {

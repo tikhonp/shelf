@@ -20,7 +20,7 @@ const fresh = () => {
 test('Failures is the default', () => {
   const w = open()
   expect(w.find('[aria-checked="true"]').text()).toBe('Failures')
-  expect(w.text()).toContain('fails or ends with errors')
+  expect(w.text()).toContain('fails, ends with errors or is incomplete')
 })
 
 test('the choice is remembered', async () => {

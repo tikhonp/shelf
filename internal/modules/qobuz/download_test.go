@@ -377,3 +377,72 @@ func TestCancelledDownload(t *testing.T) {
 		t.Error("a cancel changed the health")
 	}
 }
+
+func TestNonStreamableTrackReportedUnavailable(t *testing.T) {
+	r := newRig(t).up()
+	rec := newRecorder()
+	p := &progress{s: r.s, rep: rec, root: t.TempDir()}
+	alb := &qobuzdl.Album{
+		Artist: qobuzdl.ArtistRef{Name: "Chris Potter"},
+		Tracks: []qobuzdl.Track{
+			{ID: "1", Title: "A", Streamable: true},
+			{ID: "2", Title: "B", Streamable: false},
+		},
+	}
+	p.ReleaseStart(qobuzdl.ReleaseInfo{
+		Album: alb,
+		Tracks: []qobuzdl.PlannedTrack{
+			{ID: "1", Position: 1, Title: "A"},
+			{ID: "2", Position: 2, Title: "B"},
+		},
+	})
+	if len(rec.plan) != 2 || rec.plan[0].Unavailable || !rec.plan[1].Unavailable {
+		t.Fatalf("plan %+v", rec.plan)
+	}
+	// A demo/non-streamable failure on a non-streamable track reports Unavailable.
+	p.TrackEnd(qobuzdl.TrackResult{Position: 2, Outcome: qobuzdl.OutcomeFailed, Err: errors.New("qobuzdl: demo track: getFileUrl answered nothing")})
+	if got := rec.last(2); !got.Unavailable || got.Err != nil {
+		t.Fatalf("demo on non-streamable track: %+v", got)
+	}
+	// Auth, subscription, and transfer errors on a non-streamable track stay real errors.
+	p.TrackEnd(qobuzdl.TrackResult{Position: 2, Outcome: qobuzdl.OutcomeFailed, Err: qobuzdl.ErrUserUncredentialed})
+	if got := rec.last(2); got.Unavailable || !errors.Is(got.Err, errStreamingAccess) {
+		t.Fatalf("uncredentialed on non-streamable track: %+v", got)
+	}
+	p.TrackEnd(qobuzdl.TrackResult{Position: 2, Outcome: qobuzdl.OutcomeFailed, Err: errors.New("connection reset")})
+	if got := rec.last(2); got.Unavailable || got.Err == nil || got.Err.Error() != "connection reset" {
+		t.Fatalf("network error on non-streamable track: %+v", got)
+	}
+	// A joined error combining ErrPreviewOnly with a transfer or API error stays a real failure.
+	joined := errors.Join(qobuzdl.ErrPreviewOnly, qobuzdl.ErrTransfer)
+	p.TrackEnd(qobuzdl.TrackResult{Position: 2, Outcome: qobuzdl.OutcomeFailed, Err: joined})
+	if got := rec.last(2); got.Unavailable || !errors.Is(got.Err, qobuzdl.ErrTransfer) {
+		t.Fatalf("joined preview+transfer error: %+v", got)
+	}
+	p.TrackEnd(qobuzdl.TrackResult{Position: 2, Outcome: qobuzdl.OutcomeFailed, Err: qobuzdl.ErrAuthentication})
+	if got := rec.last(2); got.Unavailable || got.Err == nil || r.s.Health(bg).OK {
+		t.Fatalf("expired token on non-streamable track: %+v health=%+v", got, r.s.Health(bg))
+	}
+
+	// Playlist SkipDemo tracks are reclassified out of OutcomeSkipped during collect
+	// (Unavailable when !Streamable, Err: errDemo when Streamable).
+	prec := newRecorder()
+	pp := &progress{s: r.s, rep: prec, root: t.TempDir(), unavailable: map[int]bool{2: true}}
+	prec.Done(2, source.TrackResult{Skipped: true})
+	prec.Done(3, source.TrackResult{Skipped: true})
+	var res source.DownloadResult
+	pp.collect(&qobuzdl.Result{
+		Kind: string(source.KindPlaylist),
+		Releases: []qobuzdl.Release{
+			{Status: qobuzdl.StatusDone},
+			{Status: qobuzdl.StatusSkipped, Skip: qobuzdl.SkipDemo},
+			{Status: qobuzdl.StatusSkipped, Skip: qobuzdl.SkipDemo},
+		},
+	}, &res)
+	if got := prec.last(2); !got.Unavailable || got.Skipped || got.Err != nil {
+		t.Fatalf("playlist unavailable demo track: %+v", got)
+	}
+	if got := prec.last(3); got.Unavailable || got.Skipped || !errors.Is(got.Err, errDemo) {
+		t.Fatalf("playlist streamable demo track: %+v", got)
+	}
+}

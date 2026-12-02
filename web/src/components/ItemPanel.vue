@@ -50,8 +50,11 @@ const firstTape = computed(() => tapes(item.value?.quality)[0])
 const facts = computed(() => {
   const it = item.value
   if (!it) return ''
-  const n = it.tracks?.length || it.track_count
-  return [it.year ? String(it.year) : '', n ? count(n, 'track') : '', duration(it.duration)].filter(Boolean).join(' · ')
+  const tracks = it.tracks ?? []
+  const n = tracks.length || it.track_count
+  const unavailable = tracks.filter((t) => t.unavailable).length
+  const trackText = unavailable > 0 ? `${tracks.length - unavailable} of ${count(tracks.length, 'track')} available` : n ? count(n, 'track') : ''
+  return [it.year ? String(it.year) : '', trackText, duration(it.duration)].filter(Boolean).join(' · ')
 })
 const sectionFacts = computed(() =>
   (item.value?.sections ?? [])

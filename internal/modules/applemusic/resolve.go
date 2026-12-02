@@ -103,6 +103,7 @@ func songTrack(r resource, position int) source.Track {
 	return source.Track{
 		ID: r.ID, Position: position, Disc: a.DiscNumber, Title: a.Name, Artist: a.ArtistName, ISRC: a.ISRC,
 		Explicit: a.ContentRating == "explicit", Duration: seconds(a.DurationInMillis), Quality: qualityFromTraits(a.AudioTraits),
+		Unavailable: a.PlayParams == nil,
 	}
 }
 

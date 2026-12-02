@@ -41,7 +41,10 @@ export function stateText(st?: ItemStatus): StateText | null {
     case 'running':
       return { led: 'run blink', text: `Downloading ${percent(st)}%` }
     case 'partial':
-      return { led: 'warn', text: 'Done with errors' }
+      return {
+        led: 'warn',
+        text: (st.tracks_unavailable ?? 0) > 0 && !(st.tracks_failed ?? 0) && !st.error ? 'Incomplete' : 'Done with errors',
+      }
     case 'failed':
       return { led: 'bad', text: 'Failed' }
     default:

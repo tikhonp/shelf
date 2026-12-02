@@ -162,7 +162,7 @@ The platform serves `GET /api/events` as server-sent events for the hub's eight 
 
 | Event | Fields |
 | --- | --- |
-| `download` | `id`, `parent_id`, `status`, `tracks_done`, `tracks_total`, `tracks_failed`, `current`, the title of the track being fetched, `bytes`, `error` |
+| `download` | `id`, `parent_id`, `status`, `tracks_done`, `tracks_total`, `tracks_failed`, `tracks_unavailable`, `current`, the title of the track being fetched, `bytes`, `error` |
 | `scan` | `scanning`, `count`, `last_scan` |
 | `source` | `id`, `ok`, `message`; for Apple Music also `wrapper`, the wrapper state, null when it doesn't answer |
 | `library` | The index's status, as `GET /api/library/index` answers it, when a walk starts, every 200 files it reads, and when it ends |
@@ -232,7 +232,7 @@ The API answers an album as `{"id", "folder", "title", "artist", "year", "tracks
 
 An unknown `/api` path answers a JSON 404 for any method. The client sees only an `echo.HTTPError`'s own message. For any other error it gets the status text, and the request log gets the error.
 
-The API answers a download as `{"id", "parent_id", "source", "kind", "item_id", "url", "format", "title", "artist", "cover_url", "status", "error", "tracks_total", "tracks_done", "tracks_failed", "bytes", "folder", "origin", "origin_user", "created_at", "started_at", "finished_at"}`, with null for an unset parent or time. `origin_user` is the Telegram user who asked, when the bot knows the name. The detail adds `tracks`, `children` and `provenance_path`. A link no source knows, a source that is unknown, switched off or can't do the request, and an unknown format answer 422. A source's own error in search or lookup answers 502 with a short message, and the log gets the error, since it may hold a URL with a token. A source that keeps refusing calls as too many answers 429 with "<source> is slowing us down, try again in a minute".
+The API answers a download as `{"id", "parent_id", "source", "kind", "item_id", "url", "format", "title", "artist", "cover_url", "status", "error", "tracks_total", "tracks_done", "tracks_failed", "tracks_unavailable", "bytes", "folder", "origin", "origin_user", "created_at", "started_at", "finished_at"}`, with null for an unset parent or time. `origin_user` is the Telegram user who asked, when the bot knows the name. The detail adds `tracks`, `children` and `provenance_path`. A link no source knows, a source that is unknown, switched off or can't do the request, and an unknown format answer 422. A source's own error in search or lookup answers 502 with a short message, and the log gets the error, since it may hold a URL with a token. A source that keeps refusing calls as too many answers 429 with "<source> is slowing us down, try again in a minute".
 
 ## Security
 

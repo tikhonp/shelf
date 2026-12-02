@@ -36,6 +36,7 @@ The decisions in force and why. When one changes, edit its row and the docs it t
 | A download that is canceled, or whose job fails, gets a `downloads.notify` job. | Those never reach their own `notify` step. |
 | Force fetches what is missing and leaves complete files alone. The bot's button says Fetch missing. | qobuz-dl-go and amdl skip complete files, and resume depends on that. |
 | A track a cancel or a shutdown cut off goes back to `pending`. | `tracks_failed` then counts only real failures. |
+| Catalog-unavailable tracks (such as unreleased songs on an upcoming album without Apple Music `playParams` or non-streamable Qobuz tracks) end `unavailable` instead of `failed`, and a partial download with only unavailable tracks shows as `Incomplete` rather than `Done with errors` without entering `downloaded_items`. | Keeps real errors distinct from unreleased or region-locked tracks, and lets a later retry or re-download fetch tracks added later instead of skipping the album as already downloaded. |
 | `/api/downloads` lists top-level downloads. An artist's or label's albums are in its detail. | An artist can have hundreds of albums. |
 | A module may register its source switched off through `source.Switch`, and shelf still recognises its links. | The bot can say "Apple Music is not set up in Shelf" instead of "unknown link". |
 | A source implements `source.LinkRefuser` for its links shelf can't download, such as music videos. | The bot names the reason without knowing the source. |
@@ -69,7 +70,7 @@ The decisions in force and why. When one changes, edit its row and the docs it t
 | A `credentialHandler:` line in service mode puts the wrapper in `error` until a sign-in or a restart. | On 2026-11-12 Apple stopped accepting the session while `/status` still listed the region. Status said signed in, and every download failed on `/key`. A failed `/key` alone doesn't prove it, because one song can fail for reasons of its own. |
 | The supervisor drops `request: GET /status` lines from its log and redacts the password and token heads. | The log reaches the Status page. |
 | The renderer parses the base amdl config as YAML nodes and writes the rendered file before a run. | Comments and key order stay, and Init must not write. |
-| A run that ends with `Error detected, exiting...` runs once more. Another failure fails the download. | amdl skips finished files, so the second run is cheap, and a song often passes on it. |
+| A run that ends with `Error detected, exiting...` runs once more only when an available song did not complete. | amdl skips finished files, so the second run is cheap when a song can recover, while skipping it when only catalog-unavailable songs failed avoids repeating pointless 404s. |
 | A Dolby Atmos download fails before amdl runs when no song has the `atmos` trait. | amdl would fail every song, exit 0, and leave a folder with only lyrics and a cover. |
 | Catalog tests use hand-written answers in the API's shape, plus recorded answers in `testdata/live` without Apple's editorial notes. | Editorial prose has no place in the repo. |
 

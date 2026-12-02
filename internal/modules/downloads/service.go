@@ -549,7 +549,7 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 // plans them again.
 func (s *Service) requeue(ctx context.Context, tx *sqlx.Tx, d Download, by string) error {
 	_, err := tx.ExecContext(ctx, `
-		UPDATE downloads SET status = 'queued', error = '', tracks_done = 0, tracks_failed = 0, bytes = 0,
+		UPDATE downloads SET status = 'queued', error = '', tracks_done = 0, tracks_failed = 0, tracks_unavailable = 0, bytes = 0,
 			started_at = NULL, finished_at = NULL, notified = 0
 		WHERE id = ?`, d.ID)
 	if err != nil {

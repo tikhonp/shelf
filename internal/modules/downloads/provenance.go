@@ -101,7 +101,7 @@ func (s *Service) provenance(d Download, p payload, tracks []Track) string {
 		if t.ISRC != "" {
 			cols = append(cols, "ISRC "+t.ISRC)
 		}
-		if q := t.quality(); !q.IsZero() && t.Status != "failed" {
+		if q := t.quality(); !q.IsZero() && t.Status != "failed" && t.Status != "unavailable" {
 			cols = append(cols, q.Short())
 		}
 		cols = append(cols, t.Status)
@@ -137,17 +137,19 @@ func requestedBy(d Download) string {
 // oneLine keeps a catalog value from starting a line of its own.
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-// AppendProvenance appends block to <folder>/shelf.txt, unless a block for
-// the same download is there already, which a resumed finish step would
-// otherwise add twice. Blocks are separated by one empty line. A new file
-// gets mode 0644; an existing one keeps its owner and mode.
+// AppendProvenance appends block to <folder>/shelf.txt, unless a matching
+// block for the same download run is there already, which a resumed finish
+// step would otherwise add twice. A later retry of the same download has a
+// new Started time or updated track results and appends a new block. Blocks
+// are separated by one empty line. A new file gets mode 0644; an existing
+// one keeps its owner and mode.
 func AppendProvenance(folder string, id int64, block string) error {
 	file := filepath.Join(folder, ProvenanceFile)
 	old, err := os.ReadFile(file)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if hasBlock(old, id) {
+	if hasBlock(old, id, block) {
 		return nil
 	}
 	var out bytes.Buffer
@@ -169,18 +171,47 @@ func AppendProvenance(folder string, id int64, block string) error {
 	return f.Close()
 }
 
-// hasBlock reports whether data has a block whose first line names id.
-func hasBlock(data []byte, id int64) bool {
-	want := header(id)
+// blockFingerprint drops the Finished line so a resumed finish step matches
+// the block it already wrote, while a retry (even within the same second)
+// whose Started time or track outcomes changed produces a different value.
+func blockFingerprint(block string) string {
+	var b strings.Builder
+	for line := range strings.SplitSeq(block, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || strings.HasPrefix(line, "Finished: ") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// hasBlock reports whether data has a block for id matching block (ignoring
+// Finished, which changes if finish resumes after a crash).
+func hasBlock(data []byte, id int64, block string) bool {
+	wantHeader := header(id)
+	wantFP := blockFingerprint(block)
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	start := true
+	var cur []string
+	flush := func() bool {
+		if len(cur) == 0 {
+			return false
+		}
+		match := cur[0] == wantHeader && blockFingerprint(strings.Join(cur, "\n")) == wantFP
+		cur = cur[:0]
+		return match
+	}
 	for sc.Scan() {
 		l := strings.TrimRight(sc.Text(), "\r")
-		if start && l == want {
-			return true
+		if l == "" {
+			if flush() {
+				return true
+			}
+			continue
 		}
-		start = l == ""
+		cur = append(cur, l)
 	}
-	return false
+	return flush()
 }

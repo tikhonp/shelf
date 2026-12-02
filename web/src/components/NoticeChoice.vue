@@ -7,8 +7,8 @@ const settings = useSettings()
 
 const levels: { id: NoticeLevel; label: string; about: string }[] = [
   { id: 'off', label: 'Off', about: 'No notice when a download ends.' },
-  { id: 'failures', label: 'Failures', about: 'A notice when a download fails or ends with errors.' },
-  { id: 'all', label: 'All', about: 'A notice when any download finishes, fails or ends with errors.' },
+  { id: 'failures', label: 'Failures', about: 'A notice when a download fails, ends with errors or is incomplete.' },
+  { id: 'all', label: 'All', about: 'A notice when any download finishes, fails, ends with errors or is incomplete.' },
 ]
 const about = computed(() => levels.find((l) => l.id === settings.notices)?.about)
 </script>

@@ -4,7 +4,7 @@ import { RouterLink, useRouter } from 'vue-router'
 import { errorText, get } from '../api/client'
 import type { DownloadStatus, DownloadTrack, LibraryPage } from '../api/types'
 import { useNow } from '../lib/clock'
-import { clockSeconds, elapsed, originWord, resultWord, size, took } from '../lib/format'
+import { clockSeconds, downloadResultWord, elapsed, originWord, resultWord, size, took } from '../lib/format'
 import { percent } from '../lib/lamps'
 import { short } from '../lib/quality'
 import { usePhone } from '../lib/viewport'
@@ -79,7 +79,15 @@ const pills: Record<DownloadStatus, string> = { queued: 'queued', running: 'run'
 const pillText = computed(() => {
   const v = d.value
   if (!v) return ''
-  return v.status === 'partial' ? `${resultWord(v.status)} · ${v.tracks_done} of ${v.tracks_total}` : resultWord(v.status)
+  return v.status === 'partial' ? `${downloadResultWord(v)} · ${v.tracks_done} of ${v.tracks_total}` : downloadResultWord(v)
+})
+
+const unavailableNote = computed(() => {
+  const v = d.value
+  if (!v || v.status !== 'partial' || v.tracks_unavailable <= 0) return ''
+  const src = sources.name(v.source)
+  if (v.tracks_unavailable === 1) return `1 track is not available on ${src}. Retry later if it becomes available.`
+  return `${v.tracks_unavailable} tracks are not available on ${src}. Retry later if more tracks become available.`
 })
 
 const fileName = (t: DownloadTrack) => t.path.split('/').pop() || t.title
@@ -91,6 +99,8 @@ function trackState(t: DownloadTrack): { led: string; text: string } {
       return { led: 'ok', text: 'Done' }
     case 'skipped':
       return { led: 'ok', text: 'Skipped' }
+    case 'unavailable':
+      return { led: 'off', text: 'Unavailable' }
     case 'failed':
       return { led: 'bad', text: 'Failed' }
     case 'running':
@@ -149,6 +159,7 @@ function trackState(t: DownloadTrack): { led: string; text: string } {
         </dl>
 
         <div v-if="d.error" class="note" role="status"><span class="led bad"></span><p>{{ d.error }}</p></div>
+        <div v-else-if="unavailableNote" class="note" role="status"><span class="led warn"></span><p>{{ unavailableNote }}</p></div>
 
         <div v-if="d.folder || d.provenance_path" class="panel col g8">
           <template v-if="d.folder"><span class="px t3 small-h">Release folder</span><code class="mono path">{{ d.folder }}</code></template>
@@ -161,7 +172,7 @@ function trackState(t: DownloadTrack): { led: string; text: string } {
           <RouterLink v-for="c in d.children" :key="c.id" class="row kid plain" :to="`/downloads/${c.id}`">
             <Cover :url="c.cover_url" :size="36" />
             <span class="ell">{{ c.title || c.url }}</span>
-            <span class="pill" :class="pills[c.status]">{{ resultWord(c.status) }}</span>
+            <span class="pill" :class="pills[c.status]">{{ downloadResultWord(c) }}</span>
           </RouterLink>
         </section>
 
@@ -170,7 +181,7 @@ function trackState(t: DownloadTrack): { led: string; text: string } {
           <div class="rows" role="table" aria-label="Tracks">
             <div v-for="t in d.tracks" :key="t.position" class="row trk" role="row">
               <span role="cell" class="t3 num r xs">{{ t.position }}</span>
-              <span role="cell" class="ell sm" :title="t.path">{{ fileName(t) }}</span>
+              <span role="cell" class="ell sm" :class="{ t3: t.status === 'unavailable' }" :title="t.path">{{ fileName(t) }}</span>
               <span role="cell" class="st"><span class="led" :class="trackState(t).led"></span>{{ trackState(t).text }}</span>
               <span v-if="t.error" class="xs bad-text why">{{ t.error }}</span>
             </div>

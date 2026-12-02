@@ -6,9 +6,9 @@ Every download writes `shelf.txt` into its release folder: the album folder, the
 
 - The download job's `finish` step writes it, after the source returns its files.
 - If the file exists, shelf appends a block. A folder that got a single track and later the whole album keeps both blocks.
-- A block whose first line names the same download ID is not written again, so a resumed `finish` step adds no duplicate.
+- A block matching an existing block for the same download ID (ignoring `Finished`) is not written again, so a resumed `finish` step adds no duplicate. A later retry of a partial download has a new `Started` time or updated track results and appends its updated block.
 - An artist or label download writes nothing itself. Each of its album downloads writes into its own folder.
-- A `partial` download writes its block too, with the failed tracks marked. A `failed` download with no files writes nothing.
+- A `partial` download writes its block too, with failed and unavailable tracks marked. A `failed` download with no files writes nothing.
 - UTF-8 with LF line endings, mode 0644, owned by shelf's UID like the audio files.
 
 ## Format
@@ -79,6 +79,6 @@ Tracks:
 | `Requested by` | `Web`, `CLI`, or `Telegram @username, user <id>`. |
 | `Started`, `Finished` | RFC 3339 in the configured display time zone (`SHELF_TIMEZONE`, default `UTC`). |
 | `Tools` | shelf's version and the tool that wrote the files. |
-| `Tracks` | Position, file name, the track's catalog ID after the word the source uses for a track, ISRC, format, and `done`, `skipped` or `failed`. A failed track without a file shows its title and no format. shelf leaves out empty columns. |
+| `Tracks` | Position, file name, the track's catalog ID after the word the source uses for a track, ISRC, format, and `done`, `skipped`, `unavailable` or `failed`. An unavailable or failed track without a file shows its title and no format. shelf leaves out empty columns. |
 
 Later versions may add keys. Readers ignore keys they don't know and never depend on line order other than the first line.

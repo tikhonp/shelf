@@ -17,12 +17,18 @@ const playlist = () => props.item.ref.kind === 'playlist'
     <div v-for="t in item.tracks ?? []" :key="t.id" class="row" :class="phone ? 'g-trk-ph' : 'g-trk'" role="row">
       <span role="cell" class="t3 num r sm">{{ t.position }}</span>
       <span role="cell" class="two">
-        <span class="line g8 name"><ItemTitle :title="t.title" :version="t.version" :explicit="t.explicit" /></span>
-        <span v-if="playlist() && t.artist" class="sub ell">{{ t.artist }}</span>
+        <span class="line g8 name" :class="{ t3: t.unavailable }"><ItemTitle :title="t.title" :version="t.version" :explicit="t.explicit" /></span>
+        <span v-if="phone && t.unavailable" class="sub ell">{{ [playlist() ? t.artist : '', 'Unavailable'].filter(Boolean).join(' · ') }}</span>
+        <span v-else-if="playlist() && t.artist" class="sub ell">{{ t.artist }}</span>
       </span>
       <span role="cell" class="t2 num r sm">{{ duration(t.duration) }}</span>
-      <span v-if="!phone" role="cell"><Tapes :quality="t.quality" /></span>
-      <span role="cell"><ItemAction :item-ref="trackRef(t)" :title="t.title" :quality="t.quality" :status="t.status" :cover="item.cover_url" :layout="phone ? 'narrow' : 'track'" /></span>
+      <span v-if="!phone" role="cell">
+        <span v-if="t.unavailable" class="st"><span class="led off"></span>Unavailable</span>
+        <Tapes v-else :quality="t.quality" />
+      </span>
+      <span role="cell">
+        <ItemAction v-if="!t.unavailable" :item-ref="trackRef(t)" :title="t.title" :quality="t.quality" :status="t.status" :cover="item.cover_url" :layout="phone ? 'narrow' : 'track'" />
+      </span>
     </div>
   </div>
 </template>

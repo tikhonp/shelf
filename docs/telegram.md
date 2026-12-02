@@ -33,7 +33,7 @@ The bot edits the message while the download moves:
 | queued | `Queued, 2 ahead`, or `Queued` when nothing waits before it | Cancel, Open in Shelf |
 | running | `Downloading, 3 of 12 tracks`, or `Downloading` before the count is known | Cancel, Open in Shelf |
 | done | `Done: 12 tracks, FLAC 24-bit 96 kHz, 1.2 GB` | Open in Shelf |
-| partial | `Done with errors: 11 of 12 tracks` | Retry, Open in Shelf |
+| partial | `Done with errors: 11 of 12 tracks`, `Done with errors: 4 of 50 tracks (1 failed, 45 unavailable)`, or `Incomplete: 5 of 50 tracks (45 unavailable)` when no track failed | Retry, Open in Shelf |
 | failed | `Failed: <error>` | Retry, Open in Shelf |
 | canceled | `Canceled` | Retry |
 | skipped | `Already downloaded on 1 Oct 2026` | Fetch missing, Open in Shelf |
@@ -58,7 +58,7 @@ Download all queues the artist download, which expands into one download per alb
 | --- | --- |
 | running | `Downloading, 12 of 34 albums` |
 | done | `Done: 34 albums, 12 GB`, or `Done: nothing to download` |
-| partial | `Done with errors: 30 of 34 albums` |
+| partial | `Done with errors: 30 of 34 albums`, or `Incomplete: 30 of 34 albums` when no track failed and only unavailable tracks remain |
 
 The other states read as for an album. An album counts as done when it ended done or skipped.
 

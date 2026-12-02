@@ -56,9 +56,10 @@ type fakeApple struct {
 	// fail401 answers the next calls 401 and rotates the token.
 	fail401 int
 	// fail429 answers the next calls 429, with retryAfter when set.
-	fail429     int
-	retryAfter  string
-	refuseViews bool
+	fail429       int
+	retryAfter    string
+	refuseViews   bool
+	upcomingStage int
 }
 
 func newFakeApple(t *testing.T) *fakeApple {
@@ -136,6 +137,35 @@ func (f *fakeApple) serve(w http.ResponseWriter, r *http.Request) {
 		f.fixture(w, "album.json")
 	case p == "albums/1440000000/tracks" && q.Get("offset") == "2":
 		f.fixture(w, "album-tracks-2.json")
+	case p == "albums/1440000090" && q.Get("include") == "tracks,artists":
+		// upcomingStage controls how many tracks of album 1440000090 have playParams (default 1).
+		stage := f.upcomingStage
+		if stage <= 0 {
+			stage = 1
+		}
+		pp := func(id string, avail bool) string {
+			if !avail {
+				return ""
+			}
+			return fmt.Sprintf(`,"playParams":{"id":"%s","kind":"song"}`, id)
+		}
+		_, _ = fmt.Fprintf(w, `{"data":[{"id":"1440000090","type":"albums","attributes":{"name":"Upcoming Score","artistName":"Northern Static","releaseDate":"2026-12-11","trackCount":3,"isComplete":%t,"isPrerelease":%t,"audioTraits":["atmos","lossless","lossy-stereo"]},"relationships":{"tracks":{"data":[`+
+			`{"id":"1440000091","type":"songs","attributes":{"name":"Shoreline","artistName":"Northern Static","trackNumber":1,"discNumber":1,"durationInMillis":201500,"audioTraits":["lossless"]%s}},`+
+			`{"id":"1440000092","type":"songs","attributes":{"name":"Undertow","artistName":"Northern Static","trackNumber":2,"discNumber":1,"audioTraits":["atmos","lossless"]%s}},`+
+			`{"id":"1440000093","type":"songs","attributes":{"name":"Breakwater","artistName":"Northern Static","trackNumber":3,"discNumber":1,"audioTraits":["lossless"]%s}}`+
+			`]}}}]}`,
+			stage >= 3, stage < 3,
+			pp("1440000091", stage >= 1),
+			pp("1440000092", stage >= 2),
+			pp("1440000093", stage >= 3),
+		)
+	case p == "albums/1440000099" && q.Get("include") == "tracks,artists":
+		_, _ = w.Write([]byte(`{"data":[{"id":"1440000099","type":"albums","attributes":{"name":"Unreleased Album","artistName":"Northern Static","releaseDate":"2027-01-01","trackCount":2,"isComplete":false,"isPrerelease":true,"audioTraits":["lossless"]},"relationships":{"tracks":{"data":[` +
+			`{"id":"1440000991","type":"songs","attributes":{"name":"Track 1","artistName":"Northern Static","trackNumber":1,"discNumber":1,"audioTraits":["lossless"]}},` +
+			`{"id":"1440000992","type":"songs","attributes":{"name":"Track 2","artistName":"Northern Static","trackNumber":2,"discNumber":1,"audioTraits":["lossless"]}}` +
+			`]}}}]}`))
+	case p == "songs/1440000092":
+		_, _ = w.Write([]byte(`{"data":[{"id":"1440000092","type":"songs","attributes":{"name":"Track 2","artistName":"Northern Static","albumName":"Upcoming Score","trackNumber":2,"discNumber":1,"audioTraits":["lossless"]}}]}`))
 	case p == "albums/1109714933" && q.Get("include") == "tracks,artists":
 		f.fixture(w, "live/album-1109714933.json")
 	case p == "songs/1440000002":
@@ -493,6 +523,65 @@ func fakeAMDL(mode string, args []string) int {
 		fmt.Println("=======  [✔ ] Completed: 2/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: 1  =======")
 		fmt.Println("Error detected, exiting...")
 		return 1
+	case "upcoming":
+		// Counts runs in FAKE_STATE. FAKE_STAGE (1..3, default 1) sets how many
+		// tracks are playable. FAKE_FAIL_AVAIL=1 fails track 1 on run 1.
+		// FAKE_GHOST_FIRST=1 claims track 1 completed on run 1 without writing the file.
+		state := os.Getenv("FAKE_STATE")
+		b, _ := os.ReadFile(state)
+		run := len(b) + 1
+		if state != "" {
+			_ = os.WriteFile(state, append(b, 'x'), 0o644)
+		}
+		stage := 1
+		if v := os.Getenv("FAKE_STAGE"); v == "2" {
+			stage = 2
+		} else if v == "3" {
+			stage = 3
+		}
+		fmt.Println("Queue 1 of 1: Album")
+		fmt.Println(filepath.Base(dir))
+		songs := []string{"Shoreline", "Undertow", "Breakwater"}
+		var addedList []added
+		failed := 0
+		for i, song := range songs {
+			num := i + 1
+			fmt.Printf("Track %d of 3: songs\n", num)
+			if num > stage {
+				fmt.Printf("Unavailable, trying to dl aac-lc\n%02d. %s\n", num, song)
+				fmt.Println("Failed to dl aac-lc via lite-server: lite-server /webplayback returned code=404 msg=webplayback not available")
+				failed++
+				continue
+			}
+			fmt.Printf("%02d. %s\n", num, song)
+			p := filepath.Join(dir, fmt.Sprintf("%02d. %s.flac", num, song))
+			if num == 1 && os.Getenv("FAKE_FAIL_AVAIL") == "1" && run == 1 {
+				fmt.Println("Failed to run v4: lite-server /key returned code=500 msg=internal error")
+				failed++
+				continue
+			}
+			if num == 1 && os.Getenv("FAKE_GHOST_FIRST") == "1" && run == 1 {
+				fmt.Printf("Conversion completed in 200ms: %02d. %s.flac\n", num, song)
+				continue
+			}
+			if _, err := os.Stat(p); err == nil {
+				fmt.Println("Converted track already exists locally.")
+			} else {
+				_ = os.MkdirAll(dir, 0o755)
+				_ = os.WriteFile(p, flacHeader(24, 96000), 0o644)
+				fmt.Printf("Conversion completed in 200ms: %02d. %s.flac\n", num, song)
+			}
+			addedList = append(addedList, added{Path: p, Artist: "Northern Static", ArtistID: "111", Album: "Upcoming Score", Song: song})
+		}
+		if failed > 0 {
+			fmt.Printf("=======  [✔ ] Completed: %d/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: %d  =======\n", 3-failed, failed)
+			fmt.Println("Error detected, exiting...")
+			return 1
+		}
+		fmt.Println("=======  [✔ ] Completed")
+		out, _ := json.Marshal(addedList)
+		fmt.Println(string(out))
+		return 0
 	case "fail_listed":
 		// Exits 1 after printing a JSON list where only track 1 exists on disk.
 		fmt.Println("Queue 1 of 1: Album")

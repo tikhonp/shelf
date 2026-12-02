@@ -41,16 +41,19 @@ func (s *Service) statuses(ctx context.Context, refs []source.Ref, out map[sourc
 		args = append(args, r.Source, string(r.Kind), r.ID)
 	}
 	var rows []struct {
-		ID          int64  `db:"id"`
-		Source      string `db:"source"`
-		Kind        string `db:"kind"`
-		ItemID      string `db:"item_id"`
-		Status      string `db:"status"`
-		TracksDone  int    `db:"tracks_done"`
-		TracksTotal int    `db:"tracks_total"`
+		ID                int64  `db:"id"`
+		Source            string `db:"source"`
+		Kind              string `db:"kind"`
+		ItemID            string `db:"item_id"`
+		Status            string `db:"status"`
+		Error             string `db:"error"`
+		TracksDone        int    `db:"tracks_done"`
+		TracksTotal       int    `db:"tracks_total"`
+		TracksFailed      int    `db:"tracks_failed"`
+		TracksUnavailable int    `db:"tracks_unavailable"`
 	}
 	if err := s.db.R.SelectContext(ctx, &rows, `
-		SELECT id, source, kind, item_id, status, tracks_done, tracks_total FROM downloads
+		SELECT id, source, kind, item_id, status, error, tracks_done, tracks_total, tracks_failed, tracks_unavailable FROM downloads
 		WHERE (source, kind, item_id) IN (VALUES `+values+`) ORDER BY id`, args...); err != nil {
 		return err
 	}
@@ -69,7 +72,8 @@ func (s *Service) statuses(ctx context.Context, refs []source.Ref, out map[sourc
 	last := map[source.Ref]source.Status{}
 	for _, r := range rows { // oldest first, so the newest wins
 		ref := source.Ref{Source: r.Source, Kind: source.Kind(r.Kind), ID: r.ItemID}
-		st := source.Status{State: r.Status, DownloadID: r.ID, TracksDone: r.TracksDone, TracksTotal: r.TracksTotal}
+		st := source.Status{State: r.Status, DownloadID: r.ID, TracksDone: r.TracksDone, TracksTotal: r.TracksTotal,
+			TracksFailed: r.TracksFailed, TracksUnavailable: r.TracksUnavailable, Error: r.Error}
 		if !Status(r.Status).Final() {
 			active[ref] = st
 		}

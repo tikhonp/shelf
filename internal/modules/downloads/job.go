@@ -349,11 +349,13 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	done, failed := 0, 0
+	done, failed, unavailable := 0, 0, 0
 	for i := range tracks {
 		switch tracks[i].Status {
 		case "done", "skipped":
 			done++
+		case "unavailable":
+			unavailable++
 		case "pending", "running":
 			tracks[i].Status, tracks[i].Error = "failed", "not downloaded"
 			failed++
@@ -362,14 +364,14 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 		}
 	}
 	status := Done
-	if d.Error != "" || failed > 0 {
+	if d.Error != "" || failed > 0 || unavailable > 0 {
 		status = Failed
 		if done > 0 {
 			status = Partial
 		}
 	}
 	finished := s.now()
-	d.Status, d.TracksDone, d.TracksFailed, d.FinishedAt = status, done, failed, finished.Time
+	d.Status, d.TracksDone, d.TracksFailed, d.TracksUnavailable, d.FinishedAt = status, done, failed, unavailable, finished.Time
 
 	var folders []string
 	if p.Result != nil {
@@ -394,8 +396,8 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE downloads SET status = ?, tracks_done = ?, tracks_failed = ?, finished_at = ? WHERE id = ?`,
-			status, done, failed, finished, d.ID); err != nil {
+			UPDATE downloads SET status = ?, tracks_done = ?, tracks_failed = ?, tracks_unavailable = ?, finished_at = ? WHERE id = ?`,
+			status, done, failed, unavailable, finished, d.ID); err != nil {
 			return err
 		}
 		if status == Done && d.Ref.Kind != source.KindArtist && d.Ref.Kind != source.KindLabel {
@@ -418,7 +420,11 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	r.Log().Info("Finished: %s, %d of %d tracks", status, done, len(tracks))
+	if unavailable > 0 {
+		r.Log().Info("Finished: %s, %d of %d tracks (%d unavailable)", status, done, len(tracks), unavailable)
+	} else {
+		r.Log().Info("Finished: %s, %d of %d tracks", status, done, len(tracks))
+	}
 	s.publish(d, "")
 	if parent.ID != 0 {
 		s.publish(parent, "")
@@ -537,21 +543,28 @@ func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJ
 		return p, err
 	}
 	var kids []struct {
-		Status       string `db:"status"`
-		TracksTotal  int    `db:"tracks_total"`
-		TracksDone   int    `db:"tracks_done"`
-		TracksFailed int    `db:"tracks_failed"`
-		Bytes        int64  `db:"bytes"`
+		Status            string `db:"status"`
+		Error             string `db:"error"`
+		TracksTotal       int    `db:"tracks_total"`
+		TracksDone        int    `db:"tracks_done"`
+		TracksFailed      int    `db:"tracks_failed"`
+		TracksUnavailable int    `db:"tracks_unavailable"`
+		Bytes             int64  `db:"bytes"`
 	}
 	if err := tx.SelectContext(ctx, &kids, `
-		SELECT status, tracks_total, tracks_done, tracks_failed, bytes FROM downloads WHERE parent_id = ?`, id); err != nil {
+		SELECT status, error, tracks_total, tracks_done, tracks_failed, tracks_unavailable, bytes FROM downloads WHERE parent_id = ?`, id); err != nil {
 		return p, err
 	}
-	total, done, failed, bytes := 0, 0, 0, int64(0)
+	total, done, failed, unavailable, bytes := 0, 0, 0, 0, int64(0)
+	childProblem := false
 	count := map[Status]int{}
 	for _, k := range kids {
-		total, done, failed, bytes = total+k.TracksTotal, done+k.TracksDone, failed+k.TracksFailed, bytes+k.Bytes
-		count[Status(k.Status)]++
+		total, done, failed, unavailable, bytes = total+k.TracksTotal, done+k.TracksDone, failed+k.TracksFailed, unavailable+k.TracksUnavailable, bytes+k.Bytes
+		ks := Status(k.Status)
+		count[ks]++
+		if ks == Failed || ks == Canceled || k.Error != "" || k.TracksFailed > 0 || (ks == Partial && k.TracksUnavailable == 0) {
+			childProblem = true
+		}
 	}
 	n := len(kids)
 	status, msg := Partial, p.Error
@@ -575,8 +588,25 @@ func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJ
 	if p.Status.Final() && status == Running {
 		status = p.Status
 	}
+	// A partial collection that holds both unavailable tracks and a child
+	// that failed or was canceled with zero track failures must not read as
+	// unavailable-only.
+	if n > 0 && status == Partial && failed == 0 && unavailable > 0 && childProblem && msg == "" {
+		switch {
+		case count[Failed] == 1:
+			msg = "1 album failed"
+		case count[Failed] > 1:
+			msg = fmt.Sprintf("%d albums failed", count[Failed])
+		case count[Canceled] == 1:
+			msg = "1 album canceled"
+		case count[Canceled] > 1:
+			msg = fmt.Sprintf("%d albums canceled", count[Canceled])
+		default:
+			msg = "some albums ended with errors"
+		}
+	}
 	was := p.Status
-	p.Status, p.Error, p.TracksTotal, p.TracksDone, p.TracksFailed, p.Bytes = status, msg, total, done, failed, bytes
+	p.Status, p.Error, p.TracksTotal, p.TracksDone, p.TracksFailed, p.TracksUnavailable, p.Bytes = status, msg, total, done, failed, unavailable, bytes
 	var finished any
 	if status.Final() {
 		// A parent that had ended keeps its time.
@@ -588,9 +618,9 @@ func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJ
 		p.FinishedAt = time.Time{}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE downloads SET status = ?, error = ?, tracks_total = ?, tracks_done = ?, tracks_failed = ?, bytes = ?,
+		UPDATE downloads SET status = ?, error = ?, tracks_total = ?, tracks_done = ?, tracks_failed = ?, tracks_unavailable = ?, bytes = ?,
 			finished_at = ?
-		WHERE id = ?`, status, msg, total, done, failed, bytes, finished, id); err != nil {
+		WHERE id = ?`, status, msg, total, done, failed, unavailable, bytes, finished, id); err != nil {
 		return p, err
 	}
 	if status.Final() && !was.Final() && !ownJob {

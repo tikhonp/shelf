@@ -103,7 +103,7 @@ func sourceTrack(t *qobuzdl.Track, pos int, fallback string) source.Track {
 	return source.Track{
 		ID: t.ID, Position: pos, Disc: t.MediaNumber, Title: t.Title, Version: t.Version,
 		Artist: cmp.Or(t.Performer.Name, fallback), ISRC: t.ISRC, Explicit: t.ParentalWarning, Duration: t.Duration,
-		Quality: quality(t.HiresStreamable, t.MaximumBitDepth, t.MaximumSamplingRate),
+		Quality: quality(t.HiresStreamable, t.MaximumBitDepth, t.MaximumSamplingRate), Unavailable: !t.Streamable,
 	}
 }
 

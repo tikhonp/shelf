@@ -31,10 +31,11 @@ CREATE TABLE downloads (
     cover_url     TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'partial', 'failed', 'canceled', 'skipped')),
     error         TEXT NOT NULL DEFAULT '' CHECK (length(error) <= 4100),
-    tracks_total  INTEGER NOT NULL DEFAULT 0,
-    tracks_done   INTEGER NOT NULL DEFAULT 0,
-    tracks_failed INTEGER NOT NULL DEFAULT 0,
-    bytes         INTEGER NOT NULL DEFAULT 0,
+    tracks_total       INTEGER NOT NULL DEFAULT 0,
+    tracks_done        INTEGER NOT NULL DEFAULT 0,
+    tracks_failed      INTEGER NOT NULL DEFAULT 0,
+    tracks_unavailable INTEGER NOT NULL DEFAULT 0,
+    bytes              INTEGER NOT NULL DEFAULT 0,
     folder        TEXT NOT NULL DEFAULT '',   -- the release folder, relative to the music root
     origin        TEXT NOT NULL CHECK (origin IN ('web', 'telegram', 'cli')),
     origin_ref    TEXT NOT NULL DEFAULT '{}', -- JSON: chat_id, request_message_id, status_message_id, status_is_text, user_id, username
@@ -56,7 +57,7 @@ CREATE TABLE download_tracks (
     title       TEXT NOT NULL,
     artist      TEXT NOT NULL DEFAULT '',
     isrc        TEXT NOT NULL DEFAULT '',
-    status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'skipped', 'failed')),
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'skipped', 'unavailable', 'failed')),
     path        TEXT NOT NULL DEFAULT '',     -- relative to the music root
     codec       TEXT NOT NULL DEFAULT '',     -- 'flac', 'alac', 'aac', 'ec-3', 'mp3'
     bit_depth   INTEGER,
@@ -84,7 +85,7 @@ CREATE TABLE downloaded_items (
 Rules:
 
 - A download's `status` moves from `queued` to `running` to one of `done`, `partial`, `failed` or `canceled`. `skipped` is set at creation and never changes. Retry moves `failed`, `partial` and `canceled` back to `queued`, clears `error`, the counts, the times and `notified`, and points `job_id` at a new job.
-- `partial` means some tracks failed. The release folder stays where the source left it; for Qobuz that is an `[INCOMPLETE]` folder.
+- `partial` means some tracks failed or are unavailable on the source (such as unreleased tracks on an upcoming album). When no track failed and only unavailable tracks remain (`tracks_unavailable > 0`, `tracks_failed = 0`, no error), the UI and Telegram bot label it `Incomplete` instead of `Done with errors`. The release folder stays where the source left it; for Qobuz that is an `[INCOMPLETE]` folder.
 - `error` says why a download failed. A running download with an error has failed in `resolve` or `fetch` and will end at `finish`. An artist or label without albums ends `failed` if `resolve` recorded an error, and otherwise ends `done` with "nothing to download" there.
 - `finish` marks a track that never ended, because the source stopped or skipped it, `failed` with "not downloaded".
 - A track a cancel or a shutdown cut off goes back to `pending`, even when the source ends it as failed or never reports it, as a killed amdl does. So `tracks_failed` of a `canceled` download counts only tracks that failed before the cancel.

@@ -155,6 +155,215 @@ func TestFinishPartial(t *testing.T) {
 	}
 }
 
+type upcomingSource struct {
+	id         string
+	availCount atomic.Int32 // how many of 3 tracks are available (1..3)
+	failAlbum  atomic.Bool  // makes alb-fail fail during Item()
+}
+
+func (u *upcomingSource) ID() string                           { return u.id }
+func (u *upcomingSource) Name() string                         { return "Upcoming" }
+func (u *upcomingSource) Health(context.Context) source.Health { return source.Health{OK: true} }
+func (u *upcomingSource) Formats() []source.Format {
+	return []source.Format{{ID: u.id + ":flac", Label: "FLAC", Description: "FLAC", Default: true}}
+}
+func (u *upcomingSource) Item(_ context.Context, ref source.Ref) (source.Item, error) {
+	if ref.Kind == source.KindArtist {
+		items := []source.Item{
+			{Ref: source.Ref{Source: u.id, Kind: source.KindAlbum, ID: "alb-1"}, Title: "Upcoming Score", Artist: "Justice"},
+		}
+		if u.failAlbum.Load() {
+			items = append(items, source.Item{Ref: source.Ref{Source: u.id, Kind: source.KindAlbum, ID: "alb-fail"}, Title: "Broken Album", Artist: "Justice"})
+		} else {
+			items = append(items, source.Item{Ref: source.Ref{Source: u.id, Kind: source.KindAlbum, ID: "alb-done"}, Title: "Done Album", Artist: "Justice"})
+		}
+		return source.Item{
+			Ref: ref, Title: "Justice", Artist: "Justice",
+			Sections: []source.Section{{ID: "albums", Title: "Albums", Items: items}},
+		}, nil
+	}
+	if ref.ID == "alb-fail" {
+		return source.Item{}, errors.New("lookup failed")
+	}
+	if ref.ID == "alb-done" {
+		return source.Item{
+			Ref: ref, Title: "Done Album", Artist: "Justice", TrackCount: 1,
+			Tracks: []source.Track{{ID: "d1", Position: 1, Disc: 1, Title: "Only Track"}},
+		}, nil
+	}
+	n := int(u.availCount.Load())
+	return source.Item{
+		Ref: ref, Title: "Upcoming Score", Artist: "Justice", TrackCount: 3,
+		Tracks: []source.Track{
+			{ID: "t1", Position: 1, Disc: 1, Title: "Opening", Unavailable: n < 1},
+			{ID: "t2", Position: 2, Disc: 1, Title: "Track 2", Unavailable: n < 2},
+			{ID: "t3", Position: 3, Disc: 1, Title: "Track 3", Unavailable: n < 3},
+		},
+	}, nil
+}
+func (u *upcomingSource) Download(_ context.Context, req source.DownloadRequest, rep source.Reporter) (source.DownloadResult, error) {
+	if req.Ref.ID == "alb-done" {
+		folder := filepath.Join(u.id, "Justice - Done Album")
+		abs := filepath.Join(req.MusicDir, folder)
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return source.DownloadResult{}, err
+		}
+		rel := filepath.Join(folder, "01. Only Track.flac")
+		if err := os.WriteFile(filepath.Join(req.MusicDir, rel), []byte("audio"), 0o644); err != nil {
+			return source.DownloadResult{}, err
+		}
+		rep.Done(1, source.TrackResult{Path: rel, Quality: source.Quality{Codec: "flac", BitDepth: 16, SampleRate: 44100}, Size: 5})
+		return source.DownloadResult{Folders: []string{folder}, Files: []string{rel}, Tool: "test"}, nil
+	}
+	n := int(u.availCount.Load())
+	folder := filepath.Join(u.id, "Justice - Upcoming Score")
+	abs := filepath.Join(req.MusicDir, folder)
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return source.DownloadResult{}, err
+	}
+	res := source.DownloadResult{Folders: []string{folder}, Tool: "test"}
+	names := []string{"01. Opening.flac", "02. Track 2.flac", "03. Track 3.flac"}
+	for pos := 1; pos <= 3; pos++ {
+		if pos > n {
+			rep.Done(pos, source.TrackResult{Unavailable: true})
+			continue
+		}
+		rel := filepath.Join(folder, names[pos-1])
+		full := filepath.Join(req.MusicDir, rel)
+		_, err := os.Stat(full)
+		skipped := err == nil
+		if !skipped {
+			if err := os.WriteFile(full, []byte("audio"), 0o644); err != nil {
+				return res, err
+			}
+		}
+		res.Files = append(res.Files, rel)
+		rep.Done(pos, source.TrackResult{Path: rel, Quality: source.Quality{Codec: "flac", BitDepth: 16, SampleRate: 44100}, Size: 5, Skipped: skipped})
+	}
+	return res, nil
+}
+
+func TestFinishUnavailableAndRetryWhenReleased(t *testing.T) {
+	r := newRig(t)
+	up := &upcomingSource{id: "upcoming"}
+	up.availCount.Store(1)
+	if err := r.reg.Add(up); err != nil {
+		t.Fatal(err)
+	}
+	r.start()
+	ref := source.Ref{Source: "upcoming", Kind: source.KindAlbum, ID: "alb-1"}
+	d := r.queue(QueueRequest{Ref: ref})
+	r.h.Drain()
+
+	det := r.get(d.ID)
+	if det.Status != Partial || det.TracksDone != 1 || det.TracksFailed != 0 || det.TracksUnavailable != 2 || det.Error != "" {
+		t.Fatalf("%+v", det.Download)
+	}
+	if det.Tracks[0].Status != "done" || det.Tracks[1].Status != "unavailable" || det.Tracks[1].Error != "" || det.Tracks[2].Status != "unavailable" {
+		t.Fatalf("%+v", det.Tracks)
+	}
+	if n := r.count(`SELECT count(*) FROM downloaded_items`); n != 0 {
+		t.Fatal("an incomplete album was recorded in downloaded_items")
+	}
+	st, err := r.svc.Statuses(bg, []source.Ref{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := st[ref]; s.State != "partial" || s.TracksDone != 1 || s.TracksTotal != 3 || s.TracksFailed != 0 || s.TracksUnavailable != 2 || s.Error != "" {
+		t.Fatalf("status %+v", s)
+	}
+
+	// Track 2 releases: a fresh Queue (without Force) runs again instead of
+	// skipping, keeps track 1 skipped, fetches track 2, and remains partial.
+	up.availCount.Store(2)
+	d2 := r.queue(QueueRequest{Ref: ref})
+	if d2.Status == Skipped {
+		t.Fatal("fresh queue after incomplete download was skipped")
+	}
+	r.h.Drain()
+	det2 := r.get(d2.ID)
+	if det2.Status != Partial || det2.TracksDone != 2 || det2.TracksFailed != 0 || det2.TracksUnavailable != 1 {
+		t.Fatalf("partial->partial: %+v", det2.Download)
+	}
+	if det2.Tracks[0].Status != "skipped" || det2.Tracks[1].Status != "done" || det2.Tracks[2].Status != "unavailable" {
+		t.Fatalf("tracks after fresh queue: %+v", det2.Tracks)
+	}
+	if n := r.count(`SELECT count(*) FROM downloaded_items`); n != 0 {
+		t.Fatal("partial->partial was recorded in downloaded_items")
+	}
+
+	// Track 3 releases: retrying download 1 within the same clock second still
+	// completes, records downloaded_items, and appends an updated block to shelf.txt.
+	up.availCount.Store(3)
+	if _, err := r.svc.Retry(bg, d.ID, "web"); err != nil {
+		t.Fatal(err)
+	}
+	r.h.Drain()
+
+	det = r.get(d.ID)
+	if det.Status != Done || det.TracksDone != 3 || det.TracksFailed != 0 || det.TracksUnavailable != 0 {
+		t.Fatalf("after retry: %+v", det.Download)
+	}
+	if det.Tracks[0].Status != "skipped" || det.Tracks[1].Status != "skipped" || det.Tracks[2].Status != "done" {
+		t.Fatalf("tracks after retry: %+v", det.Tracks)
+	}
+	if n := r.count(`SELECT count(*) FROM downloaded_items`); n != 1 {
+		t.Fatalf("downloaded_items=%d, want 1", n)
+	}
+	st, err = r.svc.Statuses(bg, []source.Ref{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st[ref].State != "in_library" {
+		t.Fatalf("status after done: %+v", st[ref])
+	}
+	txt, err := os.ReadFile(filepath.Join(r.cfg.MusicDir, det.ProvenancePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(txt), "Music Shelf download 1\n") != 2 || strings.Count(string(txt), "Music Shelf download 2\n") != 1 ||
+		!strings.Contains(string(txt), "  3  Track 3  track t3  unavailable\n") ||
+		!strings.Contains(string(txt), "  3  03. Track 3.flac  track t3  FLAC 16/44.1  done\n") {
+		t.Fatalf("shelf.txt:\n%s", txt)
+	}
+}
+
+func TestCollectionParentUnavailableVsFailedChild(t *testing.T) {
+	// Done child + incomplete child: parent is Partial with TracksUnavailable > 0,
+	// TracksFailed == 0, and no error.
+	r := newRig(t)
+	up := &upcomingSource{id: "upcoming"}
+	up.availCount.Store(1)
+	if err := r.reg.Add(up); err != nil {
+		t.Fatal(err)
+	}
+	r.start()
+	artRef := source.Ref{Source: "upcoming", Kind: source.KindArtist, ID: "art-1"}
+	d := r.queue(QueueRequest{Ref: artRef})
+	r.h.Drain()
+	det := r.get(d.ID)
+	if det.Status != Partial || det.TracksDone != 2 || det.TracksFailed != 0 || det.TracksUnavailable != 2 || det.Error != "" {
+		t.Fatalf("incomplete artist: %+v", det.Download)
+	}
+
+	// Incomplete child + child that failed during resolve (0 tracks failed):
+	// parent records an error so UI/Telegram/catalog do not call it Incomplete.
+	up.failAlbum.Store(true)
+	d2 := r.queue(QueueRequest{Ref: source.Ref{Source: "upcoming", Kind: source.KindArtist, ID: "art-2"}})
+	r.h.Drain()
+	det2 := r.get(d2.ID)
+	if det2.Status != Partial || det2.TracksUnavailable != 2 || det2.TracksFailed != 0 || det2.Error != "1 album failed" {
+		t.Fatalf("artist with failed child: %+v", det2.Download)
+	}
+	st, err := r.svc.Statuses(bg, []source.Ref{{Source: "upcoming", Kind: source.KindArtist, ID: "art-2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := st[source.Ref{Source: "upcoming", Kind: source.KindArtist, ID: "art-2"}]; s.Error != "1 album failed" {
+		t.Fatalf("catalog status for artist with failed child: %+v", s)
+	}
+}
+
 func TestFinishFailedWithoutFiles(t *testing.T) {
 	r := newRig(t)
 	r.src.Hook = func(context.Context, source.Ref, int) error { return errors.New("the CDN refused") }

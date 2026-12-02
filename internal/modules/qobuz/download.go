@@ -160,9 +160,10 @@ func allTracksRestricted(r *qobuzdl.Release) bool {
 // work folder, so Done goes out twice: at TrackEnd, to move the counts while
 // the download runs, and in collect with the final path.
 type progress struct {
-	s    *Source
-	rep  source.Reporter
-	root string
+	s           *Source
+	rep         source.Reporter
+	root        string
+	unavailable map[int]bool
 }
 
 // ReleaseStart plans the tracks. The plan replaces the tracks resolve stored
@@ -181,10 +182,14 @@ func (p *progress) ReleaseStart(r qobuzdl.ReleaseInfo) {
 			known[t.Position] = t
 		}
 	}
+	p.unavailable = map[int]bool{}
 	tracks := make([]source.Track, len(r.Tracks))
 	for i, t := range r.Tracks {
 		tracks[i] = source.Track{ID: t.ID, Position: t.Position, Disc: t.DiscNumber, Title: t.Title, ISRC: t.ISRC,
-			Duration: t.Duration, Artist: cmp.Or(known[t.Position].Artist, fallback)}
+			Duration: t.Duration, Artist: cmp.Or(known[t.Position].Artist, fallback), Unavailable: known[t.Position].Unavailable}
+		if tracks[i].Unavailable {
+			p.unavailable[t.Position] = true
+		}
 		if r.Playlist != nil {
 			tracks[i].Disc = 0
 		}
@@ -217,8 +222,21 @@ func (p *progress) TrackEnd(t qobuzdl.TrackResult) {
 		err = errStreamingAccess
 	} else if isExpired(err) {
 		err = p.s.failed(err)
+	} else if p.unavailable[t.Position] && isUnavailableTrackErr(err) {
+		p.rep.Done(t.Position, source.TrackResult{Unavailable: true})
+		return
 	}
 	p.rep.Done(t.Position, source.TrackResult{Err: err})
+}
+
+func isUnavailableTrackErr(err error) bool {
+	var apiErr *qobuzdl.APIError
+	if errors.Is(err, qobuzdl.ErrTransfer) || errors.Is(err, qobuzdl.ErrInvalidAppSecret) || errors.As(err, &apiErr) {
+		return false
+	}
+	return errors.Is(err, qobuzdl.ErrNonStreamable) ||
+		errors.Is(err, qobuzdl.ErrPreviewOnly) ||
+		strings.Contains(err.Error(), "demo track")
 }
 
 // Log passes on the lines Python shows. Some end in a newline.
@@ -262,6 +280,23 @@ func (p *progress) collect(out *qobuzdl.Result, res *source.DownloadResult) {
 	for _, f := range folders {
 		if rel, ok := p.rel(f); ok {
 			res.Folders = append(res.Folders, rel)
+		}
+	}
+	if out.Kind == string(source.KindPlaylist) {
+		// endUnstartedTrack reports a demo-only playlist track as OutcomeSkipped
+		// because qobuz-dl-go marks the per-track release StatusSkipped with
+		// SkipDemo. Reclassify it so a playlist with missing demo tracks does
+		// not end done and enter downloaded_items.
+		for i, rel := range out.Releases {
+			if len(rel.Tracks) > 0 || rel.Status != qobuzdl.StatusSkipped || rel.Skip != qobuzdl.SkipDemo {
+				continue
+			}
+			pos := i + 1
+			if p.unavailable[pos] {
+				p.rep.Done(pos, source.TrackResult{Unavailable: true})
+			} else {
+				p.rep.Done(pos, source.TrackResult{Err: errDemo})
+			}
 		}
 	}
 	for _, t := range out.Tracks() {

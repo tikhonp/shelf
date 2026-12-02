@@ -86,3 +86,42 @@ test('with the whole discography in the library there is nothing to confirm', as
   await keys(w, 'Download all')!.trigger('click')
   expect(keys(w, 'Download 0')!.attributes('disabled')).toBeDefined()
 })
+
+test('upcoming album shows available track count and marks unavailable tracks', async () => {
+  useSources().list = [source('applemusic', 'Apple Music')]
+  const upcoming = item('applemusic', 'alb-upcoming', {
+    title: 'Grand Theft Auto VI: Original Score',
+    artist: 'Justice',
+    year: 2026,
+    track_count: 3,
+    status: { state: 'partial', download_id: 36, tracks_done: 1, tracks_total: 3, tracks_failed: 0, tracks_unavailable: 2 },
+    tracks: [
+      { id: 't1', position: 1, title: 'Starting From Zero', duration: 191, quality: { badge: 'Lossless' } },
+      { id: 't2', position: 2, title: 'Track 2', quality: {}, unavailable: true },
+      { id: 't3', position: 3, title: 'Track 3', quality: {}, unavailable: true },
+    ],
+  })
+  stubApi({ '/api/items/applemusic/album/alb-upcoming': upcoming })
+  const wrapper = mount(ItemPanel, {
+    props: { itemRef: upcoming.ref },
+    global: { plugins: [pinia, createAppRouter(createMemoryHistory())] },
+  })
+  await flushPromises()
+  const text = wrapper.text()
+  expect(text).toContain('1 of 3 tracks available')
+  expect(text).toContain('Incomplete')
+  expect(text).toContain('Unavailable')
+  expect(wrapper.findAll('button[aria-label^="Download Track"]')).toHaveLength(0)
+  expect(wrapper.findAll('button[aria-label="Download Starting From Zero"]')).toHaveLength(1)
+
+  // With a download-level error on a partial status, StateLine shows Done with errors.
+  const errored = { ...upcoming, status: { ...upcoming.status!, error: 'amdl exited with code 1' } }
+  stubApi({ '/api/items/applemusic/album/alb-upcoming': errored })
+  const wrapperErr = mount(ItemPanel, {
+    props: { itemRef: errored.ref },
+    global: { plugins: [pinia, createAppRouter(createMemoryHistory())] },
+  })
+  await flushPromises()
+  expect(wrapperErr.text()).toContain('Done with errors')
+  expect(wrapperErr.text()).not.toContain('Incomplete')
+})

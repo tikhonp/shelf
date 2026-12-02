@@ -231,17 +231,18 @@ type Item struct {
 
 // Track is one track of an album or playlist.
 type Track struct {
-	ID       string  `json:"id"`
-	Position int     `json:"position"` // 1..n in release order
-	Disc     int     `json:"disc,omitempty"`
-	Title    string  `json:"title"`
-	Version  string  `json:"version,omitempty"`
-	Artist   string  `json:"artist,omitempty"`
-	ISRC     string  `json:"isrc,omitempty"`
-	Explicit bool    `json:"explicit,omitempty"`
-	Duration int     `json:"duration,omitempty"` // seconds
-	Quality  Quality `json:"quality"`
-	Status   *Status `json:"status,omitempty"`
+	ID          string  `json:"id"`
+	Position    int     `json:"position"` // 1..n in release order
+	Disc        int     `json:"disc,omitempty"`
+	Title       string  `json:"title"`
+	Version     string  `json:"version,omitempty"`
+	Artist      string  `json:"artist,omitempty"`
+	ISRC        string  `json:"isrc,omitempty"`
+	Explicit    bool    `json:"explicit,omitempty"`
+	Duration    int     `json:"duration,omitempty"` // seconds
+	Quality     Quality `json:"quality"`
+	Unavailable bool    `json:"unavailable,omitempty"`
+	Status      *Status `json:"status,omitempty"`
 }
 
 // Section is a named group of an artist's or label's items.
@@ -254,10 +255,13 @@ type Section struct {
 // Status is what shelf knows of an item's downloads.
 type Status struct {
 	// State is "in_library", "queued", "running", "partial" or "failed".
-	State       string `json:"state"`
-	DownloadID  int64  `json:"download_id,omitempty"`
-	TracksDone  int    `json:"tracks_done,omitempty"`
-	TracksTotal int    `json:"tracks_total,omitempty"`
+	State             string `json:"state"`
+	DownloadID        int64  `json:"download_id,omitempty"`
+	TracksDone        int    `json:"tracks_done,omitempty"`
+	TracksTotal       int    `json:"tracks_total,omitempty"`
+	TracksFailed      int    `json:"tracks_failed,omitempty"`
+	TracksUnavailable int    `json:"tracks_unavailable,omitempty"`
+	Error             string `json:"error,omitempty"`
 }
 
 // Format is what a download can ask a source for.
@@ -345,6 +349,8 @@ type TrackResult struct {
 	Size    int64
 	// Skipped means the file was already complete.
 	Skipped bool
+	// Unavailable means the source catalog does not offer this track yet or in this region.
+	Unavailable bool
 	// Err is set when the track failed.
 	Err error
 }

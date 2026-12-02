@@ -1,5 +1,21 @@
 import { expect, test } from 'vitest'
-import { ago, clock, count, duration, elapsed, finishedAt, longDate, originWord, releaseDate, resultWord, size, took } from './format'
+import {
+  ago,
+  clock,
+  count,
+  downloadResultWord,
+  duration,
+  elapsed,
+  finishedAt,
+  isIncompleteOnly,
+  longDate,
+  originWord,
+  partialSummary,
+  releaseDate,
+  resultWord,
+  size,
+  took,
+} from './format'
 
 test('durations', () => {
   expect(duration(252)).toBe('4:12')
@@ -61,6 +77,14 @@ test('a release date stays on its day', () => {
 
 test('results and who asked', () => {
   expect(resultWord('partial')).toBe('Done with errors')
+  expect(isIncompleteOnly({ status: 'partial', tracks_failed: 0, tracks_unavailable: 45, error: '' })).toBe(true)
+  expect(isIncompleteOnly({ status: 'partial', tracks_failed: 1, tracks_unavailable: 45, error: '' })).toBe(false)
+  expect(isIncompleteOnly({ status: 'partial', tracks_failed: 0, tracks_unavailable: 0, error: '' })).toBe(false)
+  expect(downloadResultWord({ status: 'partial', tracks_failed: 0, tracks_unavailable: 45, error: '' })).toBe('Incomplete')
+  expect(downloadResultWord({ status: 'partial', tracks_failed: 1, tracks_unavailable: 45, error: '' })).toBe('Done with errors')
+  expect(partialSummary({ tracks_done: 5, tracks_total: 50, tracks_failed: 0, tracks_unavailable: 45 })).toBe('5 of 50 tracks · 45 unavailable')
+  expect(partialSummary({ tracks_done: 4, tracks_total: 50, tracks_failed: 1, tracks_unavailable: 45 })).toBe('4 of 50 tracks · 1 failed · 45 unavailable')
+  expect(partialSummary({ tracks_done: 11, tracks_total: 12, tracks_failed: 1, tracks_unavailable: 0 })).toBe('11 of 12 tracks')
   expect(originWord('web')).toBe('Web')
   expect(originWord('telegram', 'tikhon')).toBe('@tikhon')
   expect(originWord('telegram')).toBe('Telegram')

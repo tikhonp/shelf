@@ -102,6 +102,32 @@ export function resultWord(status: DownloadStatus): string {
   return results[status]
 }
 
+export interface DownloadCounts {
+  status: DownloadStatus
+  tracks_done: number
+  tracks_total: number
+  tracks_failed: number
+  tracks_unavailable: number
+  error?: string
+}
+
+// isIncompleteOnly is true when a partial download had no failures and stopped
+// short only because some tracks are unavailable on the source.
+export function isIncompleteOnly(d: Pick<DownloadCounts, 'status' | 'tracks_failed' | 'tracks_unavailable' | 'error'>): boolean {
+  return d.status === 'partial' && d.tracks_unavailable > 0 && d.tracks_failed === 0 && !d.error
+}
+
+export function downloadResultWord(d: Pick<DownloadCounts, 'status' | 'tracks_failed' | 'tracks_unavailable' | 'error'>): string {
+  return isIncompleteOnly(d) ? 'Incomplete' : resultWord(d.status)
+}
+
+export function partialSummary(d: Pick<DownloadCounts, 'tracks_done' | 'tracks_total' | 'tracks_failed' | 'tracks_unavailable'>): string {
+  const parts = [`${d.tracks_done} of ${d.tracks_total} tracks`]
+  if (d.tracks_failed > 0 && d.tracks_unavailable > 0) parts.push(`${d.tracks_failed} failed`)
+  if (d.tracks_unavailable > 0) parts.push(`${d.tracks_unavailable} unavailable`)
+  return parts.join(' · ')
+}
+
 // originWord is who asked: Web, or the Telegram user's name when the bot knows it.
 export function originWord(origin: string, user = ''): string {
   if (origin === 'web') return 'Web'

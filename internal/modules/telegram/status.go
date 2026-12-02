@@ -420,7 +420,16 @@ func (v view) state() string {
 		}
 		return textDone(count(done, noun), delivered(v.det.Tracks).Words(), size(d.Bytes))
 	case downloads.Partial:
-		return textPartial(done, total, noun)
+		if d.Ref.Kind.Collection() {
+			if collectionIncompleteOnly(d.Download, v.det.Children) {
+				return textIncomplete(done, total, noun, 0)
+			}
+			return textPartial(done, total, noun, 0, 0)
+		}
+		if d.Error == "" && d.TracksFailed == 0 && d.TracksUnavailable > 0 {
+			return textIncomplete(done, total, noun, d.TracksUnavailable)
+		}
+		return textPartial(done, total, noun, d.TracksFailed, d.TracksUnavailable)
 	case downloads.Failed:
 		return textFailedWith(cut(d.Error, maxError))
 	case downloads.Canceled:
@@ -432,6 +441,29 @@ func (v view) state() string {
 		return textAlreadyOn(v.since.In(v.tz).Format("2 Jan 2006"))
 	}
 	return string(d.Status)
+}
+
+// collectionIncompleteOnly reports whether a partial artist or label download
+// stopped short only because some albums had unavailable tracks, with no
+// failed, canceled, or errored children.
+func collectionIncompleteOnly(d downloads.Download, children []downloads.Download) bool {
+	if d.Error != "" || d.TracksFailed != 0 || d.TracksUnavailable <= 0 || len(children) == 0 {
+		return false
+	}
+	hasIncomplete := false
+	for _, c := range children {
+		switch c.Status {
+		case downloads.Done, downloads.Skipped:
+		case downloads.Partial:
+			if c.Error != "" || c.TracksFailed != 0 || c.TracksUnavailable <= 0 {
+				return false
+			}
+			hasIncomplete = true
+		default:
+			return false
+		}
+	}
+	return hasIncomplete
 }
 
 // progressLine is "Downloading, 3 of 12 tracks", or "Downloading" before

@@ -361,6 +361,135 @@ func TestDownloadReconcileNonZeroExit(t *testing.T) {
 	}
 }
 
+func TestDownloadUpcomingAlbumUnavailableTracks(t *testing.T) {
+	upcoming := source.Ref{Source: ID, Kind: source.KindAlbum, ID: "1440000090"}
+	unreleased := source.Ref{Source: ID, Kind: source.KindAlbum, ID: "1440000099"}
+	unavailSong := source.Ref{Source: ID, Kind: source.KindTrack, ID: "1440000092"}
+
+	// Catalog marks tracks without playParams unavailable.
+	r := newRig(t)
+	it, err := r.s.Item(bg, upcoming)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(it.Tracks) != 3 || it.Tracks[0].Unavailable || !it.Tracks[1].Unavailable || !it.Tracks[2].Unavailable {
+		t.Fatalf("catalog tracks: %+v", it.Tracks)
+	}
+
+	// When every available track completes on pass 1, amdl is NOT run a second
+	// time, unavailable tracks are never marked started, and collect reports
+	// them as Unavailable rather than failed.
+	state := filepath.Join(t.TempDir(), "runs")
+	rep, res, _, err := r.download("upcoming", upcoming, FormatALAC, "FAKE_STATE="+state)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if b, _ := os.ReadFile(state); len(b) != 1 {
+		t.Fatalf("amdl ran %d times, want 1", len(b))
+	}
+	if !slices.Equal(rep.started, []int{1}) {
+		t.Fatalf("started %v, want [1]", rep.started)
+	}
+	if d := rep.done[1]; d.Err != nil || d.Unavailable || d.Skipped || d.Path != folder+"/01. Shoreline.flac" {
+		t.Fatalf("track 1: %+v", d)
+	}
+	for _, pos := range []int{2, 3} {
+		if d := rep.done[pos]; d.Err != nil || !d.Unavailable {
+			t.Fatalf("track %d: %+v", pos, d)
+		}
+	}
+	if !slices.Equal(res.Folders, []string{folder}) || len(res.Files) != 1 {
+		t.Fatalf("%+v", res)
+	}
+
+	// When an available track fails on pass 1 alongside unavailable tracks,
+	// amdl DOES run a second pass to recover the available track.
+	r = newRig(t)
+	state = filepath.Join(t.TempDir(), "runs-retry")
+	rep, res, _, err = r.download("upcoming", upcoming, FormatALAC, "FAKE_STATE="+state, "FAKE_FAIL_AVAIL=1")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if b, _ := os.ReadFile(state); len(b) != 2 {
+		t.Fatalf("amdl ran %d times, want 2", len(b))
+	}
+	if d := rep.done[1]; d.Err != nil || d.Unavailable || d.Path != folder+"/01. Shoreline.flac" {
+		t.Fatalf("track 1 after pass 2: %+v", d)
+	}
+	for _, pos := range []int{2, 3} {
+		if d := rep.done[pos]; d.Err != nil || !d.Unavailable {
+			t.Fatalf("track %d: %+v", pos, d)
+		}
+	}
+
+	// When pass 1 claims completion in stdout but the file is missing on disk,
+	// Shelf does NOT skip pass 2; pass 2 runs and writes the file.
+	r = newRig(t)
+	state = filepath.Join(t.TempDir(), "runs-ghost")
+	rep, res, _, err = r.download("upcoming", upcoming, FormatALAC, "FAKE_STATE="+state, "FAKE_GHOST_FIRST=1")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if b, _ := os.ReadFile(state); len(b) != 2 {
+		t.Fatalf("ghost pass 1: amdl ran %d times, want 2", len(b))
+	}
+	if d := rep.done[1]; d.Err != nil || d.Unavailable || d.Path != folder+"/01. Shoreline.flac" {
+		t.Fatalf("track 1 after ghost recovery: %+v", d)
+	}
+
+	// Album-level Atmos trait from an unreleased track must not let an Atmos
+	// download run when no currently available song has Atmos.
+	_, _, args, err := r.download("upcoming", upcoming, FormatAtmos)
+	if err == nil || err.Error() != "Upcoming Score has no Dolby Atmos version" || args != "" {
+		t.Fatalf("atmos on upcoming: err=%v args=%q", err, args)
+	}
+
+	// Availability growing across attempts: stage 1 -> stage 2 (partial->partial)
+	// -> stage 3 (done), skipping existing files and skipping pass 2 on partial runs.
+	r = newRig(t)
+	state = filepath.Join(t.TempDir(), "stage1")
+	rep, res, _, err = r.download("upcoming", upcoming, FormatALAC, "FAKE_STATE="+state, "FAKE_STAGE=1")
+	if err != nil || len(res.Files) != 1 || rep.done[1].Skipped || !rep.done[2].Unavailable || !rep.done[3].Unavailable {
+		t.Fatalf("stage 1: err=%v res=%+v done=%+v", err, res, rep.done)
+	}
+	r.apple.mu.Lock()
+	r.apple.upcomingStage = 2
+	r.apple.mu.Unlock()
+	state = filepath.Join(t.TempDir(), "stage2")
+	rep, res, _, err = r.download("upcoming", upcoming, FormatALAC, "FAKE_STATE="+state, "FAKE_STAGE=2")
+	if err != nil || len(res.Files) != 2 || !rep.done[1].Skipped || rep.done[2].Skipped || rep.done[2].Err != nil || !rep.done[3].Unavailable {
+		t.Fatalf("stage 2: err=%v res=%+v done=%+v", err, res, rep.done)
+	}
+	if b, _ := os.ReadFile(state); len(b) != 1 {
+		t.Fatalf("stage 2 ran amdl %d times, want 1", len(b))
+	}
+	r.apple.mu.Lock()
+	r.apple.upcomingStage = 3
+	r.apple.mu.Unlock()
+	state = filepath.Join(t.TempDir(), "stage3")
+	rep, res, _, err = r.download("upcoming", upcoming, FormatALAC, "FAKE_STATE="+state, "FAKE_STAGE=3")
+	if err != nil || len(res.Files) != 3 || !rep.done[1].Skipped || !rep.done[2].Skipped || rep.done[3].Skipped || rep.done[3].Err != nil {
+		t.Fatalf("stage 3: err=%v res=%+v done=%+v", err, res, rep.done)
+	}
+
+	// An album or single song with zero available tracks fails before running amdl.
+	r = newRig(t)
+	rep, _, args, err = r.download("upcoming", unreleased, FormatALAC)
+	if err == nil || err.Error() != "Unreleased Album has no available songs on Apple Music" || args != "" {
+		t.Fatalf("err=%v args=%q", err, args)
+	}
+	if !rep.done[1].Unavailable || !rep.done[2].Unavailable {
+		t.Fatalf("unreleased tracks: %+v", rep.done)
+	}
+	rep, _, args, err = r.download("upcoming", unavailSong, FormatALAC)
+	if err == nil || err.Error() != "Track 2 is not available on Apple Music" || args != "" {
+		t.Fatalf("err=%v args=%q", err, args)
+	}
+	if !rep.done[1].Unavailable {
+		t.Fatalf("unavail song: %+v", rep.done)
+	}
+}
+
 func TestRecoverEdgeCases(t *testing.T) {
 	// Duplicate titles: when only the second "Intro" completes, recovery
 	// keeps its position instead of shifting it onto the first "Intro".
@@ -501,6 +630,18 @@ func TestMatchSongs(t *testing.T) {
 	}
 	if !slices.Equal(got, []int{1, 3, 4, 0}) {
 		t.Fatalf("%v", got)
+	}
+
+	// Duplicate title where the first occurrence is unavailable: matching must
+	// pick the available track instead of overwriting the unavailable slot.
+	dup := []source.Track{
+		{Position: 1, Title: "Intro", Unavailable: true},
+		{Position: 2, Title: "Intro"},
+	}
+	assigned = map[int]bool{}
+	cursor = 0
+	if p := match(dup, assigned, &cursor, "Intro"); p != 2 {
+		t.Fatalf("duplicate unavailable/available matched %d, want 2", p)
 	}
 }
 

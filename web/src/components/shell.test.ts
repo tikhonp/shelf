@@ -538,3 +538,44 @@ test('DownloadPanel shows the reconnect refresh 503 error instead of staying on 
   expect(wrapper.text()).toContain('temporarily unavailable')
   expect(wrapper.text()).not.toContain('Loading')
 })
+
+test('DownloadPanel and HistoryList show Incomplete clearly for upcoming albums with unavailable tracks', async () => {
+  const upcoming = download(36, {
+    source: 'applemusic',
+    title: 'Grand Theft Auto VI: Original Score',
+    artist: 'Justice',
+    status: 'partial',
+    tracks_total: 50,
+    tracks_done: 5,
+    tracks_failed: 0,
+    tracks_unavailable: 45,
+    folder: 'apple-music/Justice - Grand Theft Auto VI_ Original Score (2026)[16B-44.1kHz]',
+  })
+  stubApi({
+    ...routes(libraryOnlyRoutes),
+    '/api/sources': [
+      source('applemusic', 'Apple Music', {
+        formats: [{ id: 'applemusic:alac', label: 'ALAC', description: 'Apple Music ALAC', default: true }],
+      }),
+    ],
+    '/api/downloads?status=queued,running': list([]),
+    '/api/downloads?status=done,': list([upcoming]),
+    '/api/downloads?status=failed': list([]),
+    '/api/downloads/36': {
+      ...upcoming,
+      provenance_path: `${upcoming.folder}/shelf.txt`,
+      children: [],
+      tracks: [
+        { position: 1, disc: 1, item_id: '1', title: 'Starting From Zero', artist: 'Justice', status: 'done', path: `${upcoming.folder}/01. Starting From Zero.flac`, codec: 'flac', bit_depth: 16, sample_rate: 44100, size: 20_000_000, error: '' },
+        { position: 2, disc: 1, item_id: '2', title: 'Track 2', artist: 'Justice', status: 'unavailable', path: '', codec: '', bit_depth: 0, sample_rate: 0, size: 0, error: '' },
+      ],
+    },
+  })
+  const { wrapper } = await mountAt('/downloads/36')
+  const text = wrapper.text()
+  expect(text).toContain('Incomplete · 5 of 50')
+  expect(text).toContain('Justice · 5 of 50 tracks · 45 unavailable')
+  expect(text).toContain('45 tracks are not available on Apple Music. Retry later if more tracks become available.')
+  expect(text).toContain('Unavailable')
+  expect(text).not.toContain('Done with errors')
+})

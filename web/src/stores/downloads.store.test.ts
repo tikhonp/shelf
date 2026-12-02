@@ -23,6 +23,7 @@ const event = (id: number, over: Partial<DownloadEvent> = {}): DownloadEvent => 
   tracks_done: 0,
   tracks_total: 0,
   tracks_failed: 0,
+  tracks_unavailable: 0,
   current: '',
   bytes: 0,
   error: '',
@@ -218,7 +219,26 @@ test('a notice says why and links to its download', async () => {
 })
 
 test('a partial download counts its tracks', async () => {
-  expect((await ended('failures', 'partial')).notice).toMatchObject({ sub: '11 of 12 tracks', lamp: 'warn' })
+  expect((await ended('failures', 'partial')).notice).toMatchObject({ title: 'Done with errors', sub: '11 of 12 tracks', lamp: 'warn' })
+  expect(
+    (await ended('failures', 'partial', { tracks_done: 5, tracks_total: 50, tracks_failed: 0, tracks_unavailable: 45 })).notice,
+  ).toMatchObject({ title: 'Incomplete', sub: '5 of 50 tracks · 45 unavailable', lamp: 'warn' })
+  expect(
+    (await ended('failures', 'partial', { tracks_done: 4, tracks_total: 50, tracks_failed: 1, tracks_unavailable: 45 })).notice,
+  ).toMatchObject({ title: 'Done with errors', sub: '4 of 50 tracks · 1 failed · 45 unavailable', lamp: 'warn' })
+  const withErr = await ended('failures', 'partial', {
+    tracks_done: 5,
+    tracks_total: 50,
+    tracks_failed: 0,
+    tracks_unavailable: 45,
+    error: 'amdl exited with code 1',
+  })
+  expect(withErr.notice).toMatchObject({ title: 'Done with errors', sub: '5 of 50 tracks · 45 unavailable', lamp: 'warn' })
+  expect(withErr.liveStatus({ source: 'qobuz', kind: 'album', id: 'album-1' })).toMatchObject({
+    state: 'partial',
+    tracks_unavailable: 45,
+    error: 'amdl exited with code 1',
+  })
 })
 
 test('a result reaches the desktop', async () => {

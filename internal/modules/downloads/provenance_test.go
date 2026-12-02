@@ -29,6 +29,7 @@ func fixture() (Download, payload, []Track) {
 		{Position: 1, ItemID: "11111111", ISRC: "XX0000000001", Status: "done", Path: "qobuz/Northern Static - Low Tide Hymns/01 - Shoreline.flac", Codec: "flac", BitDepth: 24, SampleRate: 96000},
 		{Position: 2, ItemID: "11111112", ISRC: "XX0000000002", Status: "skipped", Path: "qobuz/Northern Static - Low Tide Hymns/02 - Undertow.flac", Codec: "flac", BitDepth: 24, SampleRate: 96000},
 		{Position: 3, ItemID: "11111113", Title: "Breakwater", Status: "failed", Error: "refused"},
+		{Position: 4, ItemID: "11111114", Title: "Track 4", Status: "unavailable"},
 	}
 	return d, p, tracks
 }
@@ -59,6 +60,7 @@ Tracks:
   1  01 - Shoreline.flac  track 11111111  ISRC XX0000000001  FLAC 24/96  done
   2  02 - Undertow.flac  track 11111112  ISRC XX0000000002  FLAC 24/96  skipped
   3  Breakwater  track 11111113  failed
+  4  Track 4  track 11111114  unavailable
 `
 	if got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
@@ -149,5 +151,23 @@ func TestProvenanceSkipsSameDownload(t *testing.T) {
 	}
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
 		t.Fatalf("mode changed to %v", fi.Mode().Perm())
+	}
+
+	// A resumed finish step with the same Started time and tracks (even with a
+	// different Finished time) is skipped, while a retry — even within the same
+	// second — whose Started time or track results changed appends a new block.
+	_ = os.Remove(path)
+	run1 := "Music Shelf download 10\nStarted: 2026-12-03T00:42:26+03:00\nFinished: 2026-12-03T00:43:15+03:00\nTracks:\n  1  a.flac  done\n  2  Track 2  unavailable\n"
+	run1Resumed := "Music Shelf download 10\nStarted: 2026-12-03T00:42:26+03:00\nFinished: 2026-12-03T00:43:19+03:00\nTracks:\n  1  a.flac  done\n  2  Track 2  unavailable\n"
+	run2SameSec := "Music Shelf download 10\nStarted: 2026-12-03T00:42:26+03:00\nFinished: 2026-12-03T00:43:20+03:00\nTracks:\n  1  a.flac  skipped\n  2  b.flac  done\n"
+	run3Later := "Music Shelf download 10\nStarted: 2026-12-11T10:00:00+03:00\nFinished: 2026-12-11T10:00:40+03:00\nTracks:\n  1  a.flac  skipped\n  2  b.flac  skipped\n"
+	for _, blk := range []string{run1, run1Resumed, run2SameSec, run2SameSec, run3Later} {
+		if err := AppendProvenance(dir, 10, blk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	txt, _ = os.ReadFile(path)
+	if string(txt) != run1+"\n"+run2SameSec+"\n"+run3Later {
+		t.Fatalf("retry provenance:\n%q", txt)
 	}
 }

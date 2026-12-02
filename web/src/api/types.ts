@@ -25,6 +25,9 @@ export interface ItemStatus {
   download_id?: number
   tracks_done?: number
   tracks_total?: number
+  tracks_failed?: number
+  tracks_unavailable?: number
+  error?: string
 }
 
 export interface Track {
@@ -37,6 +40,7 @@ export interface Track {
   explicit?: boolean
   duration?: number
   quality: Quality
+  unavailable?: boolean
   status?: ItemStatus
 }
 
@@ -119,6 +123,7 @@ export interface Download {
   tracks_total: number
   tracks_done: number
   tracks_failed: number
+  tracks_unavailable: number
   bytes: number
   folder: string
   origin: string
@@ -134,7 +139,7 @@ export interface DownloadTrack {
   item_id: string
   title: string
   artist: string
-  status: 'pending' | 'running' | 'done' | 'skipped' | 'failed'
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'unavailable' | 'failed'
   path: string
   codec: string
   bit_depth: number
@@ -163,6 +168,7 @@ export interface DownloadEvent {
   tracks_done: number
   tracks_total: number
   tracks_failed: number
+  tracks_unavailable: number
   current: string
   bytes: number
   error: string

@@ -138,8 +138,8 @@ func (p *progress) store(ctx context.Context, snap snapshot) error {
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE downloads SET tracks_total = ?, tracks_done = ?, tracks_failed = ?, bytes = ? WHERE id = ?`,
-			snap.d.TracksTotal, snap.d.TracksDone, snap.d.TracksFailed, snap.d.Bytes, snap.d.ID); err != nil {
+			UPDATE downloads SET tracks_total = ?, tracks_done = ?, tracks_failed = ?, tracks_unavailable = ?, bytes = ? WHERE id = ?`,
+			snap.d.TracksTotal, snap.d.TracksDone, snap.d.TracksFailed, snap.d.TracksUnavailable, snap.d.Bytes, snap.d.ID); err != nil {
 			return err
 		}
 		if snap.d.ParentID != 0 {
@@ -158,17 +158,19 @@ func (p *progress) store(ctx context.Context, snap snapshot) error {
 // changedLocked recounts the download and sends the event. p.mu is held.
 func (p *progress) changedLocked() {
 	p.changed = true
-	done, failed, bytes := 0, 0, int64(0)
+	done, failed, unavailable, bytes := 0, 0, 0, int64(0)
 	for _, t := range p.tracks {
 		switch t.Status {
 		case "done", "skipped":
 			done++
+		case "unavailable":
+			unavailable++
 		case "failed":
 			failed++
 		}
 		bytes += t.Size
 	}
-	p.d.TracksTotal, p.d.TracksDone, p.d.TracksFailed, p.d.Bytes = len(p.tracks), done, failed, bytes
+	p.d.TracksTotal, p.d.TracksDone, p.d.TracksFailed, p.d.TracksUnavailable, p.d.Bytes = len(p.tracks), done, failed, unavailable, bytes
 	p.s.publish(p.d, p.current)
 }
 
@@ -231,6 +233,8 @@ func (p *progress) Done(pos int, r source.TrackResult) {
 	case r.Err != nil:
 		t.Status, t.Error = "failed", r.Err.Error()
 		p.log.Warn("Track %d, %s: %v", pos, t.Title, r.Err)
+	case r.Unavailable:
+		t.Status, t.Error = "unavailable", ""
 	case r.Skipped:
 		t.Status, t.Error = "skipped", ""
 	default:

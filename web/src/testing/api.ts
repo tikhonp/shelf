@@ -88,6 +88,7 @@ export function download(id: number, over: Partial<Download> = {}): Download {
     tracks_total: 0,
     tracks_done: 0,
     tracks_failed: 0,
+    tracks_unavailable: 0,
     bytes: 0,
     folder: '',
     origin: 'web',

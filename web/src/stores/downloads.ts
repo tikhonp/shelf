@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { ApiError, errorText, get, post } from '../api/client'
 import type { Download, DownloadDetail, DownloadEvent, DownloadList, ItemStatus, Ref } from '../api/types'
+import { downloadResultWord, partialSummary } from '../lib/format'
 import { useSettings } from './settings'
 import { useSources } from './sources'
 
@@ -268,7 +269,7 @@ export const useDownloads = defineStore('downloads', () => {
     if (level === 'off' || (level === 'failures' && !failure) || (!failure && d.status !== 'done')) return
     const base = { text: d.title || d.url, cover: d.cover_url, round: d.kind === 'artist', to: `/downloads/${d.id}` }
     if (d.status === 'failed') notice.value = { ...base, title: 'Failed', sub: d.error || 'The download failed', lamp: 'bad' }
-    else if (d.status === 'partial') notice.value = { ...base, title: 'Done with errors', sub: `${d.tracks_done} of ${d.tracks_total} tracks`, lamp: 'warn' }
+    else if (d.status === 'partial') notice.value = { ...base, title: downloadResultWord(d), sub: partialSummary(d), lamp: 'warn' }
     else notice.value = { ...base, title: 'Downloaded', sub: `${kindName(d.kind)} · ${d.artist}`.replace(/ · $/, ''), lamp: 'ok' }
   }
 
@@ -338,7 +339,14 @@ export const useDownloads = defineStore('downloads', () => {
   function liveStatus(ref_: Ref, known?: ItemStatus): ItemStatus | undefined {
     const d = byRef.value.get(refKey(ref_.source, ref_.kind, ref_.id))
     if (!d) return known
-    const base = { download_id: d.id, tracks_done: d.tracks_done, tracks_total: d.tracks_total }
+    const base = {
+      download_id: d.id,
+      tracks_done: d.tracks_done,
+      tracks_total: d.tracks_total,
+      tracks_failed: d.tracks_failed,
+      tracks_unavailable: d.tracks_unavailable,
+      error: d.error || undefined,
+    }
     switch (d.status) {
       case 'queued':
       case 'running':

@@ -210,25 +210,31 @@ type relation struct {
 }
 
 type attributes struct {
-	Name             string   `json:"name"`
-	ArtistName       string   `json:"artistName"`
-	AlbumName        string   `json:"albumName"`
-	CuratorName      string   `json:"curatorName"`
-	URL              string   `json:"url"`
-	ReleaseDate      string   `json:"releaseDate"`
-	RecordLabel      string   `json:"recordLabel"`
-	UPC              string   `json:"upc"`
-	ISRC             string   `json:"isrc"`
-	ContentRating    string   `json:"contentRating"`
-	GenreNames       []string `json:"genreNames"`
-	TrackNumber      int      `json:"trackNumber"`
-	DiscNumber       int      `json:"discNumber"`
-	TrackCount       int      `json:"trackCount"`
-	DurationInMillis int64    `json:"durationInMillis"`
-	AudioTraits      []string `json:"audioTraits"`
-	Artwork          *artwork `json:"artwork"`
-	IsSingle         bool     `json:"isSingle"`
-	IsCompilation    bool     `json:"isCompilation"`
+	Name             string      `json:"name"`
+	ArtistName       string      `json:"artistName"`
+	AlbumName        string      `json:"albumName"`
+	CuratorName      string      `json:"curatorName"`
+	URL              string      `json:"url"`
+	ReleaseDate      string      `json:"releaseDate"`
+	RecordLabel      string      `json:"recordLabel"`
+	UPC              string      `json:"upc"`
+	ISRC             string      `json:"isrc"`
+	ContentRating    string      `json:"contentRating"`
+	GenreNames       []string    `json:"genreNames"`
+	TrackNumber      int         `json:"trackNumber"`
+	DiscNumber       int         `json:"discNumber"`
+	TrackCount       int         `json:"trackCount"`
+	DurationInMillis int64       `json:"durationInMillis"`
+	AudioTraits      []string    `json:"audioTraits"`
+	Artwork          *artwork    `json:"artwork"`
+	PlayParams       *playParams `json:"playParams"`
+	IsSingle         bool        `json:"isSingle"`
+	IsCompilation    bool        `json:"isCompilation"`
+}
+
+type playParams struct {
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
 }
 
 type artwork struct {
