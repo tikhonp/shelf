@@ -694,7 +694,7 @@ func TestPartialRetryUsesAcceptanceRevisionBase(t *testing.T) {
 }
 
 func TestPartialRetryUndoAndTrimRace(t *testing.T) {
-	for _, mode := range []string{"undo", "trim"} {
+	for _, mode := range []string{"undo", "undoing", "trim"} {
 		t.Run(mode, func(t *testing.T) {
 			r := rig(t, true, nil)
 			id := create(t, r)
@@ -711,11 +711,16 @@ func TestPartialRetryUndoAndTrimRace(t *testing.T) {
 			r.lib.onPlan = func() {
 				r.lib.mu.Lock()
 				defer r.lib.mu.Unlock()
-				if mode == "undo" {
+				switch mode {
+				case "undo":
 					st := r.lib.states[1]
 					st.Undone = true
 					r.lib.states[1] = st
-				} else {
+				case "undoing":
+					st := r.lib.states[1]
+					st.Undoing = true
+					r.lib.states[1] = st
+				default:
 					delete(r.lib.states, 1)
 				}
 			}
@@ -729,6 +734,50 @@ func TestPartialRetryUndoAndTrimRace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQueuedUndoBlocksDependency(t *testing.T) {
+	r := rig(t, true, nil)
+	r.lib.album.Tracks = append(r.lib.album.Tracks, libraryport.Track{ID: 2, Path: "music/album/2.flac", Revision: "r2"})
+	r.lib.values[2] = map[string][]string{"mood": {"Calm"}}
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "Queued undo dep", "reason": "Test",
+		"base": []BaseTrack{{TrackID: 1, Revision: "r1"}, {TrackID: 2, Revision: "r2"}},
+		"ops": []Op{
+			{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Jazz"}}}},
+			{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 2, Values: []string{"Bright"}}}, Requires: []string{"a"}},
+		},
+	}, true)
+	want(t, res, 201)
+	var p struct{ ID int64 }
+	_ = json.Unmarshal(res.Body.Bytes(), &p)
+	path := fmt.Sprintf("/api/inbox/proposals/%d", p.ID)
+
+	pvA := preview(t, r, p.ID, []string{"a"})
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"a"}, "digest": pvA.Digest, "request_id": "a"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 1, Written: 1}
+	r.lib.values[1]["genre"] = []string{"Jazz"}
+	r.lib.mu.Unlock()
+
+	// Preview b succeeds before an undo is queued; racing an undo into the enqueue tx refuses b.
+	pvB := preview(t, r, p.ID, []string{"b"})
+	r.lib.mu.Lock()
+	r.lib.onPlan = func() {
+		r.lib.mu.Lock()
+		defer r.lib.mu.Unlock()
+		st := r.lib.states[1]
+		st.Undoing = true
+		r.lib.states[1] = st
+	}
+	r.lib.mu.Unlock()
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"b"}, "digest": pvB.Digest, "request_id": "b-race"}, false), 422)
+
+	// With Undoing set, preview of b is also refused.
+	r.lib.mu.Lock()
+	r.lib.onPlan = nil
+	r.lib.mu.Unlock()
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"b"}}, false), 422)
 }
 
 func TestPartialDependencyTargetErrors(t *testing.T) {

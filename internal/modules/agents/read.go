@@ -217,10 +217,10 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 		checkedRetries := []string{}
 		if lib == nil {
 			refusal = &libraryport.Refusal{Reason: "unavailable", Error: "the library is not available"}
-		} else if currentID == 0 {
-			refusal = &libraryport.Refusal{Reason: "regrouped", Error: "the proposal's files are no longer on one album"}
 		} else {
-			if len(pending) > 0 {
+			if currentID == 0 {
+				refusal = &libraryport.Refusal{Reason: "regrouped", Error: "the proposal's files are no longer on one album"}
+			} else if len(pending) > 0 {
 				plans, e := planPending(ctx, lib, r.ops(), pending, r.base())
 				if e != nil {
 					return nil, e
@@ -238,8 +238,11 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 					stale[opID] = !same && (digest == "" || digest != r.digests()[opID])
 				}
 			}
+			// Evaluate retry ops per op even when the proposal as a whole has
+			// regrouped, matching preview/accept's per-selection target check.
 			if len(retryOps) > 0 {
 				firstRev := firstAcceptedRev(as)
+				opChanges := opChangeIDs(as)
 				revBases := map[int][]BaseTrack{r.Revision: r.base()}
 				matchReqs := make([]libraryport.PlanRequest, 0, len(retryOps))
 				for _, opID := range retryOps {
@@ -267,7 +270,7 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 						return nil, e
 					}
 					checkedRetries = append(checkedRetries, opID)
-					matchReqs = append(matchReqs, requestWithBase([]Op{op}, nil, accBase))
+					matchReqs = append(matchReqs, withCoverHistory(requestWithBase([]Op{op}, nil, accBase), []Op{op}, opChanges))
 				}
 				if len(matchReqs) > 0 {
 					matched, e := lib.Matches(ctx, matchReqs)

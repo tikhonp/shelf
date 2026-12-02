@@ -347,8 +347,18 @@ func (p port) changes(ctx context.Context, q sqlx.QueryerContext, ids []int64) (
 			FROM library_change_files WHERE change_id = ? OR change_id IN (SELECT id FROM library_changes WHERE parent = ?)`, id, id); err != nil {
 			return nil, err
 		}
+		target := id
+		if c.Parent != nil {
+			target = *c.Parent
+		}
+		var undoing int
+		if err := sqlx.GetContext(ctx, q, &undoing, `SELECT count(*) FROM library_changes
+			WHERE target IN (?, ?) AND kind = ? AND state IN (?, ?)`,
+			id, target, KindUndo, StateQueued, StateWriting); err != nil {
+			return nil, err
+		}
 		st := libraryport.ChangeStatus{ID: c.ID, State: c.State, Reason: c.Reason, Error: c.Error, Undone: c.Undone,
-			Files: n.Files, Written: n.Written}
+			Undoing: undoing > 0, Files: n.Files, Written: n.Written}
 		if !c.FinishedAt.IsZero() {
 			s := c.FinishedAt.UTC().Format(time.RFC3339)
 			st.FinishedAt = &s
@@ -609,7 +619,7 @@ func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *
 		}
 	}
 	if r.Cover != nil {
-		ce := &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack}
+		ce := &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack, doneChanges: r.Cover.DoneChanges}
 		return m.coverMatches(ctx, row, files, ce, cache.reads)
 	}
 	return true, nil
@@ -715,7 +725,7 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 				edits[f.ID] = []editJSON{}
 			}
 		}
-		b.Cover = &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack}
+		b.Cover = &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack, doneChanges: r.Cover.DoneChanges}
 	}
 	byID := map[int64]*file{}
 	for _, f := range files {

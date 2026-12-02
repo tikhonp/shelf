@@ -2,6 +2,7 @@ package library
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v5"
+	"github.com/tikhonp/shelf/internal/libraryport"
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
 	"github.com/tikhonp/shelf/internal/platform/web"
 	"go.senan.xyz/taglib"
@@ -227,6 +229,46 @@ func TestSaveCover(t *testing.T) {
 	}
 	if rec := r.do(http.MethodGet, "/api/library/albums/"+itoa(id)+"/cover"); rec.Code != http.StatusNotFound {
 		t.Errorf("album cover after delete: %d", rec.Code)
+	}
+}
+
+func TestUnreadableCoverFolderDoesNotMatchOrPlanUnchanged(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory read permissions")
+	}
+	r := newRig(t)
+	r.add("folk/Blue/01.flac", "track.flac", blue("1", nil))
+	dir := filepath.Join(r.root, "folk/Blue")
+	if err := os.WriteFile(filepath.Join(dir, "cover.jpg"), jpegOf(t, 50, 50), 0644); err != nil {
+		t.Fatal(err)
+	}
+	r.walk()
+	al := r.open(r.albums("").Albums[0].ID)
+	trackID := al.Tracks[0].ID
+
+	// Execute-only folder allows reading known track paths while denying ReadDir.
+	if err := os.Chmod(dir, 0111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+
+	req := libraryport.PlanRequest{
+		Files: []libraryport.PlanFile{{TrackID: trackID}},
+		Cover: &libraryport.PlanCover{Remove: true},
+	}
+	matched, err := r.m.Port().Matches(context.Background(), []libraryport.PlanRequest{req})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matched[0] {
+		t.Fatal("Matches returned true when cover folder could not be listed")
+	}
+	pl, err := r.m.Port().Plan(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pl.Refusal == nil || pl.Refusal.Reason != ReasonLocked {
+		t.Fatalf("Plan refusal = %+v, want locked", pl.Refusal)
 	}
 }
 

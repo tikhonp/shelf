@@ -37,6 +37,7 @@ type selectedPlan struct {
 	rows         map[string]opRow
 	ops          []Op
 	planBase     []BaseTrack
+	opChanges    map[string][]int64
 	retrySources map[string]acceptanceRow
 	depSources   map[string]depSource
 }
@@ -119,6 +120,7 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 	satisfied := map[int64]bool{}
 	accByID := map[int64]acceptanceRow{}
 	var firstRev map[string]int
+	var opChanges map[string][]int64
 	lib, e := m.lib()
 	if e != nil {
 		return out, e
@@ -129,6 +131,7 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 			return out, e
 		}
 		firstRev = firstAcceptedRev(as)
+		opChanges = opChangeIDs(as)
 		ids := []int64{}
 		for _, a := range as {
 			accByID[a.ID] = a
@@ -143,12 +146,14 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 			// last recorded outcome stands; without it a done dependency would
 			// block its dependents for good.
 			o := a.outcome()
+			undoing := false
 			if s, ok := status[a.ChangeID]; ok {
 				o = outcomeOf(s)
-				retry[a.ID] = allowRetry && !a.ViaSave && o.retryable()
+				undoing = s.Undoing
+				retry[a.ID] = allowRetry && !a.ViaSave && !undoing && o.retryable()
 			}
-			checkLive[a.ID] = !a.ViaSave && !o.Undone && (o.State == "partial" || o.State == "failed" && o.Written == 0)
-			satisfied[a.ID] = !o.Undone && (slices.Contains([]string{"queued", "writing", "done"}, o.State) || a.ViaSave && o.State == "partial")
+			checkLive[a.ID] = !a.ViaSave && !o.Undone && !undoing && (o.State == "partial" || o.State == "failed" && o.Written == 0)
+			satisfied[a.ID] = !o.Undone && !undoing && (slices.Contains([]string{"queued", "writing", "done"}, o.State) || a.ViaSave && o.State == "partial")
 		}
 	}
 	ops, checkDeps, satisfiedDeps, e := selectedOps(r, rows, b.Ops, retry, satisfied, checkLive)
@@ -156,6 +161,7 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 		return out, e
 	}
 	out.ops = ops
+	out.opChanges = opChanges
 	out.retrySources = map[string]acceptanceRow{}
 	out.depSources = map[string]depSource{}
 
@@ -232,12 +238,12 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 			}
 			return out, err
 		}
-		matchReqs = append(matchReqs, requestWithBase([]Op{depOp}, nil, depBase))
+		matchReqs = append(matchReqs, withCoverHistory(requestWithBase([]Op{depOp}, nil, depBase), []Op{depOp}, opChanges))
 		out.depSources[dep] = depSource{by: checkDeps[dep], acceptance: acc, live: true}
 	}
 	for _, rid := range retryIDs {
 		rop, _ := opByID(ops, rid)
-		matchReqs = append(matchReqs, requestWithBase([]Op{rop}, nil, opBases[rid]))
+		matchReqs = append(matchReqs, withCoverHistory(requestWithBase([]Op{rop}, nil, opBases[rid]), []Op{rop}, opChanges))
 	}
 	if len(matchReqs) > 0 {
 		matched, err := lib.Matches(ctx, matchReqs)
@@ -279,7 +285,7 @@ func (m *Module) previewSelection(c *echo.Context) error {
 	if e != nil {
 		return e
 	}
-	p, e := lib.Plan(ctx, requestWithBase(sel.ops, nil, sel.planBase))
+	p, e := lib.Plan(ctx, withCoverHistory(requestWithBase(sel.ops, nil, sel.planBase), sel.ops, sel.opChanges))
 	if e != nil {
 		return e
 	}
@@ -337,7 +343,7 @@ func (m *Module) postAccept(c *echo.Context) error {
 	if e != nil {
 		return e
 	}
-	plan, e := lib.Plan(ctx, requestWithBase(sel.ops, b.Confirm, sel.planBase))
+	plan, e := lib.Plan(ctx, withCoverHistory(requestWithBase(sel.ops, b.Confirm, sel.planBase), sel.ops, sel.opChanges))
 	if e != nil {
 		return e
 	}
@@ -547,6 +553,39 @@ func firstAcceptedRev(as []acceptanceRow) map[string]int {
 	return out
 }
 
+// opChangeIDs maps each accepted op ID to the change IDs of its non-ViaSave
+// acceptances, so retrying or checking a cover removal does not remove a
+// second embedded picture from a file an earlier attempt already wrote.
+func opChangeIDs(as []acceptanceRow) map[string][]int64 {
+	out := map[string][]int64{}
+	for _, a := range as {
+		if a.ViaSave || a.ChangeID == 0 {
+			continue
+		}
+		for _, opID := range a.ops() {
+			out[opID] = append(out[opID], a.ChangeID)
+		}
+	}
+	return out
+}
+
+func withCoverHistory(req libraryport.PlanRequest, ops []Op, changeIDs map[string][]int64) libraryport.PlanRequest {
+	if req.Cover == nil || !req.Cover.Remove {
+		return req
+	}
+	for _, o := range ops {
+		if o.Type == "cover" && o.Action == "remove" {
+			if ids := changeIDs[o.ID]; len(ids) > 0 {
+				c := *req.Cover
+				c.DoneChanges = slices.Clone(ids)
+				req.Cover = &c
+			}
+			break
+		}
+	}
+	return req
+}
+
 // revalidateChangesTx checks source change eligibility inside the enqueue
 // transaction so an undo or history trim cannot race a retry or dependency.
 func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port, sel selectedPlan) error {
@@ -579,7 +618,7 @@ func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port,
 	for _, opID := range retryIDs {
 		acc := sel.retrySources[opID]
 		st, ok := status[acc.ChangeID]
-		if !ok || !outcomeOf(st).retryable() {
+		if !ok || st.Undoing || !outcomeOf(st).retryable() {
 			return conflict("decided_op", "op "+opID+" can no longer be retried; reload the proposal", "op", opID)
 		}
 	}
@@ -595,7 +634,7 @@ func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port,
 			continue
 		}
 		o := outcomeOf(st)
-		if o.Undone {
+		if o.Undone || st.Undoing {
 			return fail(422, "refused", "operation "+src.by+" requires "+dep)
 		}
 		satisfied := slices.Contains([]string{"queued", "writing", "done"}, o.State) || (src.acceptance.ViaSave && o.State == "partial")

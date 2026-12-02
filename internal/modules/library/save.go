@@ -58,9 +58,10 @@ type saveBody struct {
 // goes to the folder's cover file and to the front cover of every track
 // that has one, or of every track with EveryTrack.
 type coverEdit struct {
-	Upload     string `json:"upload"`
-	Delete     bool   `json:"delete"`
-	EveryTrack bool   `json:"every_track"`
+	Upload      string `json:"upload"`
+	Delete      bool   `json:"delete"`
+	EveryTrack  bool   `json:"every_track"`
+	doneChanges []int64
 }
 
 type trackEdits struct {
@@ -355,7 +356,17 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 			return err
 		}
 	}
+	var donePaths map[string]bool
+	if ce.Delete && len(ce.doneChanges) > 0 {
+		var err error
+		if donePaths, err = m.writtenCoverDeletes(ctx, ce.doneChanges); err != nil {
+			return err
+		}
+	}
 	for i := range ch.Files {
+		if ce.Delete && donePaths[stored.Files[i].Path] {
+			continue
+		}
 		var (
 			tf  tagio.File
 			err error
@@ -394,7 +405,10 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 	if busy := m.writer(nil).Busy; busy != nil && busy(release) {
 		return &tagio.FileError{Path: release, Err: tagio.ErrBusy}
 	}
-	target, rels := m.coverFolderTargets(ctx, row, files, ce, full)
+	target, rels, err := m.coverFolderTargets(ctx, row, files, ce, full)
+	if err != nil {
+		return err
+	}
 	for _, rel := range rels {
 		abs := m.abs(rel)
 		was, _, err := fileHash(abs)
@@ -419,12 +433,16 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 	return nil
 }
 
-func (m *Module) coverFolderTargets(ctx context.Context, row albumRow, files []*file, ce *coverEdit, full []byte) (target string, rels []string) {
+func (m *Module) coverFolderTargets(ctx context.Context, row albumRow, files []*file, ce *coverEdit, full []byte) (target string, rels []string, err error) {
 	if full != nil {
 		target = path.Join(row.Folder, "cover"+storeExt(full))
 	}
 	for _, dir := range albumFolders(row.Folder, pathsOf(files)) {
-		for _, name := range m.folderCovers(dir) {
+		names, err := m.folderCoversErr(dir)
+		if err != nil {
+			return "", nil, &tagio.FileError{Path: m.abs(dir), Err: err}
+		}
+		for _, name := range names {
 			// A disc folder's cover is that disc's art in Navidrome, and the
 			// release folder's cover outranks it for the album. Delete takes
 			// it too, or Navidrome falls back to it. A replace takes it only
@@ -437,7 +455,36 @@ func (m *Module) coverFolderTargets(ctx context.Context, row albumRow, files []*
 	if target != "" && !slices.Contains(rels, target) {
 		rels = append(rels, target)
 	}
-	return target, rels
+	return target, rels, nil
+}
+
+// writtenCoverDeletes returns the relative paths of audio files whose front
+// cover removal already landed in one of the given non-undone changes.
+func (m *Module) writtenCoverDeletes(ctx context.Context, changeIDs []int64) (map[string]bool, error) {
+	if len(changeIDs) == 0 {
+		return nil, nil
+	}
+	q, args, err := sqlx.In(`SELECT DISTINCT f.path
+		FROM library_change_files f
+		JOIN library_changes c ON c.id = f.change_id
+		WHERE f.change_id IN (?) AND c.undone = 0 AND f.kind = ? AND f.written = 1
+			AND f.cover_before != '' AND f.cover_after = ''`,
+		changeIDs, fileAudio)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	if err := m.store.db.R.SelectContext(ctx, &paths, q, args...); err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		out[p] = true
+	}
+	return out, nil
 }
 
 // coverMatches reports whether every album track and folder cover already holds
@@ -456,7 +503,17 @@ func (m *Module) coverMatches(ctx context.Context, row albumRow, files []*file, 
 			return false, err
 		}
 	}
+	var donePaths map[string]bool
+	if ce.Delete && len(ce.doneChanges) > 0 {
+		var err error
+		if donePaths, err = m.writtenCoverDeletes(ctx, ce.doneChanges); err != nil {
+			return false, err
+		}
+	}
 	for _, f := range files {
+		if ce.Delete && donePaths[f.Path] {
+			continue
+		}
 		abs := m.abs(f.Path)
 		var (
 			tf  tagio.File
@@ -486,7 +543,10 @@ func (m *Module) coverMatches(ctx context.Context, row albumRow, files []*file, 
 			return false, nil
 		}
 	}
-	target, rels := m.coverFolderTargets(ctx, row, files, ce, full)
+	target, rels, err := m.coverFolderTargets(ctx, row, files, ce, full)
+	if err != nil {
+		return false, nil
+	}
 	for _, rel := range rels {
 		was, _, err := fileHash(m.abs(rel))
 		if err != nil {

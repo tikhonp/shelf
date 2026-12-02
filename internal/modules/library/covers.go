@@ -386,11 +386,16 @@ func (m *Module) damaged(ctx context.Context, rel string) bool {
 	return err == nil && errors.Is(m.judge(ctx, b), errCorrupt)
 }
 
-// folderCovers lists the cover files of a folder, by name.
-func (m *Module) folderCovers(folder string) []string {
+// folderCoversErr lists the cover files of a folder, by name. A missing folder
+// has no cover files; other read errors are returned so callers do not treat
+// an unreadable folder as empty.
+func (m *Module) folderCoversErr(folder string) ([]string, error) {
 	entries, err := os.ReadDir(m.abs(folder))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	for _, e := range entries {
@@ -398,6 +403,12 @@ func (m *Module) folderCovers(folder string) []string {
 			out = append(out, e.Name())
 		}
 	}
+	return out, nil
+}
+
+// folderCovers lists the cover files of a folder, by name.
+func (m *Module) folderCovers(folder string) []string {
+	out, _ := m.folderCoversErr(folder)
 	return out
 }
 

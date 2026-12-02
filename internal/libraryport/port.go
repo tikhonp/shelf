@@ -147,6 +147,9 @@ type PlanCover struct {
 	Image      string // cover store ID; "" with Remove
 	Remove     bool
 	EveryTrack bool
+	// DoneChanges are earlier non-undone change IDs for this cover removal
+	// whose already-written audio files must not have another picture removed.
+	DoneChanges []int64
 }
 type Plan struct {
 	AlbumID int64
@@ -227,6 +230,7 @@ type ChangeStatus struct {
 	Reason     string  `json:"reason"`
 	Error      string  `json:"error"`
 	Undone     bool    `json:"undone"`
+	Undoing    bool    `json:"undoing,omitempty"` // true while an undo targeting this change is queued or writing
 	Files      int     `json:"files"`
 	Written    int     `json:"written"`
 	FinishedAt *string `json:"finished_at"`
