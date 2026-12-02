@@ -303,6 +303,13 @@ func TestNavidromeContract(t *testing.T) {
 	for name, fixture := range typed {
 		r.add("types/"+name+"/01"+filepath.Ext(fixture), fixture, blue("1", map[string][]string{"ALBUM": {name}}))
 	}
+	// Patterned .ndignore files: skip a folder, skip a format, and re-include
+	// one track with negation.
+	r.write(".ndignore", []byte("/ignored-dir/\n"))
+	r.add("ignored-dir/01.flac", "track.flac", blue("1", map[string][]string{"ALBUM": {"Ignored Dir"}}))
+	r.write("filtered/.ndignore", []byte("*.mp3\n!keep.mp3\n"))
+	r.add("filtered/skip.mp3", "track.mp3", blue("1", map[string][]string{"ALBUM": {"Filtered"}}))
+	r.add("filtered/keep.mp3", "track.mp3", blue("2", map[string][]string{"ALBUM": {"Filtered"}}))
 	music, err := filepath.EvalSymlinks(r.root)
 	if err != nil {
 		t.Fatal(err)
@@ -344,6 +351,19 @@ func TestNavidromeContract(t *testing.T) {
 		}
 	}
 	nds := check("at start")
+	if _, ok := nds["Ignored Dir"]; ok {
+		t.Errorf("Ignored Dir was indexed despite .ndignore")
+	}
+	if f, ok := nds["Filtered"]; !ok {
+		t.Errorf("Filtered missing despite negation")
+	} else if songs := nd.album(f.ID).Song; len(songs) != 1 || songs[0].Title != "Track 2" {
+		t.Errorf("Filtered Navidrome songs %+v, want only Track 2", songs)
+	}
+	if o, ok := ours["Filtered"]; !ok {
+		t.Errorf("Filtered missing from shelf despite negation")
+	} else if tracks := r.open(o.ID).Tracks; len(tracks) != 1 || tracks[0].Path != "filtered/keep.mp3" {
+		t.Errorf("Filtered shelf tracks %+v, want only filtered/keep.mp3", tracks)
+	}
 	blueND := nds["Blue"]
 	nd.call("star", url.Values{"albumId": {blueND.ID}}, nil)
 	song := nd.album(blueND.ID).Song[0]

@@ -465,12 +465,17 @@ func (m *Module) recheck(ctx context.Context, row albumRow, fresh []*file, rules
 func folderImages(root string, dirs []string) map[string][]string {
 	out := map[string][]string{}
 	for _, d := range dirs {
+		checker, skipAll := ignoreForDir(root, d)
+		if skipAll {
+			continue
+		}
 		entries, err := os.ReadDir(filepath.Join(root, filepath.FromSlash(d)))
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			if n := e.Name(); e.Type().IsRegular() && !dotEntry(n) && imageExts[strings.ToLower(path.Ext(n))] {
+			n := e.Name()
+			if e.Type().IsRegular() && !dotEntry(n) && imageExts[strings.ToLower(path.Ext(n))] && !checker.ignored(path.Join(d, n)) {
 				out[d] = append(out[d], strings.ToLower(n))
 			}
 		}

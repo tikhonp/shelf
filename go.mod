@@ -10,6 +10,7 @@ require (
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/labstack/echo/v5 v5.4.7
 	github.com/pressly/goose/v3 v3.30.2
+	github.com/sabhiram/go-gitignore v0.0.0-20210923224102-525f6e181f06
 	github.com/tikhonp/qobuz-dl-go v0.1.4
 	go.senan.xyz/taglib v0.15.0
 	go.yaml.in/yaml/v3 v3.0.6

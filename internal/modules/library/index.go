@@ -378,72 +378,97 @@ func readFile(rules *tagio.Rules, abs, rel string, info fs.FileInfo) *file {
 var imageExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true, ".avif": true}
 
 // scan lists the audio files under root as Navidrome sees them, and the
-// image files of each folder, and the folders that hold a shelf.txt. It skips what Navidrome skips: names with one
-// leading dot, its list of system folders, and folders whose .ndignore holds
-// no pattern. shelf also skips symlinks, and the census found none.
+// image files of each folder, and the folders that hold a shelf.txt. It skips
+// what Navidrome skips: names with one leading dot, its list of system
+// folders, and entries matched by .ndignore files. shelf also skips symlinks,
+// and the census found none.
 func scan(root string, log interface{ Warn(string, ...any) }) ([]entry, map[string][]string, map[string]bool, error) {
 	if _, err := os.Stat(root); err != nil {
 		return nil, nil, nil, err
 	}
-	var entries []entry
+	info, err := os.Lstat(root)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	images := map[string][]string{}
 	notes := map[string]bool{}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, images, notes, nil
+	}
+	var entries []entry
+	var checker ignoreChecker
+
+	var walk func(absDir, relDir string) error
+	walk = func(absDir, relDir string) error {
+		dirEntries, err := os.ReadDir(absDir)
 		if err != nil {
-			if p == root {
+			if relDir == "" {
 				return err
 			}
-			log.Warn("library: skip an unreadable folder", "path", p, "error", err)
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
+			log.Warn("library: skip an unreadable folder", "path", absDir, "error", err)
+			return nil
+		}
+		if slices.ContainsFunc(dirEntries, func(d fs.DirEntry) bool { return strings.EqualFold(d.Name(), ".ndignore") }) {
+			pushed, skipAll := checker.push(absDir, log)
+			if skipAll {
+				return nil
 			}
-			return nil
+			defer checker.pop(pushed)
 		}
-		name := d.Name()
-		if p != root && (dotEntry(name) || d.IsDir() && slices.ContainsFunc(systemDirs, func(s string) bool { return strings.EqualFold(s, name) })) {
-			if d.IsDir() {
-				return filepath.SkipDir
+		for _, d := range dirEntries {
+			name := d.Name()
+			if dotEntry(name) {
+				continue
 			}
-			return nil
-		}
-		if d.IsDir() {
-			if ignoreAll(p, log) {
-				return filepath.SkipDir
+			isDir := d.IsDir()
+			if isDir && slices.ContainsFunc(systemDirs, func(s string) bool { return strings.EqualFold(s, name) }) {
+				continue
 			}
-			return nil
+			rel := path.Join(relDir, name)
+			// shelf.txt is shelf's own provenance file, so filename rules such
+			// as *.txt in .ndignore don't hide it in non-ignored folders.
+			if !isDir && name == "shelf.txt" {
+				if d.Type().IsRegular() {
+					notes[path.Dir(rel)] = true
+				}
+				continue
+			}
+			if checker.ignored(rel) {
+				continue
+			}
+			if isDir {
+				if err := walk(filepath.Join(absDir, name), rel); err != nil {
+					return err
+				}
+				continue
+			}
+			if !d.Type().IsRegular() {
+				continue
+			}
+			ext := strings.ToLower(path.Ext(name))
+			if imageExts[ext] {
+				dir := path.Dir(rel)
+				images[dir] = append(images[dir], strings.ToLower(name))
+				continue
+			}
+			if tagio.FormatOf(name) == nil {
+				continue
+			}
+			info, err := d.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			entries = append(entries, entry{rel: rel, info: info})
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if name == "shelf.txt" {
-			notes[path.Dir(rel)] = true
-			return nil
-		}
-		ext := strings.ToLower(path.Ext(name))
-		if imageExts[ext] {
-			dir := path.Dir(rel)
-			images[dir] = append(images[dir], strings.ToLower(name))
-			return nil
-		}
-		if tagio.FormatOf(name) == nil {
-			return nil
-		}
-		info, err := d.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		entries = append(entries, entry{rel: rel, info: info})
 		return nil
-	})
-	return entries, images, notes, err
+	}
+	if err := walk(root, ""); err != nil {
+		return nil, nil, nil, err
+	}
+	return entries, images, notes, nil
 }
 
 // systemDirs are the folders Navidrome never scans.
@@ -453,21 +478,4 @@ var systemDirs = []string{"$RECYCLE.BIN", "#snapshot", "@Recycle", "@eaDir", "@R
 // with an ellipsis, and Navidrome scans those.
 func dotEntry(name string) bool {
 	return strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "..")
-}
-
-// ignoreAll reports a folder whose .ndignore holds no pattern, which makes
-// Navidrome skip all of it. shelf doesn't match patterns, so a .ndignore
-// with some is logged and its folder indexed.
-func ignoreAll(dir string, log interface{ Warn(string, ...any) }) bool {
-	b, err := os.ReadFile(filepath.Join(dir, ".ndignore"))
-	if err != nil {
-		return false
-	}
-	for line := range strings.Lines(string(b)) {
-		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-			log.Warn("library: a .ndignore with patterns is not followed", "path", dir)
-			return false
-		}
-	}
-	return true
 }

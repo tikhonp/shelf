@@ -288,7 +288,7 @@ What Navidrome 0.64.2 does with shelf's writes, measured on copies of real album
 
 The library module keeps an index of the music folder. A walk runs at start, every 15 minutes, after each finished download, and on `POST /api/library/index`. It never writes a file.
 
-- **What it reads.** Audio files of the formats above, skipping what Navidrome skips: names with exactly one leading dot, its system folders such as `@eaDir` and `lost+found`, and folders whose `.ndignore` holds no pattern. shelf doesn't match `.ndignore` patterns, so it logs such a file and indexes the folder. The walk skips symlinks and lists the image files of each folder for the cover check.
+- **What it reads.** Audio files of the formats above, skipping what Navidrome skips: names with one leading dot, its system folders such as `@eaDir` and `lost+found`, and folders or files matched by `.ndignore`. An empty or comment-only `.ndignore` skips its folder and everything under it. A patterned `.ndignore` cascades from parent folders to subfolders through `go-gitignore`, as in Navidrome, and skips matching folders, audio files, and cover images. In non-ignored folders, shelf still reads `shelf.txt`. Opening an album, checking damaged covers, repairing covers, and serving a cover apply the same `.ndignore` rules to folder images. Explicit cover saves and deletes still act on every `cover.*` file on disk. The walk skips symlinks, including a symlinked music root, and records non-ignored image files for the cover check.
 - **What it reads again.** Only a file whose size or mtime changed, or that the index read under other rules or older code. The index keeps a file it can't read as unreadable, and that file joins no album.
 - **Albums.** Files group by Navidrome album ID inside a release folder. A release folder is the file's folder, or the one above it when the file's folder is a disc folder such as `CD 2` or `Disc1`. Discs whose tags agree form one album, and discs that disagree form two albums in one folder, which the split check reports. Navidrome merges one album ID across folders, so the index also counts distinct album IDs, and that number is the one to hold against Navidrome's album count.
 - **Rows.** An album keeps its row ID while its folder and Navidrome ID stay the same. Every file and album has a row ID, so the API never puts a path in a URL. "Date added" is the earliest file's mtime when the index first saw it, which a retag doesn't move.
@@ -335,7 +335,7 @@ Each check is a kind that the filter menu offers. Guide kinds are style only and
 
 After each step the test runs a quick scan and holds every album's Navidrome ID, year and songs against shelf's index:
 
-1. At start, shelf's album IDs and years match, and Navidrome skips a `.shelf-tmp-` file.
+1. At start, shelf's album IDs and years match, Navidrome skips a `.shelf-tmp-` file, and both follow patterned `.ndignore` rules with negation.
 2. A retag in place keeps a track's ID and star.
 3. A whole-album rename gets a new album ID, and the star follows it.
 4. Its undo brings the old ID back, with the star.
@@ -391,6 +391,7 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | Cover files, embedded pictures and the owner's cover priority | `TestCovers` |
 | Unreadable files left out; the most common quality | `TestGroupSkipsUnreadableAndSummarizes` |
 | Dot entries, an ellipsis folder, system folders, an `.ndignore` with only a comment, `.mp4` artwork, a broken file; only changed files read again; a row ID kept; a restart that reads nothing | `TestWalkIndexesTheLibrary` |
+| Patterned `.ndignore` rules (globs, trailing slash vs. bare folder, negation, cascading and sibling isolation, empty root or child `.ndignore`, invalid regex, dynamic changes), cover image ignores on walk, album open, `bad_cover`, repair, cover endpoint and disc folders, `shelf.txt` kept despite `*.txt`, symlinks, case-insensitive `.NDIGNORE`, oversized lines, unreadable `.ndignore` and folders | `TestPatternedNdignoreWalk`, `TestNdignoreEmptyAtRoot`, `TestNdignoreCoversAndProvenance`, `TestNdignoreSymlinksAndCase`, `TestNdignoreLongLinesMatchNavidrome`, `TestNdignoreErrorsAndUnreadable`, `TestIgnoreForDir` |
 | A walk with nothing new writes nothing | `TestWalkWithNothingNewWritesNothing` |
 | New Navidrome settings read every file again; Navidrome down keeps the settings last read | `TestNavidromeSettingsChangeTheIndex` |
 | List filters, sorts, search, paging and refusals; the filter menu's counts | `TestListFiltersSortsAndSearches` |

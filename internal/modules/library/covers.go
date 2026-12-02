@@ -268,8 +268,15 @@ func (m *Module) albumCovers(folder string, paths []string) (from []string, pics
 		}
 	}
 	for _, dir := range albumFolders(folder, paths) {
+		checker, skipAll := ignoreForDir(m.root, dir)
+		if skipAll {
+			continue
+		}
 		for _, name := range m.folderCovers(dir) {
 			rel := path.Join(dir, name)
+			if checker.ignored(rel) {
+				continue
+			}
 			if b, err := os.ReadFile(m.abs(rel)); err == nil {
 				add(rel, b)
 			}
@@ -495,13 +502,18 @@ func (m *Module) shownCover(folder string, files []*file) []byte {
 
 // folderImageNames lists a folder's image files with their own case.
 func (m *Module) folderImageNames(folder string) []string {
+	checker, skipAll := ignoreForDir(m.root, folder)
+	if skipAll {
+		return nil
+	}
 	entries, err := os.ReadDir(m.abs(folder))
 	if err != nil {
 		return nil
 	}
 	var out []string
 	for _, e := range entries {
-		if n := e.Name(); e.Type().IsRegular() && !dotEntry(n) && imageExts[strings.ToLower(path.Ext(n))] {
+		n := e.Name()
+		if e.Type().IsRegular() && !dotEntry(n) && imageExts[strings.ToLower(path.Ext(n))] && !checker.ignored(path.Join(folder, n)) {
 			out = append(out, n)
 		}
 	}

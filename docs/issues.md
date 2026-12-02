@@ -4,7 +4,6 @@ Open bugs, upstream limits, and dependency constraints.
 
 ## Open limitations
 
-- **Patterned `.ndignore` files are not applied.** Shelf skips folders with an empty `.ndignore`, as Navidrome does. A folder whose `.ndignore` contains patterns is logged and still indexed.
 - **Transcoded audio cannot seek.** `GET /api/library/tracks/{id}/audio?transcode=1` streams 256 kbps MP3 without a known length or range support, so the player cannot seek.
 - **Partial acceptance writes cannot be retried.** Retrying a failed acceptance only works when zero files were written. A conflict after approval leaves the operation accepted and unwritten until the user retries or the agent sends a follow-up.
 
