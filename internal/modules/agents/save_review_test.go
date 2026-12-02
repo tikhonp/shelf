@@ -87,11 +87,11 @@ func TestSaveAcceptanceIsDurableIdempotentAndAuthored(t *testing.T) {
 	if _, err = r.app.DB.W.Exec(`UPDATE agents_revisions SET ops=? WHERE proposal_id=?`, mustJSON([]Op{{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Art Rock"}}}}, {ID: "mood", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Happy"}}}, Requires: []string{"genre"}}}), id); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err = r.m.selection(ctx, id, selectionBody{Revision: 1, Ops: []string{"mood"}}, false); err != nil {
+	if _, err = r.m.selection(ctx, id, selectionBody{Revision: 1, Ops: []string{"mood"}}, false); err != nil {
 		t.Fatal(err)
 	}
 	r.lib.states[42] = libraryport.ChangeStatus{ID: 42, State: "done", Undone: true}
-	if _, _, _, _, err = r.m.selection(ctx, id, selectionBody{Revision: 1, Ops: []string{"mood"}}, false); err == nil {
+	if _, err = r.m.selection(ctx, id, selectionBody{Revision: 1, Ops: []string{"mood"}}, false); err == nil {
 		t.Fatal("undone dependency satisfied")
 	}
 	want(t, r.call(t, "GET", fmt.Sprintf("/api/inbox/proposals/%d", id), nil, false), 200)

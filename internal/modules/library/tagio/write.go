@@ -339,6 +339,29 @@ func (w *Writer) planFile(fc FileChange) (plan, bool, error) {
 	if !st.Mode().IsRegular() {
 		return p, false, fmt.Errorf("%w: not a regular file", ErrRefused)
 	}
+	var f File
+	if w.Cache != nil {
+		f, err = w.Cache.readAs(fc.Path, ft, st)
+	} else {
+		f, err = readAs(fc.Path, ft, st)
+	}
+	if err != nil {
+		return p, false, err
+	}
+	if fc.Revision == "" || fc.Revision != f.Revision() {
+		return p, false, ErrConflict
+	}
+	p.file, p.stat = f, st
+
+	if p.ops, err = resolve(f, fc.Edits); err != nil {
+		return p, false, err
+	}
+	if p.cover, p.wantPics, err = planCover(f, fc.Cover); err != nil {
+		return p, false, err
+	}
+	if len(p.ops) == 0 && p.cover == nil {
+		return p, false, nil
+	}
 	if uid, gid, links, ok := owner(st); ok {
 		if uid != w.UID {
 			return p, false, fmt.Errorf("%w: owned by UID %d", ErrLocked, uid)
@@ -361,28 +384,8 @@ func (w *Writer) planFile(fc FileChange) (plan, bool, error) {
 	if w.Busy != nil && w.Busy(dir) {
 		return p, false, ErrBusy
 	}
-	var f File
-	if w.Cache != nil {
-		f, err = w.Cache.readAs(fc.Path, ft, st)
-	} else {
-		f, err = readAs(fc.Path, ft, st)
-	}
-	if err != nil {
-		return p, false, err
-	}
-	if fc.Revision == "" || fc.Revision != f.Revision() {
-		return p, false, ErrConflict
-	}
-	p.file, p.stat = f, st
-
-	if p.ops, err = resolve(f, fc.Edits); err != nil {
-		return p, false, err
-	}
 	p.want = apply(f.Tags, p.ops)
-	if p.cover, p.wantPics, err = planCover(f, fc.Cover); err != nil {
-		return p, false, err
-	}
-	return p, len(p.ops) > 0 || p.cover != nil, nil
+	return p, true, nil
 }
 
 // resolve turns edits into the keys to set or remove. A field edit changes

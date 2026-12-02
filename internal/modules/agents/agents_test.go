@@ -27,12 +27,14 @@ import (
 
 type testLibrary struct {
 	libraryport.Port
-	mu       sync.Mutex
-	album    libraryport.Album
-	values   map[int64]map[string][]string
-	states   map[int64]libraryport.ChangeStatus
-	warnings []libraryport.Warning
-	history  []libraryport.HistoryChange
+	mu          sync.Mutex
+	album       libraryport.Album
+	values      map[int64]map[string][]string
+	states      map[int64]libraryport.ChangeStatus
+	warnings    []libraryport.Warning
+	history     []libraryport.HistoryChange
+	albumsOfErr error
+	onPlan      func()
 }
 
 func newTestLibrary() *testLibrary {
@@ -52,6 +54,11 @@ func (*testLibrary) Fields() []libraryport.Field {
 	return []libraryport.Field{{Name: "genre", Key: "GENRE"}, {Name: "albumartists", Key: "ALBUMARTISTS", Album: true}}
 }
 func (l *testLibrary) AlbumsOf(_ context.Context, ps []string) (map[string]int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.albumsOfErr != nil {
+		return nil, l.albumsOfErr
+	}
 	out := map[string]int64{}
 	for _, p := range ps {
 		out[p] = 1
@@ -69,7 +76,25 @@ func (l *testLibrary) PlanBatch(ctx context.Context, rs []libraryport.PlanReques
 	}
 	return out, nil
 }
+func (l *testLibrary) Matches(_ context.Context, rs []libraryport.PlanRequest) ([]bool, error) {
+	out := make([]bool, len(rs))
+	for i, r := range rs {
+		p := l.planNoHook(r)
+		out[i] = p.Refusal != nil && p.Refusal.Reason == libraryport.ReasonUnchanged
+	}
+	return out, nil
+}
 func (l *testLibrary) Plan(_ context.Context, r libraryport.PlanRequest) (libraryport.Plan, error) {
+	p := l.planNoHook(r)
+	l.mu.Lock()
+	onPlan := l.onPlan
+	l.mu.Unlock()
+	if onPlan != nil {
+		onPlan()
+	}
+	return p, nil
+}
+func (l *testLibrary) planNoHook(r libraryport.PlanRequest) libraryport.Plan {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	p := libraryport.Plan{AlbumID: 1, Preview: emptyPreview()}
@@ -94,7 +119,7 @@ func (l *testLibrary) Plan(_ context.Context, r libraryport.PlanRequest) (librar
 	}
 	// The library refuses a plan the files already hold, and so does this one.
 	if r.Cover == nil && !slices.ContainsFunc(p.Preview.Files, func(f libraryport.PreviewFile) bool { return len(f.Keys) > 0 }) {
-		return libraryport.Plan{AlbumID: 1, Refusal: &libraryport.Refusal{Error: "nothing to change", Reason: libraryport.ReasonUnchanged}}, nil
+		return libraryport.Plan{AlbumID: 1, Refusal: &libraryport.Refusal{Error: "nothing to change", Reason: libraryport.ReasonUnchanged}}
 	}
 	raw := mustJSON(p.Preview)
 	h := sha256.Sum256([]byte(raw))
@@ -105,7 +130,7 @@ func (l *testLibrary) Plan(_ context.Context, r libraryport.PlanRequest) (librar
 			p.Missing = append(p.Missing, w.Kind)
 		}
 	}
-	return p, nil
+	return p
 }
 func (l *testLibrary) Enqueue(ctx context.Context, tx *sqlx.Tx, p libraryport.Plan, origin string) (int64, func(), error) {
 	a := identity.From(ctx)
@@ -119,6 +144,9 @@ func (l *testLibrary) Enqueue(ctx context.Context, tx *sqlx.Tx, p libraryport.Pl
 		defer l.mu.Unlock()
 		l.states[id] = libraryport.ChangeStatus{ID: id, State: "queued"}
 	}, e
+}
+func (l *testLibrary) ChangesTx(ctx context.Context, _ *sqlx.Tx, ids []int64) (map[int64]libraryport.ChangeStatus, error) {
+	return l.Changes(ctx, ids)
 }
 func (l *testLibrary) Changes(_ context.Context, ids []int64) (map[int64]libraryport.ChangeStatus, error) {
 	l.mu.Lock()
@@ -467,7 +495,7 @@ func TestRevisionRaceAndDependencies(t *testing.T) {
 	want(t, r.call(t, "POST", path, body, false), 200)
 	want(t, r.call(t, "POST", path, body, false), 409)
 	ops := []Op{{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"A"}}}, Requires: []string{"b"}}, {ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"B"}}}}}
-	if _, e := selectedOps(revisionRow{Ops: mustJSON(ops)}, map[string]opRow{"a": {Decision: "pending"}, "b": {Decision: "pending"}}, []string{"a"}, nil, nil); e == nil {
+	if _, _, _, e := selectedOps(revisionRow{Ops: mustJSON(ops)}, map[string]opRow{"a": {Decision: "pending"}, "b": {Decision: "pending"}}, []string{"a"}, nil, nil, nil); e == nil {
 		t.Fatal("missing required op accepted")
 	}
 	ops[1].Requires = []string{"a"}

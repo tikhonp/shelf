@@ -3,8 +3,10 @@ package agents
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,7 +15,7 @@ import (
 )
 
 func TestRequiresChecksCurrentAcceptanceOutcome(t *testing.T) {
-	for _, state := range []string{"queued", "writing", "done", "failed", "partial", "undone", "trimmed-done", "trimmed-failed"} {
+	for _, state := range []string{"queued", "writing", "done", "failed", "failed-written", "partial", "undone", "trimmed-done", "trimmed-failed", "trimmed-partial-written", "trimmed-partial-unwritten"} {
 		t.Run(state, func(t *testing.T) {
 			r := rig(t, true, nil)
 			ops := []Op{{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Jazz"}}}, Requires: []string{"b"}}, {ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Happy"}}}}}
@@ -28,11 +30,21 @@ func TestRequiresChecksCurrentAcceptanceOutcome(t *testing.T) {
 			if outcome, ok := strings.CutPrefix(state, "trimmed-"); ok {
 				// Trimmed from the history: the last recorded outcome decides.
 				delete(r.lib.states, 1)
+				if outcome == "partial-written" {
+					r.lib.values[1]["mood"] = []string{"Happy"}
+					outcome = "partial"
+				} else if outcome == "partial-unwritten" {
+					outcome = "partial"
+				}
 				if _, err := r.app.DB.W.Exec(`UPDATE agents_acceptances SET outcome=?,final=1`, `{"state":"`+outcome+`","expired":true}`); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				s := libraryport.ChangeStatus{ID: 1, State: state}
+				if state == "failed-written" {
+					s.State = "failed"
+					r.lib.values[1]["mood"] = []string{"Happy"}
+				}
 				if state == "undone" {
 					s.State = "done"
 					s.Undone = true
@@ -40,7 +52,7 @@ func TestRequiresChecksCurrentAcceptanceOutcome(t *testing.T) {
 				r.lib.states[1] = s
 			}
 			r.lib.mu.Unlock()
-			good := state == "queued" || state == "writing" || state == "done" || state == "trimmed-done"
+			good := state == "queued" || state == "writing" || state == "done" || state == "failed-written" || state == "trimmed-done" || state == "trimmed-partial-written"
 			code := 422
 			if good {
 				code = 200
@@ -52,7 +64,7 @@ func TestRequiresChecksCurrentAcceptanceOutcome(t *testing.T) {
 			if !good {
 				want(t, r.call(t, "POST", path+"/accept", body, false), 422)
 			}
-			if state == "failed" {
+			if state == "failed" || state == "partial" {
 				pv = preview(t, r, p.ID, []string{"a", "b"})
 				want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"a", "b"}, "digest": pv.Digest, "request_id": "retry"}, false), 202)
 			}
@@ -429,4 +441,347 @@ func TestListKindFilterMatchesHeadOnWithdrawAndSameIDTypeChange(t *testing.T) {
 	if len(list.Proposals) != 1 || list.Proposals[0].ID != changed.ID {
 		t.Fatalf("expected proposal %d for kind=tag, got %+v", changed.ID, list.Proposals)
 	}
+}
+
+func TestPartialAcceptanceRetryAndDependencies(t *testing.T) {
+	r := rig(t, true, nil)
+	ctx := context.Background()
+	r.lib.album.Tracks = append(r.lib.album.Tracks, libraryport.Track{
+		ID: 2, Path: "music/album/2.flac", Revision: "r2",
+		Tags: []libraryport.Tag{{Key: "MOOD", Fields: []string{"mood"}, Values: []string{"Sad"}}},
+	})
+	r.lib.values[2] = map[string][]string{"mood": {"Sad"}}
+
+	ops := []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Jazz"}}}},
+		{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 2, Values: []string{"Calm"}}}},
+		{ID: "c", Type: "tag", Field: "title", Tracks: []OpTrack{{TrackID: 1, Values: []string{"One"}}}, Requires: []string{"a"}},
+		{ID: "d", Type: "tag", Field: "album", Tracks: []OpTrack{{TrackID: 2, Values: []string{"Two"}}}, Requires: []string{"b"}},
+	}
+	base := []BaseTrack{{TrackID: 1, Revision: "r1"}, {TrackID: 2, Revision: "r2"}}
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "Partial retry", "reason": "Test", "base": base, "ops": ops,
+	}, true)
+	want(t, res, 201)
+	var p struct{ ID int64 }
+	if err := json.Unmarshal(res.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/inbox/proposals/%d", p.ID)
+
+	// Accept a (track 1) and b (track 2) together; simulate a partial write where track 1 wrote and track 2 failed.
+	pv := preview(t, r, p.ID, []string{"a", "b"})
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"a", "b"}, "digest": pv.Digest, "request_id": "first"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.values[1]["genre"] = []string{"Jazz"}
+	r.lib.album.Tracks[0].Tags = []libraryport.Tag{{Key: "GENRE", Fields: []string{"genre"}, Values: []string{"Jazz"}}}
+	r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 2, Written: 1, Error: "2.flac: locked"}
+	r.lib.mu.Unlock()
+	if err := r.m.reconcileOutcomes(ctx, r.lib); err != nil {
+		t.Fatal(err)
+	}
+
+	// Detail marks the already-written op unchanged and keeps the unwritten op retryable with live before values.
+	res = r.call(t, "GET", path, nil, false)
+	want(t, res, 200)
+	var detail struct {
+		Live struct {
+			Unchanged map[string]bool                `json:"op_unchanged"`
+			Before    map[string]map[string][]string `json:"before"`
+		} `json:"live"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !detail.Live.Unchanged["a"] || detail.Live.Unchanged["b"] {
+		t.Fatalf("live.op_unchanged = %+v, want a=true b=false", detail.Live.Unchanged)
+	}
+	if got := detail.Live.Before["b"]["2"]; len(got) != 1 || got[0] != "Sad" {
+		t.Fatalf("live.before[b] = %+v, want track 2 Sad", detail.Live.Before["b"])
+	}
+	if _, ok := detail.Live.Before["a"]; ok {
+		t.Fatalf("already-written op a should not populate live.before: %+v", detail.Live.Before["a"])
+	}
+
+	// Retrying already-written op a alone or alongside unwritten op b is refused as unchanged so a keeps its original acceptance link.
+	for _, opsSel := range [][]string{{"a"}, {"a", "b"}} {
+		for _, ep := range []string{"/preview", "/accept"} {
+			body := map[string]any{"revision": 1, "ops": opsSel}
+			if ep == "/accept" {
+				body["digest"] = strings.Repeat("a", 64)
+				body["request_id"] = "noop-" + strings.Join(opsSel, "-")
+			}
+			res = r.call(t, "POST", path+ep, body, false)
+			want(t, res, 422)
+			var errBody struct {
+				Code string   `json:"code"`
+				Ops  []string `json:"ops"`
+			}
+			_ = json.Unmarshal(res.Body.Bytes(), &errBody)
+			if errBody.Code != "unchanged" || !slices.Equal(errBody.Ops, []string{"a"}) {
+				t.Fatalf("%s %v -> %+v, want unchanged [a]", ep, opsSel, errBody)
+			}
+		}
+	}
+
+	// Op c depends on a, which already wrote to disk, so c can be accepted on its own.
+	pv = preview(t, r, p.ID, []string{"c"})
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"c"}, "digest": pv.Digest, "request_id": "dep-written"}, false), 202)
+
+	// Op d depends on b, which still has unwritten files, so d alone is refused until b is retried with it.
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"d"}}, false), 422)
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"d"}, "digest": strings.Repeat("d", 64), "request_id": "dep-missing"}, false), 422)
+
+	// Retrying b alongside d succeeds and moves b onto the new acceptance while preserving acceptance 1's partial record.
+	pv = preview(t, r, p.ID, []string{"b", "d"})
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"b", "d"}, "digest": pv.Digest, "request_id": "retry-partial"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.states[3] = libraryport.ChangeStatus{ID: 3, State: "done", Files: 1, Written: 1}
+	r.lib.mu.Unlock()
+	if err := r.m.reconcileOutcomes(ctx, r.lib); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := getOps(ctx, r.app.DB.R, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows["b"].AcceptanceID.Int64 != 3 || rows["a"].AcceptanceID.Int64 != 1 {
+		t.Fatalf("unexpected acceptance links: a=%+v b=%+v", rows["a"].AcceptanceID, rows["b"].AcceptanceID)
+	}
+	// Completed retry cannot be retried again.
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"b"}}, false), 409)
+}
+
+func TestPartialAcceptanceRetryGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, r *testRig)
+	}{
+		{
+			name: "undone",
+			setup: func(_ *testing.T, r *testRig) {
+				r.lib.mu.Lock()
+				r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 2, Written: 1, Undone: true}
+				r.lib.mu.Unlock()
+			},
+		},
+		{
+			name: "expired",
+			setup: func(t *testing.T, r *testRig) {
+				r.lib.mu.Lock()
+				delete(r.lib.states, 1)
+				r.lib.mu.Unlock()
+				if _, err := r.app.DB.W.Exec(`UPDATE agents_acceptances SET outcome=?,final=1 WHERE id=1`, `{"state":"partial","files":2,"written":1,"expired":true}`); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "via_save",
+			setup: func(t *testing.T, r *testRig) {
+				r.lib.mu.Lock()
+				r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 2, Written: 1}
+				r.lib.mu.Unlock()
+				if _, err := r.app.DB.W.Exec(`UPDATE agents_acceptances SET via_save=1 WHERE id=1`); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rig(t, true, nil)
+			id := create(t, r)
+			path := fmt.Sprintf("/api/inbox/proposals/%d", id)
+			pv := preview(t, r, id, []string{"genre"})
+			want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": pv.Digest, "request_id": "first"}, false), 202)
+			tc.setup(t, r)
+			want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"genre"}}, false), 409)
+			want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": pv.Digest, "request_id": "retry"}, false), 409)
+		})
+	}
+}
+
+func TestPartialRetryUsesAcceptanceRevisionBase(t *testing.T) {
+	r := rig(t, true, nil)
+	ctx := context.Background()
+	r.lib.album.Tracks = append(r.lib.album.Tracks, libraryport.Track{
+		ID: 2, Path: "music/album/2.flac", Revision: "r2",
+		Tags: []libraryport.Tag{{Key: "MOOD", Fields: []string{"mood"}, Values: []string{"Sad"}}},
+	})
+	r.lib.values[2] = map[string][]string{"mood": {"Sad"}}
+
+	ops := []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Jazz"}}}},
+		{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 2, Values: []string{"Calm"}}}},
+		{ID: "c", Type: "tag", Field: "title", Tracks: []OpTrack{{TrackID: 2, Values: []string{"Two"}}}, Requires: []string{"a"}},
+	}
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "Rev base", "reason": "Test",
+		"base": []BaseTrack{{TrackID: 1, Revision: "r1"}, {TrackID: 2, Revision: "r2"}}, "ops": ops,
+	}, true)
+	want(t, res, 201)
+	var p struct{ ID int64 }
+	_ = json.Unmarshal(res.Body.Bytes(), &p)
+	path := fmt.Sprintf("/api/inbox/proposals/%d", p.ID)
+
+	// Accept a on revision 1 and mark it partial (track 1 not written yet).
+	pv := preview(t, r, p.ID, []string{"a"})
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"a"}, "digest": pv.Digest, "request_id": "first"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 1, Written: 0, Error: "1.flac: locked"}
+	r.lib.mu.Unlock()
+	if err := r.m.reconcileOutcomes(ctx, r.lib); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent posts revision 2 changing pending op b, supplying only track 2 in base (omitting track 1).
+	ops2 := slices.Clone(ops)
+	ops2[1].Tracks = []OpTrack{{TrackID: 2, Values: []string{"Bright"}}}
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/revisions", p.ID), map[string]any{
+		"run_id": r.run, "parent_revision": 1, "title": "Rev base 2", "reason": "Update b",
+		"base": []BaseTrack{{TrackID: 2, Revision: "r2"}}, "ops": ops2,
+	}, true), 201)
+
+	// Retrying a on revision 2 still works using revision 1's recorded path for track 1.
+	res = r.call(t, "POST", path+"/preview", map[string]any{"revision": 2, "ops": []string{"a"}}, false)
+	want(t, res, 200)
+	var rev2Pv struct{ Preview libraryport.Preview }
+	_ = json.Unmarshal(res.Body.Bytes(), &rev2Pv)
+	if len(rev2Pv.Preview.Files) != 1 || rev2Pv.Preview.Files[0].TrackID != 1 {
+		t.Fatalf("retry preview on rev 2 = %+v", rev2Pv.Preview.Files)
+	}
+
+	// If that retry on revision 2 also fails/ends partial, a's acceptance now has revision 2
+	// (whose base omits track 1), yet a subsequent retry and dependency check still use revision 1's base.
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 2, "ops": []string{"a"}, "digest": rev2Pv.Preview.Digest, "request_id": "retry-rev2"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.states[2] = libraryport.ChangeStatus{ID: 2, State: "partial", Files: 1, Written: 0, Error: "1.flac: locked"}
+	r.lib.mu.Unlock()
+	if err := r.m.reconcileOutcomes(ctx, r.lib); err != nil {
+		t.Fatal(err)
+	}
+	res = r.call(t, "POST", path+"/preview", map[string]any{"revision": 2, "ops": []string{"a"}}, false)
+	want(t, res, 200)
+
+	// When track 1 holds a's value, dependent c passes even though revision 2's base lacks track 1.
+	r.lib.mu.Lock()
+	r.lib.values[1]["genre"] = []string{"Jazz"}
+	r.lib.mu.Unlock()
+	res = r.call(t, "GET", path, nil, false)
+	want(t, res, 200)
+	var detail struct {
+		Live struct {
+			Unchanged map[string]bool `json:"op_unchanged"`
+		} `json:"live"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &detail)
+	if !detail.Live.Unchanged["a"] {
+		t.Fatalf("live.op_unchanged[a] = false on rev 2, want true")
+	}
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 2, "ops": []string{"c"}}, false), 200)
+
+	// If track 1's ID is reused for a different path, revision 1's path blocks both retry and dependent c.
+	r.lib.mu.Lock()
+	r.lib.album.Tracks[0].Path = "music/album/replaced.flac"
+	r.lib.values[1]["genre"] = []string{"Rock"}
+	r.lib.mu.Unlock()
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 2, "ops": []string{"a"}}, false), 409)
+	r.lib.mu.Lock()
+	r.lib.values[1]["genre"] = []string{"Jazz"}
+	r.lib.mu.Unlock()
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 2, "ops": []string{"c"}}, false), 422)
+}
+
+func TestPartialRetryUndoAndTrimRace(t *testing.T) {
+	for _, mode := range []string{"undo", "trim"} {
+		t.Run(mode, func(t *testing.T) {
+			r := rig(t, true, nil)
+			id := create(t, r)
+			path := fmt.Sprintf("/api/inbox/proposals/%d", id)
+			pv := preview(t, r, id, []string{"genre"})
+			want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": pv.Digest, "request_id": "first"}, false), 202)
+			r.lib.mu.Lock()
+			r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 1, Written: 0}
+			r.lib.mu.Unlock()
+			retryPv := preview(t, r, id, []string{"genre"})
+
+			// Mutate change 1 right after Plan returns and before the enqueue transaction runs.
+			r.lib.mu.Lock()
+			r.lib.onPlan = func() {
+				r.lib.mu.Lock()
+				defer r.lib.mu.Unlock()
+				if mode == "undo" {
+					st := r.lib.states[1]
+					st.Undone = true
+					r.lib.states[1] = st
+				} else {
+					delete(r.lib.states, 1)
+				}
+			}
+			r.lib.mu.Unlock()
+
+			res := r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": retryPv.Digest, "request_id": "race"}, false)
+			want(t, res, 409)
+			as, err := getAcceptances(context.Background(), r.app.DB.R, id)
+			if err != nil || len(as) != 1 {
+				t.Fatalf("race enqueued an extra acceptance: %+v %v", as, err)
+			}
+		})
+	}
+}
+
+func TestPartialDependencyTargetErrors(t *testing.T) {
+	r := rig(t, true, nil)
+	ops := []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Jazz"}}}, Requires: []string{"b"}},
+		{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Happy"}}}},
+	}
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "Dep errors", "reason": "Test",
+		"base": []BaseTrack{{TrackID: 1, Revision: "r1"}}, "ops": ops,
+	}, true)
+	want(t, res, 201)
+	var p struct{ ID int64 }
+	_ = json.Unmarshal(res.Body.Bytes(), &p)
+	path := fmt.Sprintf("/api/inbox/proposals/%d", p.ID)
+
+	pv := preview(t, r, p.ID, []string{"b"})
+	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"b"}, "digest": pv.Digest, "request_id": "b"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.states[1] = libraryport.ChangeStatus{ID: 1, State: "partial", Files: 1, Written: 1}
+	r.lib.values[1]["mood"] = []string{"Happy"}
+	r.lib.mu.Unlock()
+
+	// Unexpected port/DB error from validateTargets must propagate as 500, not 422.
+	r.lib.mu.Lock()
+	r.lib.albumsOfErr = errors.New("db unavailable")
+	r.lib.mu.Unlock()
+	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"a"}}, false), 500)
+	r.lib.mu.Lock()
+	r.lib.albumsOfErr = nil
+	r.lib.mu.Unlock()
+
+	// Moving the target track path out of the recorded base refuses dependent a (409 on a's own target, or 422 when b is on another track).
+	r.lib.album.Tracks = append(r.lib.album.Tracks, libraryport.Track{ID: 2, Path: "music/album/2.flac", Revision: "r2"})
+	r.lib.values[2] = map[string][]string{"genre": {"Rock"}}
+	res = r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "Dep split", "reason": "Test",
+		"base": []BaseTrack{{TrackID: 1, Revision: "r1"}, {TrackID: 2, Revision: "r2"}},
+		"ops": []Op{
+			{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Calm2"}}}},
+			{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 2, Values: []string{"Jazz2"}}}, Requires: []string{"b"}},
+		},
+	}, true)
+	want(t, res, 201)
+	var p2 struct{ ID int64 }
+	_ = json.Unmarshal(res.Body.Bytes(), &p2)
+	path2 := fmt.Sprintf("/api/inbox/proposals/%d", p2.ID)
+	pv2 := preview(t, r, p2.ID, []string{"b"})
+	want(t, r.call(t, "POST", path2+"/accept", map[string]any{"revision": 1, "ops": []string{"b"}, "digest": pv2.Digest, "request_id": "b2"}, false), 202)
+	r.lib.mu.Lock()
+	r.lib.states[2] = libraryport.ChangeStatus{ID: 2, State: "partial", Files: 1, Written: 1}
+	r.lib.values[1]["mood"] = []string{"Calm2"}
+	r.lib.album.Tracks[0].Path = "music/album/moved.flac"
+	r.lib.mu.Unlock()
+	want(t, r.call(t, "POST", path2+"/preview", map[string]any{"revision": 1, "ops": []string{"a"}}, false), 422)
 }

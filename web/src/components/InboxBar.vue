@@ -22,6 +22,14 @@ const checking = computed(() => inbox.previewing || inbox.detailRefreshing)
 const canRecheck = computed(() => inbox.shown.length > 0 && !checking.value && !inbox.preview && !inbox.busy)
 const retries = computed(() => d.value?.ops.filter((o) => retryable(d.value!, o)) ?? [])
 const retrySelected = computed(() => retries.value.some((o) => inbox.shown.includes(o.id)))
+const retrySummary = computed(() => {
+  const states = new Set(
+    retries.value.map((o) => d.value?.acceptances.find((a) => a.id === o.acceptance)?.outcome.state),
+  )
+  if (states.has('partial') && states.has('failed')) return 'Some original writes did not finish. Retrying writes only the remaining files. See Talkback for the error.'
+  if (states.has('partial')) return 'The original write only wrote some files. Retrying writes only the remaining files. See Talkback for the error.'
+  return 'The original write failed before it wrote any files. See Talkback for the error.'
+})
 const mode = computed(() => !d.value ? '' : inbox.dirty ? 'dirty' : canReview.value || inbox.declineCount ? 'review' : 'result')
 const declineChanged = computed(() => {
   const snap = inbox.declineSnap
@@ -98,7 +106,7 @@ const droppedReason = (reasonWord: string) => (reasonWord === 'withdrawn' ? 'the
   <component :is="phone ? 'section' : 'div'" v-if="mode" :class="phone ? 'win slot ib-slot' : 'ib-bar'" role="region" :aria-label="mode === 'dirty' ? 'Unsaved values' : mode === 'result' ? 'Result' : 'Review'">
     <div v-if="hasStatus" class="ib-status col g8">
       <template v-if="mode === 'review'">
-        <p v-if="retries.length" class="t2 sm"><strong>{{ count(retries.length, 'field') }} can be retried.</strong> The original write failed before it wrote any files. See Talkback for the error.</p>
+        <p v-if="retries.length" class="t2 sm"><strong>{{ count(retries.length, 'field') }} can be retried.</strong> {{ retrySummary }}</p>
         <p v-if="refusal" class="bad-text sm" role="alert">{{ refusal }}</p>
         <div v-if="inbox.reviewRequired && inbox.preview" class="line g8 wrap sm" role="status">
           <span>Review the updated changes before accepting.</span>

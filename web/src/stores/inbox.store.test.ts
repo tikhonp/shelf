@@ -4,7 +4,7 @@ import { beforeEach, afterEach, test, expect, vi } from 'vitest'
 import type { ProposalDetail, Preview, PreviewAnswer } from '../api/agents'
 import { setAuthHandling } from '../api/client'
 import { Reply, stubApi } from '../testing/api'
-import { useInbox } from './inbox'
+import { retryable, useInbox } from './inbox'
 import { useMemory } from './memory'
 import { useAgents } from './agents'
 import InboxValues from '../components/InboxValues.vue'
@@ -775,4 +775,85 @@ test('same-head withdrawal/decline is not rolled back by a delayed save response
   expect(store2.drafts.genre?.target?.field).toBe('mood')
   expect(store2.drafts.genre?.target?.track_ids).toEqual([1, 2])
   expect(store2.draftConflicts).toHaveLength(0)
+})
+
+test('retryable allows failed zero-write and partial acceptances while respecting withdrawn, head ops, unchanged, via_save, undone, and expired', () => {
+  const base = (
+    outcome: ProposalDetail['acceptances'][number]['outcome'],
+    extra: { via_save?: boolean; unchanged?: boolean; withdrawn?: boolean; removedFromHead?: boolean } = {},
+  ) => {
+    const d = detail()
+    if (extra.withdrawn) d.state = 'withdrawn'
+    if (extra.removedFromHead) d.current.ops = []
+    d.ops = [{ id: 'genre', type: 'tag', decision: 'accepted', acceptance: 5 }]
+    d.acceptances = [{ id: 5, revision: 1, ops: ['genre'], change_id: 10, author: 'alice', created_at: '2026-11-09T10:00:00Z', outcome, via_save: extra.via_save }]
+    if (extra.unchanged) d.live = { preview: null, op_stale: {}, op_unchanged: { genre: true }, refusal: null }
+    return retryable(d, d.ops[0]!)
+  }
+  expect(base({ state: 'partial', files: 2, written: 1 })).toBe(true)
+  expect(base({ state: 'partial', files: 2, written: 1 }, { withdrawn: true })).toBe(false)
+  expect(base({ state: 'partial', files: 2, written: 1 }, { removedFromHead: true })).toBe(false)
+  expect(base({ state: 'partial', files: 2, written: 1 }, { unchanged: true })).toBe(false)
+  expect(base({ state: 'partial', files: 2, written: 1 }, { via_save: true })).toBe(false)
+  expect(base({ state: 'partial', files: 2, written: 1, undone: true })).toBe(false)
+  expect(base({ state: 'partial', files: 2, written: 1, expired: true })).toBe(false)
+  expect(base({ state: 'failed', files: 2, written: 0 })).toBe(true)
+  expect(base({ state: 'failed', files: 2, written: 0 }, { unchanged: true })).toBe(false)
+  expect(base({ state: 'failed', files: 2, written: 1 })).toBe(false)
+  expect(base({ state: 'done', files: 2, written: 2 })).toBe(false)
+  expect(base({ state: 'queued' })).toBe(false)
+})
+
+test('same-revision refresh dropping an unchanged retry field requires re-review and clears confirmations', async () => {
+  const mkDetail = (unchangedA: boolean): ProposalDetail => {
+    const d = detail()
+    d.current.ops = [
+      { id: 'a', type: 'tag', field: 'genre', tracks: [{ track_id: 1, values: ['Jazz'] }] },
+      { id: 'b', type: 'tag', field: 'mood', tracks: [{ track_id: 2, values: ['Calm'] }] },
+    ]
+    d.ops = [
+      { id: 'a', type: 'tag', decision: 'accepted', acceptance: 1 },
+      { id: 'b', type: 'tag', decision: 'accepted', acceptance: 1 },
+    ]
+    d.acceptances = [
+      { id: 1, revision: 1, ops: ['a', 'b'], change_id: 10, author: 'alice', created_at: '2026-11-09T10:00:00Z', outcome: { state: 'partial', files: 2, written: 1 } },
+    ]
+    d.live = { preview: null, op_stale: {}, op_unchanged: { a: unchangedA, b: false }, refusal: null }
+    return d
+  }
+  const warning = { kind: 'split', message: 'Changes album identity.' }
+  let refreshCount = 0
+  stubApi({
+    '/api/inbox/proposals/1/preview': (_url: string, init?: RequestInit) => {
+      const ops = (JSON.parse(init?.body as string) as { ops: string[] }).ops
+      const digest = ops.length === 2 ? 'a'.repeat(64) : 'b'.repeat(64)
+      return { preview: { ...preview(digest), warnings: [warning] }, refusal: null, missing: ['split'] }
+    },
+    '/api/inbox/proposals/1': () => {
+      refreshCount++
+      return mkDetail(refreshCount > 1)
+    },
+  })
+
+  const store = useInbox()
+  await store.open(1)
+  await flushPromises()
+  expect(store.selected).toEqual(['a', 'b'])
+
+  // Cache a reviewed digest for ['b'] alone, then return to ['a', 'b'] and confirm its warning.
+  store.toggle('a')
+  await flushPromises()
+  expect(store.selected).toEqual(['b'])
+  store.toggle('a')
+  await flushPromises()
+  expect([...store.selected].sort()).toEqual(['a', 'b'])
+  store.toggleConfirm('split')
+  expect(store.confirm).toEqual(['split'])
+  expect(store.reviewRequired).toBe(false)
+
+  await store.checkFiles()
+  await flushPromises()
+  expect(store.selected).toEqual(['b'])
+  expect(store.reviewRequired).toBe(true)
+  expect(store.confirm).toEqual([])
 })

@@ -19,6 +19,8 @@ const d = computed(() => inbox.detail!)
 const decision = computed(() => d.value.ops.find((o) => o.id === props.op.id))
 const pending = computed(() => decision.value?.decision === 'pending' && d.value.state !== 'withdrawn')
 const retry = computed(() => decision.value && retryable(d.value, decision.value))
+const acceptance = computed(() => (decision.value?.acceptance != null ? d.value.acceptances.find((a) => a.id === decision.value!.acceptance) : undefined))
+const partialRetry = computed(() => retry.value && acceptance.value?.outcome.state === 'partial')
 const canPick = computed(() => selectable(d.value, props.op.id))
 const picked = computed(() => inbox.selected.includes(props.op.id))
 const stale = computed(() => pending.value && !!d.value.live?.op_stale?.[props.op.id])
@@ -121,7 +123,7 @@ function leaveOut(trackId: number, listIndex: number) {
           <span class="col g4 grow">
             <span class="rk-name"><LibTip :title="label" :note="note">{{ label }}</LibTip></span>
             <span class="rk-state sm ell" :title="phone && !open ? phoneState : scope">{{ phone && !open ? phoneState : scope }}</span>
-            <span v-if="phone && decision && !pending" class="sm" :class="retry ? 'bad-text' : 't2'">{{ retry ? 'Retry available' : decisionWord(decision.decision) }}</span>
+            <span v-if="phone && decision && !pending" class="sm" :class="retry ? (partialRetry ? 't2' : 'bad-text') : 't2'">{{ retry ? 'Retry available' : decisionWord(decision.decision) }}</span>
             <span v-else-if="phone && stale" class="sm t2">Changed since proposed</span>
           </span>
         </button>
@@ -134,7 +136,7 @@ function leaveOut(trackId: number, listIndex: number) {
       <div class="ib-op-side">
         <span v-if="edited" class="led stg" role="img" aria-label="Edited, not saved"></span>
         <span v-if="!phone && stale" class="pill partial">Changed since proposed</span>
-        <span v-if="!phone && decision && !pending" class="pill" :class="retry ? 'failed' : decisionClass(decision.decision)">{{ retry ? 'Retry available' : decisionWord(decision.decision) }}</span>
+        <span v-if="!phone && decision && !pending" class="pill" :class="retry ? (partialRetry ? 'partial' : 'failed') : decisionClass(decision.decision)">{{ retry ? 'Retry available' : decisionWord(decision.decision) }}</span>
       </div>
     </div>
 
@@ -172,7 +174,7 @@ function leaveOut(trackId: number, listIndex: number) {
           <span class="rk" aria-hidden="true"><span class="rk-case"><span class="rk-paddle"></span></span></span><span class="rk-name">Embed in every track</span>
         </button>
       </template>
-      <p v-if="decision && decidedLine(decision)" class="t2 sm">{{ decidedLine(decision) }}. <template v-if="retry">The write failed before any files were written. You can retry this field.</template></p>
+      <p v-if="decision && decidedLine(decision)" class="t2 sm">{{ decidedLine(decision) }}. <template v-if="retry">{{ partialRetry ? 'The write only updated some files. You can retry this field for the remaining files.' : 'The write failed before any files were written. You can retry this field.' }}</template></p>
       <p v-if="dropped && pending" class="t2 sm">{{ count(dropped, 'track') }} left out.</p>
       <button v-if="edited && pending" type="button" class="link sm" @click="inbox.discard(op.id)">Undo my edits to {{ label }}</button>
     </div>

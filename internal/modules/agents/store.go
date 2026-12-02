@@ -171,7 +171,7 @@ func outcomeOf(s libraryport.ChangeStatus) outcome {
 }
 
 func (o outcome) retryable() bool {
-	return !o.Expired && !o.Undone && o.State == "failed" && o.Written == 0
+	return !o.Expired && !o.Undone && (o.State == "partial" || o.State == "failed" && o.Written == 0)
 }
 
 func getProposal(ctx context.Context, q querier, id int64) (proposalRow, error) {

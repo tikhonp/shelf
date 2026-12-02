@@ -321,10 +321,18 @@ func portKeys(ks []keyChangeJSON) []libraryport.KeyChange {
 }
 
 func (p port) Changes(ctx context.Context, ids []int64) (map[int64]libraryport.ChangeStatus, error) {
+	return p.changes(ctx, p.m.store.db.R, ids)
+}
+
+func (p port) ChangesTx(ctx context.Context, tx *sqlx.Tx, ids []int64) (map[int64]libraryport.ChangeStatus, error) {
+	return p.changes(ctx, tx, ids)
+}
+
+func (p port) changes(ctx context.Context, q sqlx.QueryerContext, ids []int64) (map[int64]libraryport.ChangeStatus, error) {
 	m := p.m
 	out := map[int64]libraryport.ChangeStatus{}
 	for _, id := range ids {
-		c, err := m.store.change(ctx, m.store.db.R, id)
+		c, err := m.store.change(ctx, q, id)
 		if errors.Is(err, errNotFound) {
 			continue
 		}
@@ -335,7 +343,7 @@ func (p port) Changes(ctx context.Context, ids []int64) (map[int64]libraryport.C
 			Files   int `db:"files"`
 			Written int `db:"written"`
 		}
-		if err := m.store.db.R.GetContext(ctx, &n, `SELECT count(*) AS files, coalesce(sum(written), 0) AS written
+		if err := sqlx.GetContext(ctx, q, &n, `SELECT count(*) AS files, coalesce(sum(written), 0) AS written
 			FROM library_change_files WHERE change_id = ? OR change_id IN (SELECT id FROM library_changes WHERE parent = ?)`, id, id); err != nil {
 			return nil, err
 		}
@@ -491,6 +499,120 @@ func (p port) Plan(ctx context.Context, r libraryport.PlanRequest) (libraryport.
 
 func (p port) PlanBatch(ctx context.Context, rs []libraryport.PlanRequest) ([]libraryport.Plan, error) {
 	return p.planBatch(ctx, rs, newPlanCache())
+}
+
+func (p port) Matches(ctx context.Context, rs []libraryport.PlanRequest) ([]bool, error) {
+	if len(rs) == 0 {
+		return nil, nil
+	}
+	cache := newPlanCache()
+	out := make([]bool, len(rs))
+	for i, r := range rs {
+		ok, err := p.matchesOne(ctx, r, cache)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = ok
+	}
+	return out, nil
+}
+
+func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *planCache) (bool, error) {
+	m := p.m
+	if len(r.Files) == 0 {
+		return false, nil
+	}
+	var order []int64
+	edits := map[int64][]tagio.Edit{}
+	n := 0
+	for _, f := range r.Files {
+		if _, ok := edits[f.TrackID]; !ok {
+			order = append(order, f.TrackID)
+			edits[f.TrackID] = []tagio.Edit{}
+		}
+		for _, e := range f.Edits {
+			edits[f.TrackID] = append(edits[f.TrackID], tagio.Edit{Field: e.Field, Key: e.Key, Values: e.Values})
+			n++
+		}
+	}
+	if n > maxEdits {
+		return false, nil
+	}
+	albumID := int64(0)
+	for _, id := range order {
+		f, ok := cache.files[id]
+		if !ok {
+			var err error
+			f, err = m.store.fileByID(ctx, id)
+			if errors.Is(err, errNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			cache.files[id] = f
+		}
+		a, ok := cache.albumOf[f.Path]
+		if !ok {
+			var err error
+			a, err = m.store.albumOf(ctx, f.Path)
+			if err != nil {
+				return false, err
+			}
+			cache.albumOf[f.Path] = a
+		}
+		if a == 0 || albumID != 0 && a != albumID {
+			return false, nil
+		}
+		albumID = a
+	}
+	row, ok := cache.albums[albumID]
+	if !ok {
+		var err error
+		row, err = m.store.album(ctx, albumID)
+		if errors.Is(err, errNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		cache.albums[albumID] = row
+	}
+	files, ok := cache.albumFiles[albumID]
+	if !ok {
+		var err error
+		files, err = m.store.albumFiles(ctx, albumID)
+		if err != nil {
+			return false, err
+		}
+		cache.albumFiles[albumID] = files
+	}
+	byID := map[int64]*file{}
+	for _, f := range files {
+		byID[f.ID] = f
+	}
+	for _, id := range order {
+		f := byID[id]
+		if f == nil {
+			return false, nil
+		}
+		if len(edits[id]) == 0 {
+			continue
+		}
+		tf, err := cache.reads.Read(m.abs(f.Path))
+		if err != nil {
+			return false, nil
+		}
+		_, changed, err := tf.Apply(edits[id])
+		if err != nil || len(changed) > 0 {
+			return false, nil
+		}
+	}
+	if r.Cover != nil {
+		ce := &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack}
+		return m.coverMatches(ctx, row, files, ce, cache.reads)
+	}
+	return true, nil
 }
 
 func (p port) planBatch(ctx context.Context, rs []libraryport.PlanRequest, cache *planCache) ([]libraryport.Plan, error) {

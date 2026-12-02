@@ -163,11 +163,16 @@ function formatDraftText(draft: Draft, d: ProposalDetail | null): string {
   return parts.join(' · ')
 }
 
-// retryable is an accepted op whose write failed before it wrote anything, the one case the server accepts again.
+// retryable is an accepted op whose write failed or only partly wrote, so the server accepts it again
+// unless the files already hold its values.
 export function retryable(d: ProposalDetail, op: OpDecision): boolean {
+  if (d.state === 'withdrawn') return false
   if (op.decision !== 'accepted' || op.acceptance == null) return false
+  if (!d.current.ops.some((c) => c.id === op.id)) return false
+  if (d.live?.op_unchanged?.[op.id]) return false
   const a = d.acceptances.find((x) => x.id === op.acceptance)
-  return a?.outcome.state === 'failed' && !a.via_save && !a.outcome.expired && !a.outcome.undone && (a.outcome.written ?? 0) === 0
+  if (!a || a.via_save || a.outcome.expired || a.outcome.undone) return false
+  return a.outcome.state === 'partial' || (a.outcome.state === 'failed' && (a.outcome.written ?? 0) === 0)
 }
 
 // held is a pending field the files already hold. The Inbox hides it and counts it nowhere, but keeps it on, so Accept
@@ -407,6 +412,7 @@ export const useInbox = defineStore('inbox', () => {
   let reviewedDigests = new Map<string, string>()
   let lastDigest: string | null = null
   let revisionChanged = false
+  let selectionChanged = false
   // attempt keeps the request ID of an acceptance whose answer never came, so pressing Accept again retries it.
   let attempt: { key: string; id: string } | null = null
 
@@ -417,6 +423,7 @@ export const useInbox = defineStore('inbox', () => {
     reviewedDigests = new Map()
     lastDigest = null
     revisionChanged = false
+    selectionChanged = false
     previewing.value = false
     detailRefreshing.value = false
     detail.value = null
@@ -498,6 +505,7 @@ export const useInbox = defineStore('inbox', () => {
         reviewedDigests = new Map()
         lastDigest = null
         revisionChanged = false
+        selectionChanged = false
       } else {
         revisionChanged = true
       }
@@ -526,7 +534,9 @@ export const useInbox = defineStore('inbox', () => {
     if (first) {
       selected.value = d.ops.filter((o) => selectable(d, o.id)).map((o) => o.id)
       headSeen.value = d.head
+      selectionChanged = false
     } else {
+      const prevOpsKey = opsKeyOf(selected.value)
       selected.value = selected.value.filter((o) => selectable(d, o))
       // A new dependency must not turn back on a field the reviewer left off.
       const removed = selected.value.filter((o) => needs(d.current.ops, o).some((r) => selectable(d, r) && !selected.value.includes(r)))
@@ -534,6 +544,9 @@ export const useInbox = defineStore('inbox', () => {
         const required = needs(d.current.ops, removed[0]!).find((r) => selectable(d, r) && !selected.value.includes(r))!
         selected.value = selected.value.filter((o) => !removed.includes(o))
         cascade.value = { op: required, on: false, moved: removed }
+      }
+      if (!fromSave && opsKeyOf(selected.value) !== prevOpsKey) {
+        selectionChanged = true
       }
       if (d.head !== headSeen.value && Object.keys(drafts.value).length > 0 && draftConflicts.value.length === 0) {
         notice.value = `Revision ${d.head} arrived while you edited. Your values are kept; check them against it before you save.`
@@ -555,6 +568,7 @@ export const useInbox = defineStore('inbox', () => {
     if (!d || selected.value.every((o) => held(d, o))) {
       ++previewSeq
       if (!d || !d.ops.some((o) => selectable(d, o.id) && !held(d, o.id))) reviewRequired.value = false
+      selectionChanged = false
       selection.value = null
       selectionKey.value = ''
       previewing.value = false
@@ -587,6 +601,14 @@ export const useInbox = defineStore('inbox', () => {
         return
       }
       if (err instanceof ApiError && err.status === 422) {
+        if (code === 'unchanged' && recoveringKey !== key) {
+          recoveringKey = key
+          selection.value = null
+          selectionKey.value = ''
+          reviewRequired.value = true
+          void loadDetail()
+          return
+        }
         const refusal = (body as { refusal?: Refusal } | undefined)?.refusal ?? { error: err.message, reason: code || 'refused' }
         setSelection({ preview: null, refusal, missing: [] }, key, opsKey)
         return
@@ -603,13 +625,14 @@ export const useInbox = defineStore('inbox', () => {
     const previous = selection.value?.preview?.warnings ?? []
     const digest = answer.refusal ? undefined : answer.preview?.digest
     const reviewed = reviewedDigests.get(opsKey)
-    const expected = reviewed ?? (revisionChanged ? lastDigest : undefined)
+    const expected = selectionChanged ? lastDigest : (reviewed ?? (revisionChanged ? lastDigest : undefined))
     const changed = digest !== undefined && expected != null && expected !== digest
     if (changed) reviewRequired.value = true
     if (digest !== undefined) {
       if (reviewed === undefined && !changed) reviewedDigests.set(opsKey, digest)
       lastDigest = digest
       revisionChanged = false
+      selectionChanged = false
     }
     const unchanged = new Set((answer.preview?.warnings ?? []).filter((w) => previous.some((p) => p.kind === w.kind && p.message === w.message)).map((w) => w.kind))
     selection.value = { preview: answer.preview ?? null, refusal: answer.refusal ?? null, missing: answer.missing ?? [] }
@@ -629,6 +652,7 @@ export const useInbox = defineStore('inbox', () => {
       return
     }
     selected.value = d.ops.filter((o) => selectable(d, o.id) && held(d, o.id)).map((o) => o.id)
+    selectionChanged = false
     cascade.value = null
     error.value = ''
     void refreshPreview()
@@ -657,6 +681,7 @@ export const useInbox = defineStore('inbox', () => {
       }
     }
     selected.value = [...next]
+    selectionChanged = false
     cascade.value = label && moved.length ? { op: label, on, moved } : null
     error.value = ''
     void refreshPreview()
@@ -950,6 +975,16 @@ export const useInbox = defineStore('inbox', () => {
       return
     }
     if (err.status === 422) {
+      if (code === 'unchanged') {
+        ++previewSeq
+        previewing.value = false
+        selection.value = null
+        selectionKey.value = ''
+        reviewRequired.value = true
+        error.value = err.message
+        void loadDetail()
+        return
+      }
       if (submittedKey === current.value) {
         ++previewSeq
         previewing.value = false

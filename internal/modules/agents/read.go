@@ -86,8 +86,10 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 		return nil, err
 	}
 	opMeta := map[string]Op{}
+	inHead := map[string]bool{}
 	for _, op := range r.ops() {
 		opMeta[op.ID] = op
+		inHead[op.ID] = true
 	}
 	missingMeta := 0
 	for id := range rows {
@@ -156,7 +158,11 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 		return nil, err
 	}
 	acceptances := []map[string]any{}
+	retryAcc := map[int64]acceptanceRow{}
 	for _, a := range as {
+		if !a.ViaSave && a.outcome().retryable() {
+			retryAcc[a.ID] = a
+		}
 		record := acceptanceJSON(a)
 		if live {
 			record["via_save"] = a.ViaSave
@@ -170,6 +176,17 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 			}
 		}
 		acceptances = append(acceptances, record)
+	}
+	retryOps := []string{}
+	if !p.withdrawn() {
+		for _, opID := range keys {
+			o := rows[opID]
+			if o.Decision == "accepted" && o.AcceptanceID.Valid && inHead[opID] {
+				if _, ok := retryAcc[o.AcceptanceID.Int64]; ok {
+					retryOps = append(retryOps, opID)
+				}
+			}
+		}
 	}
 	events := []eventRow{}
 	if err = m.db.R.SelectContext(ctx, &events, `SELECT `+eventCols+` FROM agents_events WHERE proposal_id=? ORDER BY id`, id); err != nil {
@@ -197,34 +214,84 @@ func (m *Module) detail(ctx context.Context, id int64, base string, live bool) (
 		noop := map[string]bool{}
 		var pv any
 		var refusal any
+		checkedRetries := []string{}
 		if lib == nil {
 			refusal = &libraryport.Refusal{Reason: "unavailable", Error: "the library is not available"}
 		} else if currentID == 0 {
 			refusal = &libraryport.Refusal{Reason: "regrouped", Error: "the proposal's files are no longer on one album"}
-		} else if len(pending) > 0 {
-			plans, e := planPending(ctx, lib, r.ops(), pending, r.base())
-			if e != nil {
-				return nil, e
+		} else {
+			if len(pending) > 0 {
+				plans, e := planPending(ctx, lib, r.ops(), pending, r.base())
+				if e != nil {
+					return nil, e
+				}
+				if plans[0].Refusal != nil {
+					refusal = plans[0].Refusal
+				} else {
+					pv = plans[0].Preview
+				}
+				for i, opID := range pending {
+					digest, same := digestOf(plans[i+1])
+					// An op the files already hold isn't stale, even when it was a
+					// no-op when proposed and so has no digest to compare.
+					noop[opID] = same
+					stale[opID] = !same && (digest == "" || digest != r.digests()[opID])
+				}
 			}
-			if plans[0].Refusal != nil {
-				refusal = plans[0].Refusal
-			} else {
-				pv = plans[0].Preview
-			}
-			for i, id := range pending {
-				digest, same := digestOf(plans[i+1])
-				// An op the files already hold isn't stale, even when it was a
-				// no-op when proposed and so has no digest to compare.
-				noop[id] = same
-				stale[id] = !same && (digest == "" || digest != r.digests()[id])
+			if len(retryOps) > 0 {
+				firstRev := firstAcceptedRev(as)
+				revBases := map[int][]BaseTrack{r.Revision: r.base()}
+				matchReqs := make([]libraryport.PlanRequest, 0, len(retryOps))
+				for _, opID := range retryOps {
+					acc := retryAcc[rows[opID].AcceptanceID.Int64]
+					rev := firstRev[opID]
+					if rev == 0 {
+						rev = acc.Revision
+					}
+					accBase, ok := revBases[rev]
+					if !ok {
+						ar, e := getRevision(ctx, m.db.R, id, rev)
+						if e != nil {
+							return nil, e
+						}
+						accBase = ar.base()
+						revBases[rev] = accBase
+					}
+					op := opMeta[opID]
+					if e := validateTargets(ctx, lib, []Op{op}, accBase); e != nil {
+						var ae *apiError
+						if errors.As(e, &ae) {
+							noop[opID] = false
+							continue
+						}
+						return nil, e
+					}
+					checkedRetries = append(checkedRetries, opID)
+					matchReqs = append(matchReqs, requestWithBase([]Op{op}, nil, accBase))
+				}
+				if len(matchReqs) > 0 {
+					matched, e := lib.Matches(ctx, matchReqs)
+					if e != nil {
+						return nil, e
+					}
+					for i, opID := range checkedRetries {
+						noop[opID] = matched[i]
+					}
+				}
 			}
 		}
-		// before is each pending tag field's values in the files now, for the
-		// Inbox's "Was ..." line. A failed read only leaves the line out.
+		// before is each pending or retryable tag field's values in the files now,
+		// for the Inbox's "Was ..." line. A failed read only leaves the line out.
 		before := map[string]map[int64][]string{}
-		if lib != nil && currentID != 0 && len(pending) > 0 {
+		beforeOps := slices.Clone(pending)
+		for _, opID := range checkedRetries {
+			if !noop[opID] {
+				beforeOps = append(beforeOps, opID)
+			}
+		}
+		if lib != nil && currentID != 0 && len(beforeOps) > 0 {
 			if al, e := lib.Album(ctx, currentID); e == nil {
-				before = beforeValues(al, pick(r.ops(), pending))
+				before = beforeValues(al, pick(r.ops(), beforeOps))
 			} else if ctx.Err() == nil {
 				m.log.Warn("agents: read the album for the values now", "album", currentID, "error", e)
 			}

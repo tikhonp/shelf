@@ -1049,7 +1049,7 @@ test('superseded fields render human-readable field names instead of raw op IDs'
   expect(w.get('#panel-talkback').text()).toContain('alice declined Original date, Replace cover')
 })
 
-test('partial acceptances show their planned diff in Files labeled Planned for this acceptance alongside the outcome', async () => {
+test('partial acceptances show Planned writes by default for retry and their stored diff labeled Planned for this acceptance', async () => {
   const d = detail()
   d.state = 'reviewed'
   d.ops = d.ops.map((o) => ({ ...o, decision: o.id === 'originaldate' ? 'accepted' : 'declined', acceptance: o.id === 'originaldate' ? 12 : null }))
@@ -1059,11 +1059,86 @@ test('partial acceptances show their planned diff in Files labeled Planned for t
   const w = await openDetail({ '/api/inbox/proposals/4': d })
   await w.get('#tab-files').trigger('click')
   const files = w.get('#panel-files')
+  expect(files.text()).toContain('What Accept would write')
+  await files.get('select').setValue('12')
   expect(files.text()).toContain('Planned for this acceptance')
   expect(files.text()).toContain('Partly written')
   expect(files.text()).toContain('1 of 2 files written')
   expect(files.text()).toContain('ORIGINALDATE')
   expect(files.find('a[href="/library?history=1&change=44"]').exists()).toBe(true)
+})
+
+test('retrying a partial acceptance skips already-written fields, explains remaining files, and accepts only what is left', async () => {
+  const d = detail()
+  d.state = 'reviewed'
+  d.summary = { pending: 0, accepted: 2, declined: 1, superseded: 0 }
+  d.ops = [
+    { id: 'originaldate', decision: 'accepted', type: 'tag', acceptance: 12, decided_by: 'alice', decided_rev: 1 },
+    { id: 'releasedate', decision: 'accepted', type: 'tag', acceptance: 12, decided_by: 'alice', decided_rev: 1 },
+    { id: 'albumartists', decision: 'declined', type: 'tag' },
+  ]
+  d.live = { preview: null, op_stale: {}, op_unchanged: { originaldate: true, releasedate: false }, refusal: null }
+  const remainingPreview = { ...sameOnSix(), files: [file(2, [{ key: 'RELEASEDATE', before: [], after: ['2024-03-01'] }])], warnings: [], digest: 'remaining' }
+  d.acceptances = [{
+    id: 12, revision: 1, ops: ['originaldate', 'releasedate'], change_id: 44, author: 'alice',
+    created_at: '2026-11-09T10:00:00Z', preview: sameOnSix(),
+    outcome: { state: 'partial', files: 2, written: 1, error: 'Track 2 is read-only.' },
+  }]
+  const retryAccepted = {
+    id: 13, revision: 1, ops: ['releasedate'], change_id: 45, author: 'alice',
+    created_at: '2026-11-09T11:00:00Z', preview: remainingPreview,
+    outcome: { state: 'done' as const, files: 1, written: 1 },
+  }
+  const tried: string[][] = []
+  let detailAfter = d
+  const w = await openDetail({
+    '/api/inbox/proposals/4': () => detailAfter,
+    '/api/inbox/proposals/4/preview': { preview: remainingPreview, refusal: null, missing: [] },
+    '/api/inbox/proposals/4/accept': (_url: string, init?: RequestInit) => {
+      tried.push(JSON.parse(init!.body as string).ops)
+      detailAfter = {
+        ...d,
+        ops: d.ops.map((o) => (o.id === 'releasedate' ? { ...o, acceptance: 13 } : o)),
+        acceptances: [...d.acceptances, retryAccepted],
+      }
+      return { acceptance: retryAccepted, change: {} }
+    },
+  })
+  // Already-written originaldate stays Accepted with no switch; releasedate offers a yellow partial retry.
+  expect(w.find('[data-op="originaldate"] [role="switch"]').exists()).toBe(false)
+  expect(w.get('[data-op="originaldate"] .pill').text()).toBe('Accepted')
+  expect(w.find('[data-op="releasedate"] [role="switch"]').exists()).toBe(true)
+  const retryPill = w.get('[data-op="releasedate"] .pill')
+  expect(retryPill.text()).toBe('Retry available')
+  expect(retryPill.classes()).toContain('partial')
+  await w.get('[data-op="releasedate"] .ib-label').trigger('click')
+  expect(w.get('[data-op="releasedate"]').text()).toContain('The write only updated some files. You can retry this field for the remaining files.')
+  expect(w.get('.ib-status').text()).toContain('1 field can be retried.')
+  expect(w.get('.ib-status').text()).toContain('The original write only wrote some files. Retrying writes only the remaining files.')
+  expect(w.get('.ib-review-actions').text()).toBe('Accept again 1 field')
+
+  await w.get('.ib-review-actions .sun').trigger('click')
+  await flushPromises()
+  expect(tried).toEqual([['releasedate']])
+  expect(w.find('.ib-review-actions').exists()).toBe(false)
+})
+
+test('review bar uses combined copy when both failed and partial acceptances can be retried', async () => {
+  const d = detail()
+  d.state = 'reviewed'
+  d.summary = { pending: 0, accepted: 2, declined: 1, superseded: 0 }
+  d.ops = [
+    { id: 'originaldate', decision: 'accepted', type: 'tag', acceptance: 10 },
+    { id: 'releasedate', decision: 'accepted', type: 'tag', acceptance: 11 },
+    { id: 'albumartists', decision: 'declined', type: 'tag' },
+  ]
+  d.acceptances = [
+    { id: 10, revision: 1, ops: ['originaldate'], change_id: 40, author: 'alice', created_at: '2026-11-09T10:00:00Z', preview: sameOnSix(), outcome: { state: 'failed', files: 2, written: 0, error: 'Conflict.' } },
+    { id: 11, revision: 1, ops: ['releasedate'], change_id: 41, author: 'alice', created_at: '2026-11-09T10:05:00Z', preview: sameOnSix(), outcome: { state: 'partial', files: 2, written: 1, error: 'Read-only.' } },
+  ]
+  const w = await openDetail({ '/api/inbox/proposals/4': d })
+  expect(w.get('.ib-status').text()).toContain('2 fields can be retried.')
+  expect(w.get('.ib-status').text()).toContain('Some original writes did not finish. Retrying writes only the remaining files.')
 })
 
 test('transient detail load failure offers Retry, and 404 shows an unavailable message without Retry', async () => {

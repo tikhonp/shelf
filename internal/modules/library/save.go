@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -370,12 +371,22 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 		if !tf.HasFrontCover() && (ce.Delete || !ce.EveryTrack) {
 			continue
 		}
+		if ce.Upload != "" && tf.HasFrontCover() {
+			var before []byte
+			if cache != nil {
+				before, err = cache.FrontCover(ch.Files[i].Path)
+			} else {
+				before, err = tagio.FrontCover(ch.Files[i].Path)
+			}
+			if err != nil {
+				return &tagio.FileError{Path: ch.Files[i].Path, Err: err}
+			}
+			if bytes.Equal(before, emb) {
+				continue
+			}
+		}
 		ch.Files[i].Cover = &tagio.Cover{Data: emb}
 		stored.Files[i].Cover = &storedCover{ID: embID}
-	}
-	target := ""
-	if full != nil {
-		target = path.Join(row.Folder, "cover"+storeExt(full))
 	}
 	// The writer checks each track's folder, and a disc album's release
 	// folder may hold no track.
@@ -383,7 +394,35 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 	if busy := m.writer(nil).Busy; busy != nil && busy(release) {
 		return &tagio.FileError{Path: release, Err: tagio.ErrBusy}
 	}
-	var rels []string
+	target, rels := m.coverFolderTargets(ctx, row, files, ce, full)
+	for _, rel := range rels {
+		abs := m.abs(rel)
+		was, _, err := fileHash(abs)
+		if err != nil {
+			return &tagio.FileError{Path: abs, Err: err}
+		}
+		op := folderOp{Path: rel, Was: was}
+		if rel == target {
+			op.ID = ce.Upload
+		}
+		if op.ID == op.Was {
+			continue
+		}
+		if busy := m.writer(nil).Busy; busy != nil && busy(filepath.Dir(abs)) {
+			return &tagio.FileError{Path: abs, Err: tagio.ErrBusy}
+		}
+		if err := tagio.CheckFile(abs, os.Getuid()); err != nil {
+			return &tagio.FileError{Path: abs, Err: err}
+		}
+		stored.Folder = append(stored.Folder, op)
+	}
+	return nil
+}
+
+func (m *Module) coverFolderTargets(ctx context.Context, row albumRow, files []*file, ce *coverEdit, full []byte) (target string, rels []string) {
+	if full != nil {
+		target = path.Join(row.Folder, "cover"+storeExt(full))
+	}
 	for _, dir := range albumFolders(row.Folder, pathsOf(files)) {
 		for _, name := range m.folderCovers(dir) {
 			// A disc folder's cover is that disc's art in Navidrome, and the
@@ -398,25 +437,70 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 	if target != "" && !slices.Contains(rels, target) {
 		rels = append(rels, target)
 	}
-	for _, rel := range rels {
-		abs := m.abs(rel)
-		was, _, err := fileHash(abs)
+	return target, rels
+}
+
+// coverMatches reports whether every album track and folder cover already holds
+// ce without touching disk or running writeability checks.
+func (m *Module) coverMatches(ctx context.Context, row albumRow, files []*file, ce *coverEdit, cache *tagio.ReadCache) (bool, error) {
+	if (ce.Upload == "") == !ce.Delete {
+		return false, nil
+	}
+	var full, emb []byte
+	if ce.Upload != "" {
+		var err error
+		if full, err = m.covers.get(ce.Upload); err != nil {
+			return false, nil
+		}
+		if emb, err = embedded(full); err != nil {
+			return false, err
+		}
+	}
+	for _, f := range files {
+		abs := m.abs(f.Path)
+		var (
+			tf  tagio.File
+			err error
+		)
+		if cache != nil {
+			tf, err = cache.Read(abs)
+		} else {
+			tf, err = tagio.Read(abs)
+		}
 		if err != nil {
-			return &tagio.FileError{Path: abs, Err: err}
+			return false, nil
 		}
-		op := folderOp{Path: rel, Was: was}
-		if rel == target {
-			op.ID = ce.Upload
-		}
-		if op.ID == op.Was {
+		if !tf.HasFrontCover() && (ce.Delete || !ce.EveryTrack) {
 			continue
 		}
-		if err := tagio.CheckFile(abs, os.Getuid()); err != nil {
-			return &tagio.FileError{Path: abs, Err: err}
+		if ce.Delete || !tf.HasFrontCover() {
+			return false, nil
 		}
-		stored.Folder = append(stored.Folder, op)
+		var before []byte
+		if cache != nil {
+			before, err = cache.FrontCover(abs)
+		} else {
+			before, err = tagio.FrontCover(abs)
+		}
+		if err != nil || !bytes.Equal(before, emb) {
+			return false, nil
+		}
 	}
-	return nil
+	target, rels := m.coverFolderTargets(ctx, row, files, ce, full)
+	for _, rel := range rels {
+		was, _, err := fileHash(m.abs(rel))
+		if err != nil {
+			return false, nil
+		}
+		want := ""
+		if rel == target {
+			want = ce.Upload
+		}
+		if want != was {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // sharedCover is the warning of a Save that changes cover files the other

@@ -25,74 +25,118 @@ type acceptBody struct {
 	RequestID string   `json:"request_id"`
 }
 
-func selectedOps(r revisionRow, rows map[string]opRow, ids []string, retry, satisfied map[int64]bool) ([]Op, error) {
+type depSource struct {
+	by         string
+	acceptance acceptanceRow
+	live       bool
+}
+
+type selectedPlan struct {
+	prop         proposalRow
+	rev          revisionRow
+	rows         map[string]opRow
+	ops          []Op
+	planBase     []BaseTrack
+	retrySources map[string]acceptanceRow
+	depSources   map[string]depSource
+}
+
+func selectedOps(r revisionRow, rows map[string]opRow, ids []string, retry, satisfied, checkLive map[int64]bool) ([]Op, map[string]string, map[string]string, error) {
 	if len(ids) == 0 || len(ids) > maxOps {
-		return nil, invalid("select 1 to %d operations", maxOps)
+		return nil, nil, nil, invalid("select 1 to %d operations", maxOps)
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if seen[id] {
-			return nil, invalid("operation selected twice")
+			return nil, nil, nil, invalid("operation selected twice")
 		}
 		seen[id] = true
 		o, ok := rows[id]
 		if !ok {
-			return nil, invalid("unknown operation %q", id)
+			return nil, nil, nil, invalid("unknown operation %q", id)
 		}
 		if o.Decision != "pending" && (o.Decision != "accepted" || !retry[o.AcceptanceID.Int64]) {
-			return nil, conflict("decided_op", "operation already decided", "op", id)
+			return nil, nil, nil, conflict("decided_op", "operation already decided", "op", id)
 		}
 	}
 	ops := pick(r.ops(), ids)
 	if len(ops) != len(ids) {
-		return nil, invalid("selection is not in this revision")
+		return nil, nil, nil, invalid("selection is not in this revision")
 	}
+	// checkDeps maps a required op from a partial or zero-write failed
+	// acceptance to the first selected op that depends on it, so selection can
+	// verify whether its files already hold the accepted values.
+	checkDeps := map[string]string{}
+	satisfiedDeps := map[string]string{}
 	for _, o := range ops {
 		for _, dep := range closure(r.ops(), o.Requires) {
-			if !seen[dep] && (rows[dep].Decision != "accepted" || !satisfied[rows[dep].AcceptanceID.Int64]) {
-				return nil, fail(422, "refused", "operation "+o.ID+" requires "+dep)
+			if seen[dep] {
+				continue
 			}
+			row := rows[dep]
+			if row.Decision == "accepted" && satisfied[row.AcceptanceID.Int64] {
+				if _, exists := satisfiedDeps[dep]; !exists {
+					satisfiedDeps[dep] = o.ID
+				}
+				continue
+			}
+			if row.Decision == "accepted" && checkLive[row.AcceptanceID.Int64] {
+				if _, exists := checkDeps[dep]; !exists {
+					checkDeps[dep] = o.ID
+				}
+				continue
+			}
+			return nil, nil, nil, fail(422, "refused", "operation "+o.ID+" requires "+dep)
 		}
 	}
-	return ops, nil
+	return ops, checkDeps, satisfiedDeps, nil
 }
-func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allowRetry bool) (proposalRow, revisionRow, map[string]opRow, []Op, error) {
+func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allowRetry bool) (selectedPlan, error) {
+	var out selectedPlan
 	p, e := getProposal(ctx, m.db.R, id)
 	if e != nil {
-		return p, revisionRow{}, nil, nil, e
+		return out, e
 	}
+	out.prop = p
 	if p.Head != b.Revision {
-		return p, revisionRow{}, nil, nil, staleRevision(p.Head)
+		return out, staleRevision(p.Head)
 	}
 	if p.withdrawn() {
-		return p, revisionRow{}, nil, nil, conflict("decided_op", "proposal withdrawn")
+		return out, conflict("decided_op", "proposal withdrawn")
 	}
 	r, e := getRevision(ctx, m.db.R, id, p.Head)
 	if e != nil {
-		return p, r, nil, nil, e
+		return out, e
 	}
+	out.rev = r
 	rows, e := getOps(ctx, m.db.R, id)
 	if e != nil {
-		return p, r, nil, nil, e
+		return out, e
 	}
+	out.rows = rows
 	retry := map[int64]bool{}
+	checkLive := map[int64]bool{}
 	satisfied := map[int64]bool{}
+	accByID := map[int64]acceptanceRow{}
+	var firstRev map[string]int
+	lib, e := m.lib()
+	if e != nil {
+		return out, e
+	}
 	{
 		as, e := getAcceptances(ctx, m.db.R, id)
 		if e != nil {
-			return p, r, rows, nil, e
+			return out, e
 		}
-		lib, e := m.lib()
-		if e != nil {
-			return p, r, rows, nil, e
-		}
+		firstRev = firstAcceptedRev(as)
 		ids := []int64{}
 		for _, a := range as {
+			accByID[a.ID] = a
 			ids = append(ids, a.ChangeID)
 		}
 		status, e := lib.Changes(ctx, ids)
 		if e != nil {
-			return p, r, rows, nil, e
+			return out, e
 		}
 		for _, a := range as {
 			// A change trimmed from the history can no longer be undone, so its
@@ -103,21 +147,119 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 				o = outcomeOf(s)
 				retry[a.ID] = allowRetry && !a.ViaSave && o.retryable()
 			}
+			checkLive[a.ID] = !a.ViaSave && !o.Undone && (o.State == "partial" || o.State == "failed" && o.Written == 0)
 			satisfied[a.ID] = !o.Undone && (slices.Contains([]string{"queued", "writing", "done"}, o.State) || a.ViaSave && o.State == "partial")
 		}
 	}
-	ops, e := selectedOps(r, rows, b.Ops, retry, satisfied)
+	ops, checkDeps, satisfiedDeps, e := selectedOps(r, rows, b.Ops, retry, satisfied, checkLive)
 	if e != nil {
-		return p, r, rows, ops, e
+		return out, e
 	}
-	lib, e := m.lib()
+	out.ops = ops
+	out.retrySources = map[string]acceptanceRow{}
+	out.depSources = map[string]depSource{}
+
+	revBases := map[int][]BaseTrack{r.Revision: r.base()}
+	baseFor := func(rev int) ([]BaseTrack, error) {
+		if base, ok := revBases[rev]; ok {
+			return base, nil
+		}
+		ar, err := getRevision(ctx, m.db.R, id, rev)
+		if err != nil {
+			return nil, err
+		}
+		base := ar.base()
+		revBases[rev] = base
+		return base, nil
+	}
+	acceptedBase := func(opID string, acc acceptanceRow) ([]BaseTrack, error) {
+		rev := firstRev[opID]
+		if rev == 0 {
+			rev = acc.Revision
+		}
+		return baseFor(rev)
+	}
+
+	opBases := map[string][]BaseTrack{}
+	retryIDs := []string{}
+	for _, o := range ops {
+		if rows[o.ID].Decision == "accepted" {
+			acc := accByID[rows[o.ID].AcceptanceID.Int64]
+			base, err := acceptedBase(o.ID, acc)
+			if err != nil {
+				return out, err
+			}
+			opBases[o.ID] = base
+			out.retrySources[o.ID] = acc
+			retryIDs = append(retryIDs, o.ID)
+		} else {
+			opBases[o.ID] = r.base()
+		}
+	}
+	slices.Sort(retryIDs)
+
+	planBase, e := validateSelectedTargets(ctx, lib, ops, opBases)
 	if e != nil {
-		return p, r, rows, ops, e
+		return out, e
 	}
-	if e = validateTargets(ctx, lib, ops, r.base()); e != nil {
-		return p, r, rows, ops, e
+	out.planBase = planBase
+
+	depIDs := make([]string, 0, len(checkDeps))
+	for dep := range checkDeps {
+		depIDs = append(depIDs, dep)
 	}
-	return p, r, rows, ops, nil
+	slices.Sort(depIDs)
+
+	for dep, by := range satisfiedDeps {
+		out.depSources[dep] = depSource{by: by, acceptance: accByID[rows[dep].AcceptanceID.Int64], live: false}
+	}
+
+	matchReqs := make([]libraryport.PlanRequest, 0, len(depIDs)+len(retryIDs))
+	for _, dep := range depIDs {
+		depOp, ok := opByID(r.ops(), dep)
+		if !ok {
+			return out, fail(422, "refused", "operation "+checkDeps[dep]+" requires "+dep)
+		}
+		acc := accByID[rows[dep].AcceptanceID.Int64]
+		depBase, err := acceptedBase(dep, acc)
+		if err != nil {
+			return out, err
+		}
+		if err := validateTargets(ctx, lib, []Op{depOp}, depBase); err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) {
+				return out, fail(422, "refused", "operation "+checkDeps[dep]+" requires "+dep)
+			}
+			return out, err
+		}
+		matchReqs = append(matchReqs, requestWithBase([]Op{depOp}, nil, depBase))
+		out.depSources[dep] = depSource{by: checkDeps[dep], acceptance: acc, live: true}
+	}
+	for _, rid := range retryIDs {
+		rop, _ := opByID(ops, rid)
+		matchReqs = append(matchReqs, requestWithBase([]Op{rop}, nil, opBases[rid]))
+	}
+	if len(matchReqs) > 0 {
+		matched, err := lib.Matches(ctx, matchReqs)
+		if err != nil {
+			return out, err
+		}
+		for i, dep := range depIDs {
+			if !matched[i] {
+				return out, fail(422, "refused", "operation "+checkDeps[dep]+" requires "+dep)
+			}
+		}
+		alreadyWritten := []string{}
+		for j, rid := range retryIDs {
+			if matched[len(depIDs)+j] {
+				alreadyWritten = append(alreadyWritten, rid)
+			}
+		}
+		if len(alreadyWritten) > 0 {
+			return out, unchanged(alreadyWritten)
+		}
+	}
+	return out, nil
 }
 func (m *Module) previewSelection(c *echo.Context) error {
 	id, e := idParam(c, "id")
@@ -129,7 +271,7 @@ func (m *Module) previewSelection(c *echo.Context) error {
 		return e
 	}
 	ctx := c.Request().Context()
-	_, r, _, ops, e := m.selection(ctx, id, b, true)
+	sel, e := m.selection(ctx, id, b, true)
 	if e != nil {
 		return e
 	}
@@ -137,7 +279,7 @@ func (m *Module) previewSelection(c *echo.Context) error {
 	if e != nil {
 		return e
 	}
-	p, e := lib.Plan(ctx, requestWithBase(ops, nil, r.base()))
+	p, e := lib.Plan(ctx, requestWithBase(sel.ops, nil, sel.planBase))
 	if e != nil {
 		return e
 	}
@@ -187,7 +329,7 @@ func (m *Module) postAccept(c *echo.Context) error {
 	} else if a != nil {
 		return c.JSON(200, map[string]any{"acceptance": acceptanceJSON(*a), "change": map[string]any{"id": a.ChangeID}})
 	}
-	prop, r, rows, ops, e := m.selection(ctx, id, b.selectionBody, true)
+	sel, e := m.selection(ctx, id, b.selectionBody, true)
 	if e != nil {
 		return e
 	}
@@ -195,7 +337,7 @@ func (m *Module) postAccept(c *echo.Context) error {
 	if e != nil {
 		return e
 	}
-	plan, e := lib.Plan(ctx, requestWithBase(ops, b.Confirm, r.base()))
+	plan, e := lib.Plan(ctx, requestWithBase(sel.ops, b.Confirm, sel.planBase))
 	if e != nil {
 		return e
 	}
@@ -209,7 +351,7 @@ func (m *Module) postAccept(c *echo.Context) error {
 		return conflict("confirm", "confirm each warning before accepting", "confirm", plan.Preview.Warnings)
 	}
 	a := userActor(ctx)
-	s := snap(prop, rows)
+	s := snap(sel.prop, sel.rows)
 	var accepted acceptanceRow
 	var after func()
 	replayed := false
@@ -231,6 +373,9 @@ func (m *Module) postAccept(c *echo.Context) error {
 		}
 		if cur.withdrawn() {
 			return conflict("decided_op", "proposal withdrawn")
+		}
+		if err := revalidateChangesTx(ctx, tx, lib, sel); err != nil {
+			return err
 		}
 		ids := slices.Clone(b.Ops)
 		slices.Sort(ids)
@@ -265,7 +410,7 @@ func (m *Module) postAccept(c *echo.Context) error {
 		ev.Proposal = id
 		ev.Revision = b.Revision
 		ev.Acceptance = aid
-		ev.Data = map[string]any{"acceptance_id": aid, "change_id": cid, "ops": ids, "revision": b.Revision, "values": ops}
+		ev.Data = map[string]any{"acceptance_id": aid, "change_id": cid, "ops": ids, "revision": b.Revision, "values": sel.ops}
 		if _, err = m.insertEvent(ctx, tx, ev); err != nil {
 			return err
 		}
@@ -386,49 +531,148 @@ func (m *Module) postDecision(c *echo.Context, kind string) error {
 	return m.answerEvent(c, eid)
 }
 
+// firstAcceptedRev maps each accepted op ID to the revision of its earliest
+// acceptance. Decided ops are immutable across revisions, so that revision's
+// base always records the full set of target paths bound when the op was first
+// accepted even if later revisions omit them.
+func firstAcceptedRev(as []acceptanceRow) map[string]int {
+	out := map[string]int{}
+	for _, a := range as {
+		for _, opID := range a.ops() {
+			if _, ok := out[opID]; !ok {
+				out[opID] = a.Revision
+			}
+		}
+	}
+	return out
+}
+
+// revalidateChangesTx checks source change eligibility inside the enqueue
+// transaction so an undo or history trim cannot race a retry or dependency.
+func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port, sel selectedPlan) error {
+	if len(sel.retrySources) == 0 && len(sel.depSources) == 0 {
+		return nil
+	}
+	seen := map[int64]bool{}
+	changeIDs := []int64{}
+	for _, acc := range sel.retrySources {
+		if !seen[acc.ChangeID] {
+			seen[acc.ChangeID] = true
+			changeIDs = append(changeIDs, acc.ChangeID)
+		}
+	}
+	for _, src := range sel.depSources {
+		if !seen[src.acceptance.ChangeID] {
+			seen[src.acceptance.ChangeID] = true
+			changeIDs = append(changeIDs, src.acceptance.ChangeID)
+		}
+	}
+	status, err := lib.ChangesTx(ctx, tx, changeIDs)
+	if err != nil {
+		return err
+	}
+	retryIDs := make([]string, 0, len(sel.retrySources))
+	for opID := range sel.retrySources {
+		retryIDs = append(retryIDs, opID)
+	}
+	slices.Sort(retryIDs)
+	for _, opID := range retryIDs {
+		acc := sel.retrySources[opID]
+		st, ok := status[acc.ChangeID]
+		if !ok || !outcomeOf(st).retryable() {
+			return conflict("decided_op", "op "+opID+" can no longer be retried; reload the proposal", "op", opID)
+		}
+	}
+	depIDs := make([]string, 0, len(sel.depSources))
+	for dep := range sel.depSources {
+		depIDs = append(depIDs, dep)
+	}
+	slices.Sort(depIDs)
+	for _, dep := range depIDs {
+		src := sel.depSources[dep]
+		st, ok := status[src.acceptance.ChangeID]
+		if !ok {
+			continue
+		}
+		o := outcomeOf(st)
+		if o.Undone {
+			return fail(422, "refused", "operation "+src.by+" requires "+dep)
+		}
+		if !src.live && !(slices.Contains([]string{"queued", "writing", "done"}, o.State) || src.acceptance.ViaSave && o.State == "partial") {
+			return fail(422, "refused", "operation "+src.by+" requires "+dep)
+		}
+	}
+	return nil
+}
+
 // File IDs alone are not enough after an index rebuild. The recorded paths
 // bind the reviewed operations to the files the agent originally read.
 func validateTargets(ctx context.Context, lib libraryport.Port, ops []Op, base []BaseTrack) error {
-	expected := map[int64]string{}
-	for _, b := range base {
-		expected[b.TrackID] = b.Path
-	}
-	needed := map[int64]bool{}
+	opBases := make(map[string][]BaseTrack, len(ops))
 	for _, o := range ops {
+		opBases[o.ID] = base
+	}
+	_, err := validateSelectedTargets(ctx, lib, ops, opBases)
+	return err
+}
+
+func validateSelectedTargets(ctx context.Context, lib libraryport.Port, ops []Op, opBases map[string][]BaseTrack) ([]BaseTrack, error) {
+	expected := map[int64]string{}
+	needed := map[int64]bool{}
+	addExpected := func(trackID int64, p string) error {
+		if p == "" {
+			return conflict("stale_base", "a target has no recorded path")
+		}
+		if prev, ok := expected[trackID]; ok && prev != p {
+			return conflict("stale_base", "selected operations disagree on a target path")
+		}
+		expected[trackID] = p
+		needed[trackID] = true
+		return nil
+	}
+	for _, o := range ops {
+		base := opBases[o.ID]
+		byID := make(map[int64]string, len(base))
+		for _, b := range base {
+			byID[b.TrackID] = b.Path
+		}
 		if o.Type == "cover" {
-			for id := range expected {
-				needed[id] = true
+			if len(base) == 0 {
+				return nil, conflict("stale_base", "a target has no recorded path")
+			}
+			for _, b := range base {
+				if err := addExpected(b.TrackID, b.Path); err != nil {
+					return nil, err
+				}
 			}
 		}
 		for _, t := range o.Tracks {
-			needed[t.TrackID] = true
+			if err := addExpected(t.TrackID, byID[t.TrackID]); err != nil {
+				return nil, err
+			}
 		}
 	}
 	paths := []string{}
 	for id := range needed {
-		p := expected[id]
-		if p == "" {
-			return conflict("stale_base", "a target has no recorded path")
-		}
-		paths = append(paths, p)
+		paths = append(paths, expected[id])
 	}
 	of, e := lib.AlbumsOf(ctx, paths)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	var aid int64
 	for _, p := range paths {
 		if of[p] == 0 || aid != 0 && aid != of[p] {
-			return conflict("stale_base", "selected files are no longer on one album")
+			return nil, conflict("stale_base", "selected files are no longer on one album")
 		}
 		aid = of[p]
 	}
 	if aid == 0 {
-		return conflict("stale_base", "the target album is gone")
+		return nil, conflict("stale_base", "the target album is gone")
 	}
 	a, e := lib.Album(ctx, aid)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	actual := map[int64]string{}
 	for _, t := range a.Tracks {
@@ -436,8 +680,17 @@ func validateTargets(ctx context.Context, lib libraryport.Port, ops []Op, base [
 	}
 	for id := range needed {
 		if actual[id] != expected[id] {
-			return conflict("stale_base", "a target file left the index; revise the proposal")
+			return nil, conflict("stale_base", "a target file left the index; revise the proposal")
 		}
 	}
-	return nil
+	ids := make([]int64, 0, len(expected))
+	for id := range expected {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	planBase := make([]BaseTrack, len(ids))
+	for i, id := range ids {
+		planBase[i] = BaseTrack{TrackID: id, Path: expected[id]}
+	}
+	return planBase, nil
 }

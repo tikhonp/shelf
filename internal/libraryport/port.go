@@ -36,6 +36,8 @@ type Port interface {
 	SaveHistory(ctx context.Context, after int64, limit int) (HistoryPage, error)
 	// Changes reports linked changes. A missing ID left the history.
 	Changes(ctx context.Context, ids []int64) (map[int64]ChangeStatus, error)
+	// ChangesTx reports linked changes inside the caller's transaction.
+	ChangesTx(ctx context.Context, tx *sqlx.Tx, ids []int64) (map[int64]ChangeStatus, error)
 
 	PutCover(ctx context.Context, b []byte) (Image, error)             // inspect + store, 32 MiB
 	MaterializeOffer(ctx context.Context, offer string) (Image, error) // library_remote ID
@@ -52,6 +54,9 @@ type Port interface {
 	Plan(ctx context.Context, r PlanRequest) (Plan, error)
 	// PlanBatch plans several requests while reading each audio file once.
 	PlanBatch(ctx context.Context, rs []PlanRequest) ([]Plan, error)
+	// Matches reports whether the live files already hold each request's edits
+	// without running writeability, ownership, or busy checks.
+	Matches(ctx context.Context, rs []PlanRequest) ([]bool, error)
 	// Enqueue inserts the change and its write job in tx. The author comes
 	// from identity.From(ctx). after kicks the jobs and publishes the change;
 	// call it after commit. ErrMissingConfirm if r.Confirm lacks a warning
