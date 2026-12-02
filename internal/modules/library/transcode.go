@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -31,8 +32,9 @@ const (
 )
 
 var (
-	transcodeFileName  = regexp.MustCompile(`^[0-9a-f]{64}\.mp3$`)
-	errTranscodeFailed = errors.New("ffmpeg can't read this file")
+	transcodeFileName    = regexp.MustCompile(`^[0-9a-f]{64}\.mp3$`)
+	errTranscodeFailed   = errors.New("ffmpeg can't read this file")
+	errInvalidCacheEntry = errors.New("transcode cache entry is not a regular file owned by shelf")
 )
 
 // transcodeKey identifies one source version and output profile. A tag or
@@ -57,10 +59,14 @@ type transcodeCache struct {
 	maxBytes int64
 	keep     time.Duration
 	now      func() time.Time
+	// onWaiterDone is an optional test hook invoked after a build finishes and
+	// before a waiter opens the cached file.
+	onWaiterDone func(key string)
 
 	mu        sync.Mutex
 	inflight  map[string]*transcodeCall
 	activeTmp map[string]struct{}
+	pinned    map[string]int
 	evictMu   sync.Mutex
 }
 
@@ -72,6 +78,7 @@ func newTranscodeCache(dir string) *transcodeCache {
 		now:       time.Now,
 		inflight:  map[string]*transcodeCall{},
 		activeTmp: map[string]struct{}{},
+		pinned:    map[string]int{},
 	}
 }
 
@@ -88,16 +95,30 @@ func (tc *transcodeCache) path(key string) string {
 
 // open returns a readable MP3 file for key, encoding it once on a miss.
 func (tc *transcodeCache) open(ctx context.Context, key string, encode func(context.Context, string) error) (*os.File, error) {
+	return tc.openPrepared(ctx, key, func() (func(context.Context, string) error, func(), error) {
+		return encode, nil, nil
+	})
+}
+
+// openPrepared is open with a prepare callback invoked synchronously right
+// before launching an encode worker, so callers can duplicate open file
+// descriptors for the worker's independent lifetime.
+func (tc *transcodeCache) openPrepared(ctx context.Context, key string, prepare func() (func(context.Context, string) error, func(), error)) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	name := key + ".mp3"
 	final := tc.path(key)
 	var lastErr error
 	for range 2 {
-		if f, err := tc.openCached(final); err == nil {
+		f, err := tc.openCached(name)
+		if err == nil {
 			return f, nil
 		}
-		f, evicted, err := tc.waitOrBuild(ctx, key, final, encode)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		f, evicted, err := tc.waitOrBuild(ctx, key, name, final, prepare)
 		if err == nil {
 			return f, nil
 		}
@@ -110,49 +131,97 @@ func (tc *transcodeCache) open(ctx context.Context, key string, encode func(cont
 	return nil, lastErr
 }
 
-func (tc *transcodeCache) openCached(final string) (*os.File, error) {
-	f, err := os.Open(final)
+func (tc *transcodeCache) openCached(name string) (*os.File, error) {
+	f, st, err := openNoFollowUnder(tc.dir, name)
 	if err != nil {
+		if isSymlinkLoop(err) || errors.Is(err, fs.ErrInvalid) {
+			return nil, errInvalidCacheEntry
+		}
 		return nil, err
 	}
-	now := tc.clock()
-	_ = os.Chtimes(final, now, now)
+	if !ownedBySelf(st) {
+		_ = f.Close()
+		return nil, errInvalidCacheEntry
+	}
+	_ = touchFile(f, tc.clock())
 	return f, nil
 }
 
-// waitOrBuild joins or starts the encode for key and opens the result. evicted
-// is true only when the encode succeeded and another request's eviction
-// unlinked final before this caller could open it.
-func (tc *transcodeCache) waitOrBuild(ctx context.Context, key, final string, encode func(context.Context, string) error) (*os.File, bool, error) {
+func (tc *transcodeCache) pinLocked(name string) {
+	if tc.pinned == nil {
+		tc.pinned = map[string]int{}
+	}
+	tc.pinned[name]++
+}
+
+func (tc *transcodeCache) unpin(name string) {
+	tc.mu.Lock()
+	if n := tc.pinned[name]; n <= 1 {
+		delete(tc.pinned, name)
+	} else {
+		tc.pinned[name] = n - 1
+	}
+	tc.mu.Unlock()
+}
+
+func (tc *transcodeCache) isPinned(name string) bool {
+	tc.mu.Lock()
+	n := tc.pinned[name]
+	tc.mu.Unlock()
+	return n > 0
+}
+
+// waitOrBuild joins or starts the encode for key and opens the result. The
+// entry stays pinned until this waiter opens its descriptor or leaves, so
+// concurrent builds near maxBytes cannot evict each other's output first.
+func (tc *transcodeCache) waitOrBuild(ctx context.Context, key, name, final string, prepare func() (func(context.Context, string) error, func(), error)) (*os.File, bool, error) {
 	tc.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		tc.mu.Unlock()
 		return nil, false, err
 	}
-	if f, err := tc.openCached(final); err == nil {
+	if f, err := tc.openCached(name); err == nil {
 		tc.mu.Unlock()
 		return f, false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		tc.mu.Unlock()
+		return nil, false, err
 	}
+	tc.pinLocked(name)
 	call := tc.inflight[key]
 	if call != nil {
 		call.waiters++
 	} else {
+		encode, release, err := prepare()
+		if err != nil {
+			if n := tc.pinned[name]; n <= 1 {
+				delete(tc.pinned, name)
+			} else {
+				tc.pinned[name] = n - 1
+			}
+			tc.mu.Unlock()
+			return nil, false, err
+		}
 		runCtx, cancel := context.WithCancel(context.Background())
 		call = &transcodeCall{done: make(chan struct{}), waiters: 1, cancel: cancel}
 		if tc.inflight == nil {
 			tc.inflight = map[string]*transcodeCall{}
 		}
 		tc.inflight[key] = call
-		go tc.run(runCtx, key, final, call, encode)
+		go tc.run(runCtx, key, final, call, encode, release)
 	}
 	tc.mu.Unlock()
+	defer tc.unpin(name)
 
 	select {
 	case <-call.done:
 		if call.err != nil {
 			return nil, false, call.err
 		}
-		f, err := tc.openCached(final)
+		if tc.onWaiterDone != nil {
+			tc.onWaiterDone(key)
+		}
+		f, err := tc.openCached(name)
 		return f, errors.Is(err, fs.ErrNotExist), err
 	case <-ctx.Done():
 		tc.mu.Lock()
@@ -170,7 +239,10 @@ func (tc *transcodeCache) waitOrBuild(ctx context.Context, key, final string, en
 	}
 }
 
-func (tc *transcodeCache) run(ctx context.Context, key, final string, call *transcodeCall, encode func(context.Context, string) error) {
+func (tc *transcodeCache) run(ctx context.Context, key, final string, call *transcodeCall, encode func(context.Context, string) error, release func()) {
+	if release != nil {
+		defer release()
+	}
 	err := tc.build(ctx, key, final, encode)
 	tc.mu.Lock()
 	if tc.inflight[key] == call {
@@ -231,13 +303,17 @@ func (tc *transcodeCache) build(ctx context.Context, key, final string, encode f
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	st, err := os.Stat(tmpPath)
-	if err != nil || st.Size() == 0 {
+	f, st, err := openNoFollowUnder(tc.dir, base)
+	if err != nil || !ownedBySelf(st) || st.Size() == 0 {
+		if f != nil {
+			_ = f.Close()
+		}
 		_ = os.Remove(tmpPath)
 		return errTranscodeFailed
 	}
 	now := tc.clock()
-	_ = os.Chtimes(tmpPath, now, now)
+	_ = touchFile(f, now)
+	_ = f.Close()
 	if err := os.Rename(tmpPath, final); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -275,7 +351,7 @@ func (tc *transcodeCache) evict(keepName string, now time.Time, removeOldTmp boo
 			continue
 		}
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() || !ownedBySelf(info) {
 			continue
 		}
 		if strings.HasPrefix(name, transcodeTmpPrefix) {
@@ -289,7 +365,7 @@ func (tc *transcodeCache) evict(keepName string, now time.Time, removeOldTmp boo
 		if !transcodeFileName.MatchString(name) {
 			continue
 		}
-		if name != keepName && tc.keep > 0 && now.Sub(info.ModTime()) >= tc.keep {
+		if name != keepName && !tc.isPinned(name) && tc.keep > 0 && now.Sub(info.ModTime()) >= tc.keep {
 			if os.Remove(filepath.Join(tc.dir, name)) == nil {
 				removed++
 			}
@@ -311,7 +387,7 @@ func (tc *transcodeCache) evict(keepName string, now time.Time, removeOldTmp boo
 		if total <= tc.maxBytes {
 			break
 		}
-		if item.name == keepName {
+		if item.name == keepName || tc.isPinned(item.name) {
 			continue
 		}
 		if os.Remove(filepath.Join(tc.dir, item.name)) == nil {
@@ -337,10 +413,15 @@ func (tc *transcodeCache) sweepTmp() (int, error) {
 	removed := 0
 	for _, e := range entries {
 		name := e.Name()
-		if e.Type().IsRegular() && strings.HasPrefix(name, transcodeTmpPrefix) && !tc.isTempActive(name) {
-			if os.Remove(filepath.Join(tc.dir, name)) == nil {
-				removed++
-			}
+		if !e.Type().IsRegular() || !strings.HasPrefix(name, transcodeTmpPrefix) || tc.isTempActive(name) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || !ownedBySelf(info) {
+			continue
+		}
+		if os.Remove(filepath.Join(tc.dir, name)) == nil {
+			removed++
 		}
 	}
 	return removed, nil
@@ -369,26 +450,55 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// encodeMP3 transcodes src to a seekable 256 kbps MP3 at dst. Writing to a
-// regular file lets ffmpeg write the Xing header so browsers know the duration
-// and can seek accurately with byte ranges.
-func (m *Module) encodeMP3(ctx context.Context, src, dst string) error {
+// isTranscodeOutputErr reports whether ffmpeg's stderr indicates a server-side
+// failure opening or writing dst rather than unreadable source audio.
+func isTranscodeOutputErr(stderr, dst string) bool {
+	low := strings.ToLower(stderr)
+	for _, needle := range []string{"no space left on device", "read-only file system", "disk quota exceeded"} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	dstLow := strings.ToLower(dst)
+	if dstLow != "" && strings.Contains(low, dstLow) {
+		for _, needle := range []string{"permission denied", "input/output error", "no such file or directory", "cannot allocate memory"} {
+			if strings.Contains(low, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// encodeMP3 transcodes the already-opened source file src to a seekable 256 kbps
+// MP3 at dst. Passing src through ExtraFiles keeps ffmpeg bound to the validated
+// descriptor even if the path is swapped on disk, while writing to a regular file
+// lets ffmpeg emit a Xing header for accurate range seeking.
+func (m *Module) encodeMP3(ctx context.Context, rel string, src *os.File, dst string) error {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	// "file:" keeps a path that starts with a dash or holds a colon from
 	// reading as an option or a protocol.
-	cmd := exec.CommandContext(ctx, m.FFmpeg, "-nostdin", "-y", "-v", "error", "-i", "file:"+src,
+	cmd := exec.CommandContext(ctx, m.FFmpeg, "-nostdin", "-y", "-v", "error", "-i", "file:/dev/fd/3",
 		"-map", "0:a:0", "-vn", "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "256k", "-f", "mp3", "file:"+dst)
+	cmd.ExtraFiles = []*os.File{src}
 	stderr := &limitedBuffer{max: transcodeStderrMax}
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		detail, _, _ := strings.Cut(strings.TrimSpace(stderr.buf.String()), "\n")
+		raw := strings.TrimSpace(stderr.buf.String())
+		detail, _, _ := strings.Cut(raw, "\n")
 		if m.log != nil {
-			m.log.Warn("library: transcode", "path", src, "error", err, "stderr", detail)
+			m.log.Warn("library: transcode", "path", rel, "error", err, "stderr", detail)
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
+			if isTranscodeOutputErr(raw, dst) {
+				return fmt.Errorf("transcode output failed: %w", err)
+			}
 			return errTranscodeFailed
 		}
 		return err

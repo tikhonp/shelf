@@ -309,7 +309,52 @@ func TestAudioTranscode(t *testing.T) {
 		t.Errorf("out-of-bounds range: %d, want 416", oob.Code)
 	}
 
+	// Same-second source update still changes the ETag so If-None-Match and If-Range do not serve stale audio.
+	sameSec := time.Date(2026, 12, 1, 15, 0, 0, 100_000_000, time.UTC)
+	if err := os.Chtimes(p, sameSec, sameSec); err != nil {
+		t.Fatal(err)
+	}
+	r.m.FFmpeg = "ffmpeg"
+	v1 := r.do(http.MethodGet, url)
+	if v1.Code != http.StatusOK {
+		t.Fatalf("same-second v1: %d", v1.Code)
+	}
+	etag1 := v1.Header().Get("ETag")
+	sameSec2 := sameSec.Add(250 * time.Millisecond)
+	if err := os.Chtimes(p, sameSec2, sameSec2); err != nil {
+		t.Fatal(err)
+	}
+	reval := r.do(http.MethodGet, url, "If-None-Match", etag1)
+	if reval.Code != http.StatusOK || reval.Header().Get("ETag") == etag1 {
+		t.Fatalf("same-second If-None-Match: code=%d etag=%q (old=%q)", reval.Code, reval.Header().Get("ETag"), etag1)
+	}
+	ifRange := r.do(http.MethodGet, url, "Range", "bytes=0-127", "If-Range", etag1)
+	if ifRange.Code != http.StatusOK || ifRange.Body.Len() != reval.Body.Len() {
+		t.Fatalf("same-second If-Range with old ETag: code=%d len=%d, want 200 len=%d", ifRange.Code, ifRange.Body.Len(), reval.Body.Len())
+	}
+
+	// Encoding uses the opened descriptor, not the path, so replacing the file after opening cannot poison the encode.
+	opened, _, err := openNoFollowUnder(r.root, "qobuz/Blue/01.wma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = opened.Close() }()
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("swapped-after-open"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outMP3 := filepath.Join(t.TempDir(), "from-fd.mp3")
+	if err := r.m.encodeMP3(bg, "qobuz/Blue/01.wma", opened, outMP3); err != nil {
+		t.Fatalf("encodeMP3 from opened fd after path swap: %v", err)
+	}
+	if st, err := os.Stat(outMP3); err != nil || st.Size() < 1024 {
+		t.Fatalf("encoded mp3 from fd: err=%v size=%d", err, st.Size())
+	}
+
 	// Changing the source invalidates the cached MP3; missing ffmpeg is 500, unreadable audio is 422.
+	r.m.FFmpeg = "no-such-ffmpeg"
 	r.write("qobuz/Blue/01.wma", []byte("not audio"))
 	if rec := r.do(http.MethodGet, url); rec.Code != http.StatusInternalServerError {
 		t.Errorf("missing ffmpeg binary: %d, want 500", rec.Code)
@@ -319,7 +364,7 @@ func TestAudioTranscode(t *testing.T) {
 		t.Errorf("a file ffmpeg can't read: %d", rec.Code)
 	}
 
-	// A file swapped for a symlink is refused with 404.
+	// A file or parent directory swapped for a symlink is refused with 404.
 	target := filepath.Join(t.TempDir(), "other.wma")
 	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -332,6 +377,23 @@ func TestAudioTranscode(t *testing.T) {
 	}
 	if rec := r.do(http.MethodGet, url); rec.Code != http.StatusNotFound {
 		t.Errorf("symlink: %d, want 404", rec.Code)
+	}
+	parent := filepath.Dir(p)
+	realDir := filepath.Join(t.TempDir(), "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "01.wma"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, parent); err != nil {
+		t.Fatal(err)
+	}
+	if rec := r.do(http.MethodGet, url); rec.Code != http.StatusNotFound {
+		t.Errorf("symlink parent dir: %d, want 404", rec.Code)
 	}
 }
 

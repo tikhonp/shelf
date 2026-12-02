@@ -491,10 +491,16 @@ var audioTypes = map[string]string{
 
 // transcode serves a cached 256 kbps MP3 with byte ranges, for a browser that
 // can't play the track's own format.
-func (m *Module) transcode(c *echo.Context, rel, abs string, st os.FileInfo) error {
+func (m *Module) transcode(c *echo.Context, rel string, fh *os.File, st os.FileInfo) error {
 	key := transcodeKey(rel, st.Size(), st.ModTime())
-	tf, err := m.transcodes.open(c.Request().Context(), key, func(ctx context.Context, dst string) error {
-		return m.encodeMP3(ctx, abs, dst)
+	tf, err := m.transcodes.openPrepared(c.Request().Context(), key, func() (func(context.Context, string) error, func(), error) {
+		dup, err := dupFile(fh)
+		if err != nil {
+			return nil, nil, err
+		}
+		return func(ctx context.Context, dst string) error {
+			return m.encodeMP3(ctx, rel, dup, dst)
+		}, func() { _ = dup.Close() }, nil
 	})
 	if errors.Is(err, errTranscodeFailed) {
 		return echo.NewHTTPError(http.StatusUnprocessableEntity, "ffmpeg can't read this file")
@@ -531,23 +537,17 @@ func (m *Module) audio(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	abs := filepath.Join(m.root, filepath.FromSlash(f.Path))
-	// The index never holds a symlink, and a file swapped for one since is
-	// not served.
-	st, err := os.Lstat(abs)
-	if err != nil || !st.Mode().IsRegular() {
-		return echo.NewHTTPError(http.StatusNotFound, "the track's file is gone")
-	}
-	fh, err := os.Open(abs)
+	// The index never holds a symlink, and a file or parent directory swapped
+	// for one since is not served.
+	fh, st, err := openNoFollowUnder(m.root, f.Path)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusNotFound, "the track's file is gone")
 	}
-	if c.QueryParam("transcode") != "" {
-		_ = fh.Close()
-		return m.transcode(c, f.Path, abs, st)
-	}
 	defer func() { _ = fh.Close() }()
-	ft := tagio.FormatOf(abs)
+	if c.QueryParam("transcode") != "" {
+		return m.transcode(c, f.Path, fh, st)
+	}
+	ft := tagio.FormatOf(f.Path)
 	w := c.Response()
 	if ft != nil {
 		w.Header().Set("Content-Type", audioTypes[ft.Name])

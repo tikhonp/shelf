@@ -343,8 +343,7 @@ func TestTranscodeCacheEvictionAndSweep(t *testing.T) {
 	// Touch k1 so k2 becomes the oldest entry.
 	now = now.Add(time.Minute)
 	f, err := tc.open(bg, k1, func(context.Context, string) error {
-		t.Fatal("expected cache hit for k1")
-		return nil
+		return errors.New("expected cache hit for k1")
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -411,5 +410,150 @@ func TestTranscodeCacheEvictionAndSweep(t *testing.T) {
 	}
 	if !exists(k1) {
 		t.Error("sweepTmp removed cached MP3")
+	}
+}
+
+func TestTranscodeCacheRefusesSymlinkAndKeepsTargetUntouched(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+
+	target := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(target, []byte("outside-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(target, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	tc := newTranscodeCache(dir)
+	tc.now = func() time.Time { return now }
+	k := transcodeKey("a/sym.m4a", 12, now)
+	if err := os.Symlink(target, tc.path(k)); err != nil {
+		t.Fatal(err)
+	}
+	symTmp := filepath.Join(dir, transcodeTmpPrefix+"symlink.mp3")
+	if err := os.Symlink(target, symTmp); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	f, err := tc.open(bg, k, func(_ context.Context, dst string) error {
+		calls.Add(1)
+		return os.WriteFile(dst, []byte("should-not-run"), 0o600)
+	})
+	if f != nil {
+		_ = f.Close()
+	}
+	if !errors.Is(err, errInvalidCacheEntry) {
+		t.Fatalf("open symlink cache entry: err=%v, want errInvalidCacheEntry", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("encoder ran %d times on symlink cache entry", calls.Load())
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(oldTime) {
+		t.Fatalf("symlink target mtime changed: got %v, want %v", st.ModTime(), oldTime)
+	}
+
+	// Sweeps must leave symlinks untouched.
+	if n, err := tc.sweepTmp(); err != nil || n != 0 {
+		t.Fatalf("sweepTmp on symlinks = %d, %v; want 0, nil", n, err)
+	}
+	if n, err := tc.sweep(now); err != nil || n != 0 {
+		t.Fatalf("sweep on symlinks = %d, %v; want 0, nil", n, err)
+	}
+	if _, err := os.Lstat(symTmp); err != nil {
+		t.Fatalf("symlink temp was removed by sweep: %v", err)
+	}
+}
+
+func TestTranscodeCachePinsCompletedEntryForWaiters(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	tc := newTranscodeCache(dir)
+	tc.maxBytes = 100
+	tc.keep = 24 * time.Hour
+	tc.now = func() time.Time { return now }
+
+	k1 := transcodeKey("a/one.m4a", 70, now)
+	k2 := transcodeKey("a/two.m4a", 70, now)
+
+	k1Ready := make(chan struct{})
+	releaseK1 := make(chan struct{})
+	tc.onWaiterDone = func(key string) {
+		if key == k1 {
+			close(k1Ready)
+			<-releaseK1
+		}
+	}
+
+	var calls1, calls2 atomic.Int32
+	done1 := make(chan error, 1)
+	go func() {
+		f, err := tc.open(bg, k1, func(_ context.Context, dst string) error {
+			calls1.Add(1)
+			return os.WriteFile(dst, bytes.Repeat([]byte("1"), 70), 0o600)
+		})
+		if err != nil {
+			done1 <- err
+			return
+		}
+		got, rerr := io.ReadAll(f)
+		_ = f.Close()
+		if rerr != nil || len(got) != 70 {
+			done1 <- fmt.Errorf("k1 read len=%d err=%v", len(got), rerr)
+			return
+		}
+		done1 <- nil
+	}()
+
+	// Wait until k1 finished encoding and is paused before openCached.
+	<-k1Ready
+
+	// Now k2 finishes and triggers eviction (70 + 70 = 140 > 100). k1 must stay
+	// pinned so its waiter still opens it without re-encoding.
+	f2, err := tc.open(bg, k2, func(_ context.Context, dst string) error {
+		calls2.Add(1)
+		return os.WriteFile(dst, bytes.Repeat([]byte("2"), 70), 0o600)
+	})
+	if err != nil {
+		close(releaseK1)
+		t.Fatalf("k2 open: %v", err)
+	}
+	_ = f2.Close()
+
+	close(releaseK1)
+	if err := <-done1; err != nil {
+		t.Fatalf("k1 waiter failed after concurrent eviction: %v", err)
+	}
+	if calls1.Load() != 1 || calls2.Load() != 1 {
+		t.Fatalf("encode counts: k1=%d k2=%d, want 1/1", calls1.Load(), calls2.Load())
+	}
+
+	// Once k1's waiter has opened and unpinned it, eviction can trim the cache.
+	n, err := tc.sweep(now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("sweep after unpin removed %d, want 1", n)
+	}
+}
+
+func TestTranscodeOutputErrorClassification(t *testing.T) {
+	dst := "/data/library/transcodes/.transcode-123.mp3"
+	if !isTranscodeOutputErr("av_interleaved_write_frame(): No space left on device", dst) {
+		t.Error("expected ENOSPC to be classified as output error")
+	}
+	if !isTranscodeOutputErr("file:/data/library/transcodes/.transcode-123.mp3: Permission denied", dst) {
+		t.Error("expected dst permission denied to be classified as output error")
+	}
+	if isTranscodeOutputErr("file:/dev/fd/3: Invalid data found when processing input", dst) {
+		t.Error("invalid audio input should not be classified as output error")
 	}
 }
