@@ -1,11 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { createMemoryHistory } from 'vue-router'
 import App from '../App.vue'
 import AccountSettings from './AccountSettings.vue'
 import { createAppRouter } from '../router'
-import { useAuth } from '../stores/auth'
+import { browser, useAuth } from '../stores/auth'
 import { useEditor } from '../stores/editor'
 import { FakeEventSource, Reply, list, stubApi } from '../testing/api'
 
@@ -14,6 +14,7 @@ beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEventSource)
   Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value: function(this: HTMLDialogElement) { this.open = true } })
 })
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function mountApp() {
   const pinia = createPinia(); setActivePinia(pinia)
   const router = createAppRouter(createMemoryHistory()); await router.push('/search')
@@ -171,6 +172,7 @@ test('a failed password change shows its error in the Password unit', async () =
 })
 
 test.each([0, 1, 3])('the sign-out key protects %i staged edits', async (count) => {
+  const reload = vi.spyOn(browser, 'reload').mockImplementation(() => {})
   const calls = stubApi({ '/api/auth/passkeys': { passkeys: [] }, '/api/auth/logout': {} })
   const auth = useAuth()
   auth.provider = 'simple'; auth.account = { id: 1, username: 'Alice' }
@@ -189,10 +191,12 @@ test.each([0, 1, 3])('the sign-out key protects %i staged edits', async (count) 
   await flushPromises()
   if (count === 0) {
     expect(logoutCalls()).toHaveLength(1)
+    expect(reload).toHaveBeenCalledOnce()
     expect(bow().classes()).not.toContain('on')
     expect(account.find('.ko-ask').exists()).toBe(false)
   } else {
     expect(logoutCalls()).toHaveLength(0)
+    expect(reload).not.toHaveBeenCalled()
     expect(bow().classes()).toContain('half')
     expect(account.get('.ko-ask strong').text()).toBe(`Sign out with ${count} staged ${count === 1 ? 'edit' : 'edits'}?`)
     await account.get('.ko-ask button').trigger('click')
@@ -208,12 +212,14 @@ test.each([0, 1, 3])('the sign-out key protects %i staged edits', async (count) 
     await flushPromises()
     expect(logoutCalls()).toHaveLength(1)
     expect(logoutCalls()[0]!.init?.method).toBe('POST')
+    expect(reload).toHaveBeenCalledOnce()
     expect(bow().classes()).not.toContain('on')
   }
   w.unmount()
 })
 
 test('a failed sign-out turns the key back to ON', async () => {
+  const reload = vi.spyOn(browser, 'reload').mockImplementation(() => {})
   stubApi({ '/api/auth/passkeys': { passkeys: [] }, '/api/auth/logout': new Reply(500, { error: 'Database is locked' }) })
   const auth = useAuth()
   auth.provider = 'simple'; auth.account = { id: 1, username: 'Alice' }
@@ -221,6 +227,7 @@ test('a failed sign-out turns the key back to ON', async () => {
   await flushPromises()
   await w.get('button.keyout').trigger('click')
   await flushPromises()
+  expect(reload).not.toHaveBeenCalled()
   expect(w.get('.keysw-bow').classes()).toContain('on')
   expect(w.get('[aria-label="Account"] [role="alert"]').text()).toBe('Database is locked')
   w.unmount()

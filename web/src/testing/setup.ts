@@ -11,3 +11,17 @@ Object.defineProperty(globalThis, 'localStorage', {
     clear: () => data.clear(),
   },
 })
+
+// jsdom logs "Not implemented" when tests play or pause an <audio> element.
+if (typeof HTMLMediaElement !== 'undefined') {
+  Object.defineProperty(HTMLMediaElement.prototype, 'play', {
+    configurable: true,
+    writable: true,
+    value: () => Promise.resolve(),
+  })
+  Object.defineProperty(HTMLMediaElement.prototype, 'pause', {
+    configurable: true,
+    writable: true,
+    value: () => {},
+  })
+}

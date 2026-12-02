@@ -1,10 +1,10 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { accountCall, useAuth } from './auth'
+import { accountCall, browser, useAuth } from './auth'
 import { Reply, stubApi } from '../testing/api'
 
 beforeEach(() => setActivePinia(createPinia()))
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 test('none mode opens the app without account controls', async () => {
   stubApi({})
   const auth = useAuth()
@@ -60,8 +60,7 @@ test('account requests send no credentials in a URL or browser storage', async (
 test('another account forces a full navigation instead of reusing staged edits', async () => {
   stubApi({ '/api/auth': { provider: 'simple', account: { id: 17, username: 'Alice' }, setup_needed: false } })
   const auth = useAuth(); await auth.check(); auth.expired()
-  const reload = vi.fn()
-  vi.stubGlobal('window', { location: { reload, pathname: '/library/7', search: '?open=history', hash: '#track-2' } })
+  const reload = vi.spyOn(browser, 'reload').mockImplementation(() => {})
   auth.signedIn({ provider: 'simple', account: { id: 18, username: 'Bob' }, setup_needed: false })
   expect(reload).toHaveBeenCalledOnce()
   expect(auth.locked).toBe(true)
@@ -80,8 +79,7 @@ test('a rejected account request checks whether the session expired', async () =
 test('a background account check also reloads after another tab switches accounts', async () => {
   stubApi({ '/api/auth': { provider: 'simple', account: { id: 17, username: 'Alice' }, setup_needed: false } })
   const auth = useAuth(); await auth.check(); auth.expired()
-  const reload = vi.fn()
-  vi.stubGlobal('window', { location: { reload } })
+  const reload = vi.spyOn(browser, 'reload').mockImplementation(() => {})
   stubApi({ '/api/auth': { provider: 'simple', account: { id: 18, username: 'Bob' }, setup_needed: false } })
   await auth.check()
   expect(reload).toHaveBeenCalledOnce()

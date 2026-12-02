@@ -7,7 +7,7 @@ import { useNow } from '../lib/clock'
 import { clock } from '../lib/format'
 import { passkeyLogin, supportsPasskeys } from '../lib/passkeys'
 import { useKeyboard, usePhone } from '../lib/viewport'
-import { useAuth, type AuthStatus } from '../stores/auth'
+import { browser, useAuth, type AuthStatus } from '../stores/auth'
 import { useTheme } from '../stores/theme'
 import KeySwitch from './KeySwitch.vue'
 import PasskeySlide from './PasskeySlide.vue'
@@ -129,7 +129,7 @@ function slide() {
   if (state.value === 'waiting') abort?.abort()
   else void signIn(true)
 }
-const reload = () => window.location.reload()
+const reload = () => browser.reload()
 </script>
 
 <template>

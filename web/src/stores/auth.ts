@@ -6,6 +6,11 @@ export interface Account { id: number; username: string }
 export interface AuthStatus { provider: 'none' | 'simple'; account: Account | null; setup_needed: boolean; setup_ui?: boolean }
 export interface Passkey { id: string; name: string; created_at: string; last_used_at: string | null }
 
+// browser wraps full-page reload so tests can observe it under jsdom.
+export const browser = {
+  reload: () => window.location.reload(),
+}
+
 // Account calls remain available while normal application requests are paused.
 export async function accountCall<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
   const res = await fetch(`/api/auth${path}`, {
@@ -39,7 +44,7 @@ export const useAuth = defineStore('auth', () => {
 
   function apply(v: AuthStatus) {
     if (v.account && previousID.value !== null && v.account.id !== previousID.value) {
-      window.location.reload()
+      browser.reload()
       return
     }
     provider.value = v.provider
@@ -80,7 +85,7 @@ export const useAuth = defineStore('auth', () => {
   }
   async function logout() {
     await accountCall('/logout')
-    window.location.reload()
+    browser.reload()
   }
   return { ready, provider, account, setupNeeded, setupUI, error, mounted, previousID, previousName, locked, check, expired, signedIn, login, setup, logout }
 })
