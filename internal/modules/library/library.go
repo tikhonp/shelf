@@ -66,10 +66,12 @@ type Module struct {
 	jobs          *jobs.System
 	hub           *hub.Hub
 	// covers keeps uploads and the covers changes replaced.
-	covers    coverStore
-	sources   *source.Registry
-	lookups   lookups
-	userAgent string
+	covers coverStore
+	// transcodes caches MP3 transcodes so the player can seek with ranges.
+	transcodes *transcodeCache
+	sources    *source.Registry
+	lookups    lookups
+	userAgent  string
 	// kick asks for a walk. It holds one signal, so a burst asks once.
 	kick chan struct{}
 	mb   mbProbe
@@ -149,6 +151,7 @@ func (m *Module) Init(d module.Deps) error {
 	m.root, m.log, m.jobs, m.hub = d.Cfg.MusicDir, d.Log, d.Jobs, d.Hub
 	m.store = store{db: d.DB, historyReader: m.historyReader}
 	m.covers = coverStore{dir: filepath.Join(d.Cfg.DataDir, "library", "covers")}
+	m.transcodes = newTranscodeCache(filepath.Join(d.Cfg.DataDir, "library", "transcodes"))
 	m.sources = d.Sources
 	m.userAgent = userAgent(d.Cfg.PublicURL)
 	cache := lookups{db: d.DB, now: time.Now}
@@ -203,6 +206,11 @@ func (m *Module) Kick() {
 // settles the changes it cut off, probes the top folders, then walks the
 // music folder at start, every m.Every, and when asked.
 func (m *Module) Run(ctx context.Context) error {
+	if n, err := m.transcodes.sweepTmp(); err != nil {
+		m.log.Warn("transcode temp sweep", "error", err)
+	} else if n > 0 {
+		m.log.Info("removed leftover transcode temp files", "count", n)
+	}
 	removed, err := tagio.Sweep(m.root, os.Getuid())
 	for _, p := range removed {
 		m.log.Info("removed a temp file", "path", p)

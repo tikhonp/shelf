@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -490,27 +489,36 @@ var audioTypes = map[string]string{
 	"wav": "audio/wav", "aiff": "audio/aiff", "wma": "audio/x-ms-wma",
 }
 
-// transcode streams a file as MP3, for a browser that can't play its format.
-// The stream has no length and no ranges, so the player can't seek in it. A
-// client that leaves stops ffmpeg through the request's context.
-func (m *Module) transcode(c *echo.Context, abs string) error {
-	cmd := exec.CommandContext(c.Request().Context(), m.FFmpeg, "-nostdin", "-v", "error", "-i", abs,
-		"-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "256k", "-f", "mp3", "pipe:1")
-	w := c.Response()
-	w.Header().Set("Content-Type", audioTypes["mp3"])
-	w.Header().Set("Cache-Control", "no-store")
-	cmd.Stdout = w
-	if err := cmd.Run(); err != nil {
-		if r, _ := echo.UnwrapResponse(w); r != nil && r.Committed {
-			return nil
-		}
+// transcode serves a cached 256 kbps MP3 with byte ranges, for a browser that
+// can't play the track's own format.
+func (m *Module) transcode(c *echo.Context, rel, abs string, st os.FileInfo) error {
+	key := transcodeKey(rel, st.Size(), st.ModTime())
+	tf, err := m.transcodes.open(c.Request().Context(), key, func(ctx context.Context, dst string) error {
+		return m.encodeMP3(ctx, abs, dst)
+	})
+	if errors.Is(err, errTranscodeFailed) {
 		return echo.NewHTTPError(http.StatusUnprocessableEntity, "ffmpeg can't read this file")
 	}
+	if err != nil {
+		if c.Request().Context().Err() != nil {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = tf.Close() }()
+	w := c.Response()
+	w.Header().Set("Content-Type", audioTypes["mp3"])
+	w.Header().Set("Cache-Control", "private, no-cache")
+	// ETag keys revalidation and If-Range to the exact source version even when
+	// a track changes within the same second.
+	w.Header().Set("ETag", `"`+key+`"`)
+	name := strings.TrimSuffix(path.Base(rel), path.Ext(rel)) + ".mp3"
+	http.ServeContent(w, c.Request(), name, st.ModTime(), tf)
 	return nil
 }
 
 // audio serves a track's file as it is, with ranges, for the player, or
-// transcoded with ?transcode=1.
+// transcoded to a cached MP3 with ranges on ?transcode=1.
 func (m *Module) audio(c *echo.Context) error {
 	id, err := idParam(c, "track")
 	if err != nil {
@@ -534,12 +542,13 @@ func (m *Module) audio(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusNotFound, "the track's file is gone")
 	}
+	if c.QueryParam("transcode") != "" {
+		_ = fh.Close()
+		return m.transcode(c, f.Path, abs, st)
+	}
 	defer func() { _ = fh.Close() }()
 	ft := tagio.FormatOf(abs)
 	w := c.Response()
-	if c.QueryParam("transcode") != "" {
-		return m.transcode(c, abs)
-	}
 	if ft != nil {
 		w.Header().Set("Content-Type", audioTypes[ft.Name])
 	}

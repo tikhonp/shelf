@@ -242,31 +242,96 @@ func TestNavidromeSettingsChangeTheIndex(t *testing.T) {
 	}
 }
 
-// A format the browser refuses comes through ffmpeg as MP3, and a file ffmpeg
-// can't read is refused before any audio.
+// A format the browser refuses is transcoded to a cached MP3 with byte ranges
+// for seeking; a source change invalidates the cache, an unreadable file
+// answers 422, and a symlink answers 404.
 func TestAudioTranscode(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg is not installed")
 	}
 	r := newRig(t)
 	r.m.FFmpeg = "ffmpeg"
-	r.add("qobuz/Blue/01.wma", "track.wma", blue("1", nil))
+	p := r.add("qobuz/Blue/01.wma", "track.wma", blue("1", nil))
 	r.walk()
 	var l listJSON
 	r.getJSON("/api/library/albums", &l)
 	var d detailJSON
 	r.getJSON("/api/library/albums/"+itoa(l.Albums[0].ID), &d)
 	url := "/api/library/tracks/" + itoa(d.Tracks[0].ID) + "/audio?transcode=1"
+
 	rec := r.do(http.MethodGet, url)
-	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "audio/mpeg" || rec.Body.Len() == 0 {
-		t.Fatalf("transcode: %d %q, %d bytes", rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+	full := rec.Body.Bytes()
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "audio/mpeg" || len(full) < 1024 {
+		t.Fatalf("transcode: %d %q, %d bytes", rec.Code, rec.Header().Get("Content-Type"), len(full))
 	}
-	if h := rec.Header().Get("Accept-Ranges"); h != "" {
-		t.Errorf("a stream with no length offers ranges: %q", h)
+	if h := rec.Header().Get("Accept-Ranges"); h != "bytes" {
+		t.Errorf("Accept-Ranges = %q, want bytes", h)
 	}
+	if h := rec.Header().Get("Content-Length"); h != strconv.Itoa(len(full)) {
+		t.Errorf("Content-Length = %q, want %d", h, len(full))
+	}
+	if h := rec.Header().Get("Cache-Control"); h != "private, no-cache" {
+		t.Errorf("Cache-Control = %q, want private, no-cache", h)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("ETag header is empty")
+	}
+
+	// Range and conditional requests hit the cached MP3 without running ffmpeg again.
+	r.m.FFmpeg = "no-such-ffmpeg"
+	notMod := r.do(http.MethodGet, url, "If-None-Match", etag)
+	if notMod.Code != http.StatusNotModified {
+		t.Errorf("If-None-Match with matching ETag: %d, want 304", notMod.Code)
+	}
+	staleRange := r.do(http.MethodGet, url, "Range", "bytes=0-511", "If-Range", `"stale"`)
+	if staleRange.Code != http.StatusOK || staleRange.Body.Len() != len(full) {
+		t.Errorf("If-Range with stale ETag: %d (%d bytes), want 200 (%d bytes)", staleRange.Code, staleRange.Body.Len(), len(full))
+	}
+	part1 := r.do(http.MethodGet, url, "Range", "bytes=0-511", "If-Range", etag)
+	wantRange1 := "bytes 0-511/" + strconv.Itoa(len(full))
+	if part1.Code != http.StatusPartialContent || part1.Header().Get("Content-Range") != wantRange1 {
+		t.Fatalf("first range: %d Content-Range=%q, want 206 %q", part1.Code, part1.Header().Get("Content-Range"), wantRange1)
+	}
+	if !slices.Equal(part1.Body.Bytes(), full[:512]) {
+		t.Errorf("first range body differs from full transcode")
+	}
+	part2 := r.do(http.MethodGet, url, "Range", "bytes=512-1023")
+	wantRange2 := "bytes 512-1023/" + strconv.Itoa(len(full))
+	if part2.Code != http.StatusPartialContent || part2.Header().Get("Content-Range") != wantRange2 {
+		t.Fatalf("mid range: %d Content-Range=%q, want 206 %q", part2.Code, part2.Header().Get("Content-Range"), wantRange2)
+	}
+	if !slices.Equal(part2.Body.Bytes(), full[512:1024]) {
+		t.Errorf("mid range body differs from full transcode")
+	}
+	oob := r.do(http.MethodGet, url, "Range", "bytes="+strconv.Itoa(len(full)+100)+"-")
+	if oob.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("out-of-bounds range: %d, want 416", oob.Code)
+	}
+
+	// Changing the source invalidates the cached MP3; missing ffmpeg is 500, unreadable audio is 422.
 	r.write("qobuz/Blue/01.wma", []byte("not audio"))
+	if rec := r.do(http.MethodGet, url); rec.Code != http.StatusInternalServerError {
+		t.Errorf("missing ffmpeg binary: %d, want 500", rec.Code)
+	}
+	r.m.FFmpeg = "ffmpeg"
 	if rec := r.do(http.MethodGet, url); rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("a file ffmpeg can't read: %d", rec.Code)
+	}
+
+	// A file swapped for a symlink is refused with 404.
+	target := filepath.Join(t.TempDir(), "other.wma")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, p); err != nil {
+		t.Fatal(err)
+	}
+	if rec := r.do(http.MethodGet, url); rec.Code != http.StatusNotFound {
+		t.Errorf("symlink: %d, want 404", rec.Code)
 	}
 }
 

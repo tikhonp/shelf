@@ -10,8 +10,8 @@ const audio = ref<HTMLAudioElement>()
 const time = ref(0)
 const length = ref(0)
 
-// transcoded is true once the browser refused the file. shelf then streams it as
-// MP3, which has no length, so the position can't move.
+// transcoded is true once the browser refused the file. shelf then serves a
+// cached MP3 with byte ranges so the player can seek.
 const transcoded = ref(false)
 const src = computed(() => (player.track ? `/api/library/tracks/${player.track.id}/audio${transcoded.value ? '?transcode=1' : ''}` : ''))
 const two = (n: number) => String(n).padStart(2, '0')
@@ -60,13 +60,13 @@ async function failed() {
 
 <template>
   <div v-if="player.track" class="lib-player" role="group" aria-label="Player">
-    <audio ref="audio" :src="src" preload="metadata" @timeupdate="time = audio?.currentTime ?? 0" @loadedmetadata="length = audio?.duration ?? 0" @ended="player.playing = false" @error="failed"></audio>
+    <audio ref="audio" :src="src" preload="metadata" @timeupdate="time = audio?.currentTime ?? 0" @loadedmetadata="length = audio?.duration ?? 0" @durationchange="length = audio?.duration ?? 0" @ended="player.playing = false" @error="failed"></audio>
     <div class="lcd" role="img" :aria-label="words">
       <div class="lcd-l line g10"><span class="ell">{{ player.error ? player.error.toUpperCase() : title }}</span><span class="num end">{{ duration(time) }}/{{ duration(shownLength) }}</span></div>
     </div>
     <div class="lib-player-keys">
       <button type="button" class="key sm icon" :aria-label="player.playing ? 'Pause' : 'Play'" @click="player.toggle(player.track)"><Icon :name="player.playing ? 'pause' : 'play'" /></button>
-      <input class="lib-scrub" type="range" min="0" :max="Math.ceil(shownLength)" :value="time" :disabled="transcoded" aria-label="Position in the track" @input="seek" />
+      <input class="lib-scrub" type="range" min="0" :max="Math.ceil(shownLength)" :value="time" aria-label="Position in the track" @input="seek" />
       <button type="button" class="key sm icon" aria-label="Close the player" @click="player.stop()"><Icon name="close" /></button>
     </div>
   </div>

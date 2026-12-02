@@ -469,6 +469,13 @@ func (m *Module) retain(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
+	removedTranscodes, err := m.transcodes.sweep(time.Now())
+	if removedTranscodes > 0 {
+		r.Log().Info("Removed %d old transcoded tracks", removedTranscodes)
+	}
+	if err != nil {
+		return err
+	}
 	old, err := m.store.trimLookups(ctx, time.Now())
 	if old > 0 {
 		r.Log().Info("Removed %d old lookups", old)

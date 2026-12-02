@@ -2,10 +2,6 @@
 
 Open bugs, upstream limits, and dependency constraints.
 
-## Open limitations
-
-- **Transcoded audio cannot seek.** `GET /api/library/tracks/{id}/audio?transcode=1` streams 256 kbps MP3 without a known length or range support, so the player cannot seek.
-
 ## Format limitations
 
 - **M4A lowercase Picard atoms are read-only.** `go-taglib` cannot change or remove `----:com.apple.iTunes:originaldate` or `originalyear`, and nothing reads the uppercase atoms it adds instead.

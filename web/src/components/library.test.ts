@@ -647,7 +647,7 @@ test('the Open in Library link finds a finished download by its folder', async (
   w.unmount()
 })
 
-test('a file the browser refuses plays through the transcode, and a second failure says so', async () => {
+test('a file the browser refuses plays through the transcode with seeking, and a second failure says so', async () => {
   const { w } = await at('/library/7')
   await w.findAll('.g-lt .key')[0]!.trigger('click')
   await flushPromises()
@@ -656,7 +656,10 @@ test('a file the browser refuses plays through the transcode, and a second failu
   await audio().trigger('error')
   await flushPromises()
   expect(audio().attributes('src')).toBe('/api/library/tracks/1/audio?transcode=1')
-  expect(w.find('.lib-scrub').attributes('disabled')).toBeDefined()
+  const scrub = w.find('.lib-scrub')
+  expect(scrub.attributes('disabled')).toBeUndefined()
+  await scrub.setValue('42')
+  expect((audio().element as HTMLAudioElement).currentTime).toBe(42)
   await audio().trigger('error')
   await flushPromises()
   expect(w.find('.lib-player').text()).toContain("THIS BROWSER CAN'T PLAY THIS FILE.")
