@@ -30,10 +30,11 @@ func TestRequiresChecksCurrentAcceptanceOutcome(t *testing.T) {
 			if outcome, ok := strings.CutPrefix(state, "trimmed-"); ok {
 				// Trimmed from the history: the last recorded outcome decides.
 				delete(r.lib.states, 1)
-				if outcome == "partial-written" {
+				switch outcome {
+				case "partial-written":
 					r.lib.values[1]["mood"] = []string{"Happy"}
 					outcome = "partial"
-				} else if outcome == "partial-unwritten" {
+				case "partial-unwritten":
 					outcome = "partial"
 				}
 				if _, err := r.app.DB.W.Exec(`UPDATE agents_acceptances SET outcome=?,final=1`, `{"state":"`+outcome+`","expired":true}`); err != nil {

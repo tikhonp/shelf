@@ -598,7 +598,8 @@ func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port,
 		if o.Undone {
 			return fail(422, "refused", "operation "+src.by+" requires "+dep)
 		}
-		if !src.live && !(slices.Contains([]string{"queued", "writing", "done"}, o.State) || src.acceptance.ViaSave && o.State == "partial") {
+		satisfied := slices.Contains([]string{"queued", "writing", "done"}, o.State) || (src.acceptance.ViaSave && o.State == "partial")
+		if !src.live && !satisfied {
 			return fail(422, "refused", "operation "+src.by+" requires "+dep)
 		}
 	}
