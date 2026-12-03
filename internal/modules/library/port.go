@@ -123,7 +123,7 @@ func (p port) Albums(ctx context.Context, q libraryport.AlbumQuery) (libraryport
 
 func summary(a albumJSON) libraryport.AlbumSummary {
 	return libraryport.AlbumSummary{ID: a.ID, Folder: a.Folder, Title: a.Title, Artist: a.Artist, Year: a.Year, Tracks: a.Tracks,
-		Quality: a.Quality, HasMBID: a.HasMBID, Issues: portIssues(a.Issues), Source: a.Source.ID}
+		Quality: a.Quality, HasMBID: a.HasMBID, Issues: portIssues(a.Issues), Source: a.Source.ID, CoverV: a.CoverV}
 }
 
 func portIssues(is []Issue) []libraryport.Issue {
@@ -169,15 +169,16 @@ func (p port) Album(ctx context.Context, id int64) (libraryport.Album, error) {
 }
 
 func (p port) AlbumsOf(ctx context.Context, paths []string) (map[string]int64, error) {
-	out := make(map[string]int64, len(paths))
-	for _, path := range paths {
-		id, err := p.m.store.albumOf(ctx, path)
-		if err != nil {
-			return nil, err
-		}
-		out[path] = id
-	}
-	return out, nil
+	return p.m.store.albumsOf(ctx, paths)
+}
+
+func (p port) AlbumTrackPaths(ctx context.Context, albumID int64) (map[int64]string, error) {
+	paths, err := p.m.store.albumTrackPaths(ctx, albumID)
+	return paths, notFound(err)
+}
+
+func (p port) AlbumCovers(ctx context.Context, albumIDs []int64) (map[int64]string, error) {
+	return p.m.store.albumCovers(ctx, albumIDs)
 }
 
 func (p port) Suggestions(ctx context.Context, albumID int64, external bool) (json.RawMessage, error) {
@@ -329,41 +330,122 @@ func (p port) ChangesTx(ctx context.Context, tx *sqlx.Tx, ids []int64) (map[int6
 }
 
 func (p port) changes(ctx context.Context, q sqlx.QueryerContext, ids []int64) (map[int64]libraryport.ChangeStatus, error) {
-	m := p.m
 	out := map[int64]libraryport.ChangeStatus{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	uniq := make([]int64, 0, len(ids))
 	for _, id := range ids {
-		c, err := m.store.change(ctx, q, id)
-		if errors.Is(err, errNotFound) {
-			continue
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			uniq = append(uniq, id)
 		}
+	}
+	rows := make([]changeRow, 0, len(uniq))
+	for start := 0; start < len(uniq); start += sqlBatchLimit {
+		end := min(start+sqlBatchLimit, len(uniq))
+		query, args, err := sqlx.In(`SELECT `+changeCols+` FROM library_changes WHERE id IN (?)`, uniq[start:end])
 		if err != nil {
 			return nil, err
 		}
-		var n struct {
-			Files   int `db:"files"`
-			Written int `db:"written"`
-		}
-		if err := sqlx.GetContext(ctx, q, &n, `SELECT count(*) AS files, coalesce(sum(written), 0) AS written
-			FROM library_change_files WHERE change_id = ? OR change_id IN (SELECT id FROM library_changes WHERE parent = ?)`, id, id); err != nil {
+		var chunk []changeRow
+		if err := sqlx.SelectContext(ctx, q, &chunk, query, args...); err != nil {
 			return nil, err
 		}
-		target := id
+		rows = append(rows, chunk...)
+	}
+	if len(rows) == 0 {
+		return out, nil
+	}
+	foundIDs := make([]int64, 0, len(rows))
+	targetSet := make(map[int64]struct{}, len(rows)*2)
+	targets := make([]int64, 0, len(rows)*2)
+	addTarget := func(t int64) {
+		if _, ok := targetSet[t]; !ok {
+			targetSet[t] = struct{}{}
+			targets = append(targets, t)
+		}
+	}
+	for _, c := range rows {
+		foundIDs = append(foundIDs, c.ID)
+		addTarget(c.ID)
 		if c.Parent != nil {
-			target = *c.Parent
+			addTarget(*c.Parent)
 		}
-		var undoing int
-		if err := sqlx.GetContext(ctx, q, &undoing, `SELECT count(*) FROM library_changes
-			WHERE target IN (?, ?) AND kind = ? AND state IN (?, ?)`,
-			id, target, KindUndo, StateQueued, StateWriting); err != nil {
+	}
+
+	type fileCount struct {
+		ID      int64 `db:"id"`
+		Files   int   `db:"files"`
+		Written int   `db:"written"`
+	}
+	directCounts := map[int64]fileCount{}
+	childCounts := map[int64]fileCount{}
+	for start := 0; start < len(foundIDs); start += sqlBatchLimit {
+		end := min(start+sqlBatchLimit, len(foundIDs))
+		chunkIDs := foundIDs[start:end]
+
+		dq, dargs, err := sqlx.In(`SELECT change_id AS id, count(*) AS files, coalesce(sum(written), 0) AS written
+			FROM library_change_files WHERE change_id IN (?) GROUP BY change_id`, chunkIDs)
+		if err != nil {
 			return nil, err
+		}
+		var drows []fileCount
+		if err := sqlx.SelectContext(ctx, q, &drows, dq, dargs...); err != nil {
+			return nil, err
+		}
+		for _, r := range drows {
+			directCounts[r.ID] = r
+		}
+
+		cq, cargs, err := sqlx.In(`SELECT c.parent AS id, count(*) AS files, coalesce(sum(f.written), 0) AS written
+			FROM library_change_files f JOIN library_changes c ON c.id = f.change_id
+			WHERE c.parent IN (?) GROUP BY c.parent`, chunkIDs)
+		if err != nil {
+			return nil, err
+		}
+		var crows []fileCount
+		if err := sqlx.SelectContext(ctx, q, &crows, cq, cargs...); err != nil {
+			return nil, err
+		}
+		for _, r := range crows {
+			childCounts[r.ID] = r
+		}
+	}
+
+	undoingTargets := map[int64]bool{}
+	for start := 0; start < len(targets); start += sqlBatchLimit {
+		end := min(start+sqlBatchLimit, len(targets))
+		uq, uargs, err := sqlx.In(`SELECT DISTINCT target FROM library_changes
+			WHERE target IN (?) AND kind = ? AND state IN (?, ?)`,
+			targets[start:end], KindUndo, StateQueued, StateWriting)
+		if err != nil {
+			return nil, err
+		}
+		var ut []int64
+		if err := sqlx.SelectContext(ctx, q, &ut, uq, uargs...); err != nil {
+			return nil, err
+		}
+		for _, t := range ut {
+			undoingTargets[t] = true
+		}
+	}
+
+	for _, c := range rows {
+		dc := directCounts[c.ID]
+		cc := childCounts[c.ID]
+		undoing := undoingTargets[c.ID]
+		if c.Parent != nil && undoingTargets[*c.Parent] {
+			undoing = true
 		}
 		st := libraryport.ChangeStatus{ID: c.ID, State: c.State, Reason: c.Reason, Error: c.Error, Undone: c.Undone,
-			Undoing: undoing > 0, Files: n.Files, Written: n.Written}
+			Undoing: undoing, Files: dc.Files + cc.Files, Written: dc.Written + cc.Written}
 		if !c.FinishedAt.IsZero() {
 			s := c.FinishedAt.UTC().Format(time.RFC3339)
 			st.FinishedAt = &s
 		}
-		out[id] = st
+		out[c.ID] = st
 	}
 	return out, nil
 }
@@ -516,6 +598,9 @@ func (p port) Matches(ctx context.Context, rs []libraryport.PlanRequest) ([]bool
 		return nil, nil
 	}
 	cache := newPlanCache()
+	if err := p.warmPlanCache(ctx, rs, cache, false); err != nil {
+		return nil, err
+	}
 	out := make([]bool, len(rs))
 	for i, r := range rs {
 		ok, err := p.matchesOne(ctx, r, cache)
@@ -525,6 +610,56 @@ func (p port) Matches(ctx context.Context, rs []libraryport.PlanRequest) ([]bool
 		out[i] = ok
 	}
 	return out, nil
+}
+
+// warmPlanCache batches DB lookups and parallel TagLib reads across a batch of
+// plan or match requests so tracks are resolved and read once in parallel.
+func (p port) warmPlanCache(ctx context.Context, rs []libraryport.PlanRequest, cache *planCache, prefetchAudio bool) error {
+	m := p.m
+	var needIDs []int64
+	seenID := map[int64]bool{}
+	for _, r := range rs {
+		for _, f := range r.Files {
+			if _, ok := cache.files[f.TrackID]; !ok && !seenID[f.TrackID] {
+				seenID[f.TrackID] = true
+				needIDs = append(needIDs, f.TrackID)
+			}
+		}
+	}
+	if len(needIDs) > 0 {
+		loaded, err := m.store.filesByIDs(ctx, needIDs)
+		if err != nil {
+			return err
+		}
+		for id, f := range loaded {
+			cache.files[id] = f
+		}
+	}
+	var needPaths []string
+	var absPaths []string
+	for _, id := range needIDs {
+		if f := cache.files[id]; f != nil {
+			if _, ok := cache.albumOf[f.Path]; !ok {
+				needPaths = append(needPaths, f.Path)
+			}
+			if prefetchAudio {
+				absPaths = append(absPaths, m.abs(f.Path))
+			}
+		}
+	}
+	if len(needPaths) > 0 {
+		albums, err := m.store.albumsOf(ctx, needPaths)
+		if err != nil {
+			return err
+		}
+		for path, aid := range albums {
+			cache.albumOf[path] = aid
+		}
+	}
+	if prefetchAudio && len(absPaths) > 1 {
+		cache.reads.Prefetch(absPaths)
+	}
+	return nil
 }
 
 func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *planCache) (bool, error) {
@@ -601,6 +736,16 @@ func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *
 	for _, f := range files {
 		byID[f.ID] = f
 	}
+	prefetch := make([]string, 0, len(order))
+	for _, id := range order {
+		if len(edits[id]) == 0 && r.Cover == nil {
+			continue
+		}
+		if f := byID[id]; f != nil {
+			prefetch = append(prefetch, m.abs(f.Path))
+		}
+	}
+	cache.reads.Prefetch(prefetch)
 	for _, id := range order {
 		f := byID[id]
 		if f == nil {
@@ -628,6 +773,9 @@ func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *
 func (p port) planBatch(ctx context.Context, rs []libraryport.PlanRequest, cache *planCache) ([]libraryport.Plan, error) {
 	if len(rs) == 0 {
 		return nil, nil
+	}
+	if err := p.warmPlanCache(ctx, rs, cache, true); err != nil {
+		return nil, err
 	}
 	out := make([]libraryport.Plan, len(rs))
 	for i, r := range rs {
@@ -731,6 +879,13 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 	for _, f := range files {
 		byID[f.ID] = f
 	}
+	prefetch := make([]string, 0, len(order))
+	for _, id := range order {
+		if f := byID[id]; f != nil {
+			prefetch = append(prefetch, m.abs(f.Path))
+		}
+	}
+	cache.reads.Prefetch(prefetch)
 	for _, id := range order {
 		f := byID[id]
 		if f == nil {
@@ -812,6 +967,21 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 		Folder:   []libraryport.PreviewCover{},
 		Warnings: []libraryport.Warning{},
 	}
+	keptCovers := map[string]bool{}
+	touchStoredCover := func(id string) error {
+		if keptCovers[id] {
+			return nil
+		}
+		if !m.covers.exists(id) {
+			return errNotFound
+		}
+		if err := m.covers.touch(id, time.Now()); err != nil {
+			return err
+		}
+		m.checked(id)
+		keptCovers[id] = true
+		return nil
+	}
 	for _, pf := range ps.planned.Files {
 		rel := m.rel(pf.Path)
 		f := libraryport.PreviewFile{TrackID: trackOf[rel], Path: rel, Keys: portKeys(diffKeys(pf.Before, pf.After))}
@@ -829,17 +999,14 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 				return out, err
 			}
 			f.CoverBefore, f.CoverAfter = coverHash(before), after
-			if len(before) > 0 {
+			if len(before) > 0 && !keptCovers[f.CoverBefore] {
 				if err := m.keepPreviewCover(before); err != nil {
 					return out, err
 				}
+				keptCovers[f.CoverBefore] = true
 			}
 			if after != "" {
-				b, err := m.covers.get(after)
-				if err != nil {
-					return out, err
-				}
-				if err := m.keepPreviewCover(b); err != nil {
+				if err := touchStoredCover(after); err != nil {
 					return out, err
 				}
 			}
@@ -859,16 +1026,15 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 			if hash != op.Was {
 				return out, fmt.Errorf("%w: artwork changed during preview", tagio.ErrConflict)
 			}
-			if err := m.keepPreviewCover(b); err != nil {
-				return out, err
+			if !keptCovers[op.Was] {
+				if err := m.keepPreviewCover(b); err != nil {
+					return out, err
+				}
+				keptCovers[op.Was] = true
 			}
 		}
 		if op.ID != "" {
-			b, err := m.covers.get(op.ID)
-			if err != nil {
-				return out, err
-			}
-			if err := m.keepPreviewCover(b); err != nil {
+			if err := touchStoredCover(op.ID); err != nil {
 				return out, err
 			}
 		}

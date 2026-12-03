@@ -140,7 +140,10 @@ func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err err
 				WHERE j.queue = ? AND j.state IN ('queued', 'interrupted') AND j.run_after <= ?
 				  AND (j.resource_key = '' OR NOT EXISTS (
 					SELECT 1 FROM jobs r WHERE r.resource_key = j.resource_key AND r.state = 'running'))
-				ORDER BY j.run_after, j.id LIMIT 1)
+				-- When a deferred job is due in the same 1-second db.At tick as a
+				-- fresh queued job, let the fresh job go first while keeping
+				-- interrupted and retried jobs in ID order.
+				ORDER BY j.run_after, (j.state = 'queued' AND j.started_at IS NOT NULL AND j.attempt = 0), j.id LIMIT 1)
 			RETURNING id`, s.bootID, db.At(s.Now().Add(leaseFor)), now, string(q), now)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil

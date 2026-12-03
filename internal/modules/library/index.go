@@ -229,7 +229,7 @@ func (ix *index) run(ctx context.Context) error {
 	ix.cur = rules
 	ix.mu.Unlock()
 	ix.set(func(s *Status) { s.Rules = from })
-	entries, images, notes, err := scan(ix.root, ix.log)
+	entries, images, imageMeta, notes, err := scanDetailed(ix.root, ix.log)
 	if err != nil {
 		return err
 	}
@@ -289,6 +289,7 @@ func (ix *index) run(ctx context.Context) error {
 		}
 	}
 	albums := group(all, images, rules)
+	setCoverVersions(albums, imageMeta, rules)
 	tellSources(albums, ix.records(ctx), readBlocks(ix.root, notes), sourcesOf(ix.sources))
 	if sum := albumsSum(albums); sum != ix.saved {
 		if err := ix.store.saveAlbums(ctx, albums); err != nil {
@@ -352,7 +353,7 @@ func albumsSum(albums []*album) [32]byte {
 			ids[i] = f.ID
 		}
 		_ = enc.Encode([]any{a.Folder, a.AlbumID, a.Title, a.Artist, a.Year, a.Quality, a.LengthMS, a.Size,
-			a.Added, a.HasMBID, a.Issues, ids, a.Source, a.Types})
+			a.Added, a.HasMBID, a.Issues, ids, a.Source, a.Types, a.CoverV})
 	}
 	var out [32]byte
 	h.Sum(out[:0])
@@ -377,23 +378,59 @@ func readFile(rules *tagio.Rules, abs, rel string, info fs.FileInfo) *file {
 // imageExts are the extensions Navidrome counts as images for covers.
 var imageExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true, ".avif": true}
 
+// imageEntry records one folder image's name and stat identity for cover_v.
+type imageEntry struct {
+	name     string
+	lower    string
+	identity string
+}
+
+func setCoverVersions(albums []*album, imageMeta map[string][]imageEntry, r *tagio.Rules) {
+	for _, a := range albums {
+		a.CoverV = computeAlbumCoverV(a, imageMeta, r)
+	}
+}
+
+// computeAlbumCoverV fingerprints an album's shown folder cover from live walk
+// stat metadata. Embedded-only covers leave cover_v empty so they revalidate
+// via ETag and 304 without depending on cached file facts for immutable URLs.
+func computeAlbumCoverV(a *album, imageMeta map[string][]imageEntry, r *tagio.Rules) string {
+	dirs := a.folders()
+	for _, p := range r.CoverNames() {
+		for _, dir := range dirs {
+			for _, img := range imageMeta[dir] {
+				if ok, _ := path.Match(p, img.lower); ok {
+					return coverVersion("file", path.Join(dir, img.name), img.identity)
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // scan lists the audio files under root as Navidrome sees them, and the
 // image files of each folder, and the folders that hold a shelf.txt. It skips
 // what Navidrome skips: names with one leading dot, its list of system
 // folders, and entries matched by .ndignore files. shelf also skips symlinks,
 // and the census found none.
 func scan(root string, log interface{ Warn(string, ...any) }) ([]entry, map[string][]string, map[string]bool, error) {
+	entries, images, _, notes, err := scanDetailed(root, log)
+	return entries, images, notes, err
+}
+
+func scanDetailed(root string, log interface{ Warn(string, ...any) }) ([]entry, map[string][]string, map[string][]imageEntry, map[string]bool, error) {
 	if _, err := os.Stat(root); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	info, err := os.Lstat(root)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	images := map[string][]string{}
+	imageMeta := map[string][]imageEntry{}
 	notes := map[string]bool{}
 	if info.Mode()&fs.ModeSymlink != 0 {
-		return nil, images, notes, nil
+		return nil, images, imageMeta, notes, nil
 	}
 	var entries []entry
 	var checker ignoreChecker
@@ -448,7 +485,15 @@ func scan(root string, log interface{ Warn(string, ...any) }) ([]entry, map[stri
 			ext := strings.ToLower(path.Ext(name))
 			if imageExts[ext] {
 				dir := path.Dir(rel)
-				images[dir] = append(images[dir], strings.ToLower(name))
+				lower := strings.ToLower(name)
+				images[dir] = append(images[dir], lower)
+				if info, err := d.Info(); err == nil {
+					imageMeta[dir] = append(imageMeta[dir], imageEntry{
+						name:     name,
+						lower:    lower,
+						identity: tagio.FileIdentity(info),
+					})
+				}
 				continue
 			}
 			if tagio.FormatOf(name) == nil {
@@ -466,9 +511,12 @@ func scan(root string, log interface{ Warn(string, ...any) }) ([]entry, map[stri
 		return nil
 	}
 	if err := walk(root, ""); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return entries, images, notes, nil
+	for dir := range imageMeta {
+		slices.SortFunc(imageMeta[dir], func(a, b imageEntry) int { return strings.Compare(a.name, b.name) })
+	}
+	return entries, images, imageMeta, notes, nil
 }
 
 // systemDirs are the folders Navidrome never scans.

@@ -242,3 +242,23 @@ test('ARTISTS added by hand leaves the Artist row as it was, before and after Sa
   expect(fieldView(e.scope, 'artist', e.stage).values).toEqual(['John Coltrane'])
   expect(fieldView(e.scope, 'artists', e.stage).values).toEqual(['John Coltrane', 'Jimmy Garrison'])
 })
+
+test('saveCoverAlone clears cover_v so the editor fetches the replaced cover while keeping staged tags', async () => {
+  const withCover = () => ({ ...album(), cover_v: 'old-v' })
+  const { e } = await opened({
+    '/api/library/albums/7': withCover,
+    '/api/library/changes/1': change({
+      state: 'done',
+      cover: true,
+      files: [{ track_id: 1, path: 'a/1.flac', kind: 'audio', written: true, revision: 'r1-new', keys: [], cover_before: '', cover_after: 'up1' }],
+    }),
+  })
+  expect(e.coverUrl).toBe('/api/library/albums/7/cover?v=old-v')
+  e.edit('album', ['Staged'])
+  await e.saveCoverAlone('up1')
+  e.applyChange(change({ state: 'done', cover: true }))
+  await flushPromises()
+  expect(e.coverUrl).not.toContain('v=old-v')
+  expect(e.staged).toBe(1)
+  expect(e.tracks[0]?.revision).toBe('r1-new')
+})

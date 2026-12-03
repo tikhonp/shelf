@@ -4,7 +4,9 @@
 package ui
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -49,6 +51,7 @@ var contentTypes = map[string]string{
 // index.html otherwise, so the Vue router can take it. Handler never serves
 // a path under /api.
 func Handler(fsys fs.FS) echo.HandlerFunc {
+	etags := precomputeETags(fsys)
 	return func(c *echo.Context) error {
 		p := c.Request().URL.Path
 		if web.IsAPI(p) {
@@ -59,17 +62,34 @@ func Handler(fsys fs.FS) echo.HandlerFunc {
 			if !isFile(fsys, name) {
 				return echo.ErrNotFound
 			}
-			return serve(c, fsys, name, immutable)
+			return serve(c, fsys, name, immutable, etags[name])
 		}
 		if name != "" && isFile(fsys, name) {
-			return serve(c, fsys, name, revalidate)
+			return serve(c, fsys, name, revalidate, etags[name])
 		}
 		if !isFile(fsys, "index.html") {
 			c.Response().Header().Set("Cache-Control", "no-store")
 			return c.HTML(http.StatusOK, placeholder)
 		}
-		return serve(c, fsys, "index.html", revalidate)
+		return serve(c, fsys, "index.html", revalidate, etags["index.html"])
 	}
+}
+
+func precomputeETags(fsys fs.FS) map[string]string {
+	m := map[string]string{}
+	_ = fs.WalkDir(fsys, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return nil
+		}
+		sum := sha256.Sum256(b)
+		m[name] = `W/"` + hex.EncodeToString(sum[:8]) + `"`
+		return nil
+	})
+	return m
 }
 
 func isFile(fsys fs.FS, name string) bool {
@@ -80,7 +100,16 @@ func isFile(fsys fs.FS, name string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
-func serve(c *echo.Context, fsys fs.FS, name, cacheControl string) error {
+func serve(c *echo.Context, fsys fs.FS, name, cacheControl, etag string) error {
+	h := c.Response().Header()
+	h.Set("Cache-Control", cacheControl)
+	if etag != "" {
+		h.Set("ETag", etag)
+		inm := strings.Join(c.Request().Header.Values("If-None-Match"), ",")
+		if web.ETagMatches(inm, etag) {
+			return c.NoContent(http.StatusNotModified)
+		}
+	}
 	b, err := fs.ReadFile(fsys, name)
 	if err != nil {
 		return err
@@ -91,7 +120,6 @@ func serve(c *echo.Context, fsys fs.FS, name, cacheControl string) error {
 			ct = "application/octet-stream"
 		}
 	}
-	c.Response().Header().Set("Cache-Control", cacheControl)
 	return c.Blob(http.StatusOK, ct, b)
 }
 

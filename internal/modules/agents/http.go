@@ -474,13 +474,13 @@ func (m *Module) albumProposals(c *echo.Context) error {
 		return e
 	}
 	ctx := c.Request().Context()
-	a, e := lib.Album(ctx, id)
+	trackPaths, e := lib.AlbumTrackPaths(ctx, id)
 	if e != nil {
 		return m.libraryError(e)
 	}
-	paths := []string{}
-	for _, t := range a.Tracks {
-		paths = append(paths, t.Path)
+	paths := make([]string, 0, len(trackPaths))
+	for _, p := range trackPaths {
+		paths = append(paths, p)
 	}
 	ids := []int64{}
 	if len(paths) > 0 {

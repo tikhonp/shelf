@@ -22,6 +22,16 @@ export const useAgents = defineStore('agents', () => {
   // Without simple sign-in nobody can be told apart, so connections come from the CLI.
   const canCreate = computed(() => !!inbox.info?.can_create_connections && inbox.info.accounts === 'simple')
 
+  async function loadConnections() {
+    error.value = ''
+    try {
+      const c = await get<unknown>('/api/inbox/connections')
+      connections.value = listOf<Connection>(c, 'connections')
+    } catch (err) {
+      error.value = errorText(err)
+    }
+  }
+
   async function load() {
     error.value = ''
     const [c, s] = await Promise.allSettled([get<unknown>('/api/inbox/connections'), get<Setup>('/api/inbox/setup')])
@@ -96,5 +106,5 @@ export const useAgents = defineStore('agents', () => {
     created.value = null
   }
 
-  return { connections, setup, error, busy, created, canCreate, load, create, renew, revoke, forget }
+  return { connections, setup, error, busy, created, canCreate, load, loadConnections, create, renew, revoke, forget }
 })

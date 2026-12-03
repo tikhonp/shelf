@@ -237,6 +237,9 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 		if err == nil {
 			err = os.Rename(p.tmp, p.file.Path)
 		}
+		if err == nil {
+			globalFileCache.invalidate(p.file.Path)
+		}
 		if err != nil {
 			fe := &FileError{Path: p.file.Path, Err: err}
 			if i == 0 {

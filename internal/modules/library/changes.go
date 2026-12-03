@@ -122,11 +122,6 @@ type storedChange struct {
 	Folder []folderOp   `json:"folder,omitempty"`
 }
 
-// changesCover reports whether the change writes a cover.
-func (sc storedChange) changesCover() bool {
-	return len(sc.Folder) > 0 || slices.ContainsFunc(sc.Files, func(f storedFile) bool { return f.Cover != nil })
-}
-
 type storedFile struct {
 	Path     string     `json:"path"` // inside the music folder
 	Revision string     `json:"revision"`

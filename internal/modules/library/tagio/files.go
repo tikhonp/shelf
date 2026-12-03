@@ -16,9 +16,29 @@ func FrontCover(path string) ([]byte, error) {
 
 // FrontPicture gives a file's front cover with its bytes, or none.
 func FrontPicture(path string) ([]byte, Picture, error) {
-	f, err := Read(path)
+	ft := FormatOf(path)
+	if ft == nil {
+		return nil, Picture{}, fmt.Errorf("%s: %w", path, ErrNotAudio)
+	}
+	st, err := os.Stat(path)
 	if err != nil {
 		return nil, Picture{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, Picture{}, fmt.Errorf("%s: not a regular file", path)
+	}
+	var f File
+	if cached, ok := globalFileCache.get(path, st); ok {
+		f = cached
+	} else {
+		props, err := readProperties(path)
+		if err != nil {
+			return nil, Picture{}, err
+		}
+		f = File{Path: path, Format: ft}
+		for _, im := range props.Images {
+			f.Pictures = append(f.Pictures, Picture{Type: im.Type, Description: im.Description, MIME: im.MIMEType})
+		}
 	}
 	i := f.frontIndex()
 	if i < 0 {

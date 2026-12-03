@@ -21,6 +21,7 @@ export interface ProposalAlbum {
   artist: string
   // current_id is the album the tracks belong to now, 0 when the index lost them.
   current_id?: number
+  cover_v?: string
 }
 
 export interface DecisionCounts {

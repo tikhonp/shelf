@@ -85,47 +85,98 @@ type keyChangeJSON struct {
 }
 
 func (m *Module) changeJSON(ctx context.Context, c changeRow) changeJSON {
-	author := c.Author
-	if author == "" {
-		author = "Unknown"
+	return m.changesJSON(ctx, []changeRow{c})[0]
+}
+
+// changesJSON converts a batch of change rows using batched albumOf and
+// runSummaries lookups instead of two queries per row.
+func (m *Module) changesJSON(ctx context.Context, rows []changeRow) []changeJSON {
+	out := make([]changeJSON, len(rows))
+	if len(rows) == 0 {
+		return out
 	}
-	j := changeJSON{Origin: c.Origin, Author: author, AuthorID: c.AuthorID, ID: c.ID, Kind: c.Kind, Target: c.Target, AlbumID: c.AlbumID, Folder: c.Folder, Title: c.Title,
-		Artist: c.Artist, State: c.State, Reason: c.Reason, Error: c.Error, Undone: c.Undone, Tags: c.Tags,
-		JobID: c.JobID, CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339), Conflicts: []conflictJSON{}}
-	if !c.FinishedAt.IsZero() {
-		s := c.FinishedAt.UTC().Format(time.RFC3339)
-		j.FinishedAt = &s
-	}
-	_ = json.Unmarshal([]byte(c.Conflicts), &j.Conflicts)
-	if j.Conflicts == nil {
-		j.Conflicts = []conflictJSON{}
-	}
-	if c.Kind == KindDelete {
-		var sd storedDelete
-		if err := json.Unmarshal([]byte(c.Request), &sd); err == nil {
-			if sd.Albums == nil {
-				sd.Albums = []deletedAlbum{}
-			}
-			j.Deleted = &sd
+	firstPaths := make([]string, 0, len(rows))
+	rowFirstPath := make([]string, len(rows))
+	runCheckIDs := make([]int64, 0, len(rows))
+
+	for i, c := range rows {
+		author := c.Author
+		if author == "" {
+			author = "Unknown"
 		}
-		return j
+		j := changeJSON{Origin: c.Origin, Author: author, AuthorID: c.AuthorID, ID: c.ID, Kind: c.Kind, Target: c.Target, AlbumID: c.AlbumID, Folder: c.Folder, Title: c.Title,
+			Artist: c.Artist, State: c.State, Reason: c.Reason, Error: c.Error, Undone: c.Undone, Tags: c.Tags,
+			JobID: c.JobID, CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339), Conflicts: []conflictJSON{}}
+		if !c.FinishedAt.IsZero() {
+			s := c.FinishedAt.UTC().Format(time.RFC3339)
+			j.FinishedAt = &s
+		}
+		_ = json.Unmarshal([]byte(c.Conflicts), &j.Conflicts)
+		if j.Conflicts == nil {
+			j.Conflicts = []conflictJSON{}
+		}
+		if c.Kind == KindDelete {
+			var sd storedDelete
+			if err := json.Unmarshal([]byte(c.Request), &sd); err == nil {
+				if sd.Albums == nil {
+					sd.Albums = []deletedAlbum{}
+				}
+				j.Deleted = &sd
+			}
+			out[i] = j
+			continue
+		}
+		var sc struct {
+			Files []struct {
+				Path  string          `json:"path"`
+				Cover json.RawMessage `json:"cover,omitempty"`
+			} `json:"files"`
+			Folder []json.RawMessage `json:"folder,omitempty"`
+		}
+		if json.Unmarshal([]byte(c.Request), &sc) == nil {
+			cover := len(sc.Folder) > 0
+			if !cover {
+				for _, f := range sc.Files {
+					if len(f.Cover) > 0 && string(f.Cover) != "null" {
+						cover = true
+						break
+					}
+				}
+			}
+			j.Cover = cover
+			j.Tracks = len(sc.Files)
+			if len(sc.Files) > 0 {
+				rowFirstPath[i] = sc.Files[0].Path
+				firstPaths = append(firstPaths, sc.Files[0].Path)
+			}
+		}
+		runCheckIDs = append(runCheckIDs, c.ID)
+		out[i] = j
 	}
-	var sc storedChange
-	if json.Unmarshal([]byte(c.Request), &sc) == nil {
-		j.Cover = sc.changesCover()
-		j.Tracks = len(sc.Files)
-		if len(sc.Files) > 0 {
-			if id, err := m.store.albumOf(ctx, sc.Files[0].Path); err == nil && id != 0 {
-				j.AlbumID = id
+
+	if len(firstPaths) > 0 {
+		if albumByPath, err := m.store.albumsOf(ctx, firstPaths); err == nil {
+			for i, p := range rowFirstPath {
+				if p != "" {
+					if id := albumByPath[p]; id != 0 {
+						out[i].AlbumID = id
+					}
+				}
 			}
 		}
 	}
-	if run, err := m.store.runSummary(ctx, c.ID); err != nil {
-		m.log.Error("library: read a run", "run", c.ID, "error", err)
-	} else {
-		j.Run = run
+	if len(runCheckIDs) > 0 {
+		if runs, err := m.store.runSummaries(ctx, runCheckIDs); err != nil {
+			m.log.Error("library: read runs", "error", err)
+		} else {
+			for i, c := range rows {
+				if r := runs[c.ID]; r != nil {
+					out[i].Run = r
+				}
+			}
+		}
 	}
-	return j
+	return out
 }
 
 func (m *Module) publishChange(ctx context.Context, c changeRow) {
@@ -165,13 +216,15 @@ func (m *Module) getChange(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	out.Files = []changeFileJSON{}
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path
+	}
+	trackIDs, _ := m.store.filesByPaths(ctx, paths)
+	out.Files = make([]changeFileJSON, 0, len(files))
 	for _, f := range files {
 		fj := changeFileJSON{Path: f.Path, Kind: f.Kind, Written: f.Written, Revision: f.Revision, Keys: diffKeys(f.Before, f.After),
-			CoverBefore: f.CoverBefore, CoverAfter: f.CoverAfter}
-		if tf, err := m.store.fileByPath(ctx, f.Path); err == nil {
-			fj.TrackID = tf
-		}
+			CoverBefore: f.CoverBefore, CoverAfter: f.CoverAfter, TrackID: trackIDs[f.Path]}
 		out.Files = append(out.Files, fj)
 	}
 	return c.JSON(http.StatusOK, out)

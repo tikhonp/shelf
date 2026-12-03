@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { ApiError, errorText, get, post } from '../api/client'
 import type { LibraryAlbumDetail, LibraryChange, LibraryTrack, SaveRefusal, SaveWarning, Suggestion, Suggestions } from '../api/types'
+import { albumCoverUrl } from '../lib/covers'
 import { useInbox } from './inbox'
 import { proposalSuggestions, withProposals } from '../lib/proposal-suggestions'
 import { useLibrary } from './library'
@@ -85,7 +86,7 @@ export const useEditor = defineStore('editor', () => {
   const staged = computed(() => changes(stage.value) + (cover.value ? 1 : 0))
   // kept counts the staged edits of every album. The Sign in again dialog shows it.
   const kept = computed(() => Object.values(held.value).reduce((n, h) => n + changes(h.stage) + (h.cover ? 1 : 0), 0))
-  const coverUrl = computed(() => (album.value ? `/api/library/albums/${album.value.id}/cover?v=${coverRev.value}` : ''))
+  const coverUrl = computed(() => (album.value ? albumCoverUrl(album.value.id, album.value.cover_v, coverRev.value) : ''))
 
   async function read(id: number, signal?: AbortSignal) {
     return get<LibraryAlbumDetail>(`/api/library/albums/${id}`, signal)
@@ -282,7 +283,7 @@ export const useEditor = defineStore('editor', () => {
     const c = await get<LibraryChange>(`/api/library/changes/${id}`)
     if (!album.value) return
     const next = new Map((c.files ?? []).filter((f) => f.kind === 'audio' && f.written).map((f) => [f.track_id, f.revision]))
-    album.value = { ...album.value, tracks: album.value.tracks.map((t) => ({ ...t, revision: next.get(t.id) ?? t.revision })) }
+    album.value = { ...album.value, cover_v: '', tracks: album.value.tracks.map((t) => ({ ...t, revision: next.get(t.id) ?? t.revision })) }
   }
 
   // A Save can give the album a new ID, and the old one then answers 404.
@@ -320,6 +321,7 @@ export const useEditor = defineStore('editor', () => {
   async function afterReverse(c: LibraryChange) {
     if (!album.value) return
     moved = { change: c.id, album: album.value.id }
+    album.value = { ...album.value, cover_v: '' }
     coverRev.value++
     await reload().catch(() => {})
   }

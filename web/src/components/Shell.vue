@@ -77,7 +77,7 @@ const lampWords = computed(() => lamps.value.map((l) => l.title).join(', '))
 
 onMounted(() => {
   events.connect()
-  void Promise.allSettled([downloads.detect(), status.check(), bulk.check(), inbox.detect()])
+  void Promise.allSettled([status.check(), bulk.check(), inbox.detect()])
 })
 onBeforeUnmount(() => events.disconnect())
 </script>
@@ -99,7 +99,7 @@ onBeforeUnmount(() => events.disconnect())
         </template>
         <template v-if="section === '/status'">
           <span class="checked sm">{{ checked }}</span>
-          <button type="button" class="key sm" @click="status.check()">Check again</button>
+          <button type="button" class="key sm" @click="status.check({ musicbrainz: true })">Check again</button>
         </template>
         <span v-if="lamps.length" class="leds" role="img" :aria-label="lampWords"><span v-for="l in lamps" :key="l.id" class="led" :class="l.cls" :title="l.title"></span></span>
         <button v-if="section === '/library'" type="button" class="key sm icon" aria-label="Help" title="Help" @click="help.sheet = 'guide'">?</button>

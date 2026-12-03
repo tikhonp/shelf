@@ -90,3 +90,24 @@ func TestStreamSendsEvents(t *testing.T) {
 		t.Errorf("body:\n%q\nwant:\n%q", rec.Body, want)
 	}
 }
+
+func TestETagMatches(t *testing.T) {
+	for _, tc := range []struct {
+		inm, etag string
+		want      bool
+	}{
+		{`"abc"`, `"abc"`, true},
+		{`W/"abc"`, `"abc"`, true},
+		{`"abc"`, `W/"abc"`, true},
+		{`"x", W/"abc", "y"`, `"abc"`, true},
+		{`*`, `"abc"`, true},
+		{`"def"`, `"abc"`, false},
+		{``, `"abc"`, false},
+		{`"abc"`, ``, false},
+		{`"abc"`, `abc`, false},
+	} {
+		if got := web.ETagMatches(tc.inm, tc.etag); got != tc.want {
+			t.Errorf("ETagMatches(%q, %q) = %v, want %v", tc.inm, tc.etag, got, tc.want)
+		}
+	}
+}

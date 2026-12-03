@@ -550,7 +550,10 @@ test('Files uses the selected physical preview and counts embedded and folder ar
 test('a changed preview blocks phone acceptance until the reviewer acknowledges the updated Files tab', async () => {
   const updated = { ...sameOnSix(), files: [file(1, [{ key: 'DATE', before: ['2012'], after: ['2023'] }])], warnings: [], digest: 'changed' }
   const seen = new Set<string>()
+  const d = withBefore({ originaldate: six([]) })
+  d.live!.preview = { ...sameOnSix(), warnings: [] }
   const w = await openOnPhone({
+    '/api/inbox/proposals/4': d,
     '/api/inbox/proposals/4/preview': { preview: { ...sameOnSix(), warnings: [] }, refusal: null, missing: [] },
     '/api/inbox/proposals/4/accept': (_url: string, init?: RequestInit) => {
       const { digest } = JSON.parse(init!.body as string)

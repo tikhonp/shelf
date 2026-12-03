@@ -710,13 +710,9 @@ func validateSelectedTargets(ctx context.Context, lib libraryport.Port, ops []Op
 	if aid == 0 {
 		return nil, conflict("stale_base", "the target album is gone")
 	}
-	a, e := lib.Album(ctx, aid)
+	actual, e := lib.AlbumTrackPaths(ctx, aid)
 	if e != nil {
 		return nil, e
-	}
-	actual := map[int64]string{}
-	for _, t := range a.Tracks {
-		actual[t.ID] = t.Path
 	}
 	for id := range needed {
 		if actual[id] != expected[id] {

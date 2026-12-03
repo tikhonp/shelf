@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import type { Acceptance, Evidence } from '../api/agents'
 import { useNow } from '../lib/clock'
+import { albumCoverUrl } from '../lib/covers'
 import { ago, count } from '../lib/format'
 import { eventLine, fieldGroup, fieldGroups, opName, stateClass, stateWord } from '../lib/inbox'
 import { inboxNotes, reviewNote } from '../lib/notes'
@@ -95,7 +96,7 @@ function focusHeading(scroll = false) {
 defineExpose({ openFiles, focusHeading })
 
 const albumId = computed(() => d.value?.album.current_id ?? 0)
-const cover = computed(() => (albumId.value ? `/api/library/albums/${albumId.value}/cover` : ''))
+const cover = computed(() => albumCoverUrl(albumId.value, d.value?.album.cover_v))
 const head = computed(() => d.value?.revisions.find((r) => r.revision === d.value?.head))
 const hasPending = computed(() => (d.value?.summary.pending ?? 0) > 0 && d.value?.state !== 'withdrawn')
 // A field the files already hold writes nothing, so the Inbox hides it.

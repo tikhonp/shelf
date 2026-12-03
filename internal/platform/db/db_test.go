@@ -186,6 +186,13 @@ func TestWritesAreVisibleToReaders(t *testing.T) {
 	if err := d.R.Get(&mode, `PRAGMA journal_mode`); err != nil || mode != "wal" {
 		t.Fatalf("journal_mode = %q, %v", mode, err)
 	}
+	var cacheSize, tempStore int
+	if err := d.R.Get(&cacheSize, `PRAGMA cache_size`); err != nil || cacheSize != -16000 {
+		t.Fatalf("cache_size = %d, %v", cacheSize, err)
+	}
+	if err := d.R.Get(&tempStore, `PRAGMA temp_store`); err != nil || tempStore != 2 {
+		t.Fatalf("temp_store = %d, %v", tempStore, err)
+	}
 }
 
 func TestTime(t *testing.T) {

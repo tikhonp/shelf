@@ -32,7 +32,7 @@ const status = useStatus()
 const library = useLibrary()
 const theme = useTheme()
 
-onMounted(() => void status.check())
+onMounted(() => void status.check({ musicbrainz: true }))
 
 const signingIn = computed(() => !!downloads.enabled && route.query.signin === '1')
 const openSignIn = () => void router.push({ query: { signin: '1' } })
@@ -117,7 +117,7 @@ const lines = (s: Source) => [s.enabled ? (s.health.ok ? 'WORKS' : (s.health.mes
       <div class="tb">
         <h1>Status</h1>
         <span class="stripes"></span>
-        <button type="button" class="wbtn" aria-label="Check again" title="Check again" @click="status.check()"><Icon name="scan" /></button>
+        <button type="button" class="wbtn" aria-label="Check again" title="Check again" @click="status.check({ musicbrainz: true })"><Icon name="scan" /></button>
       </div>
       <div class="vscroll">
         <template v-if="downloads.enabled">

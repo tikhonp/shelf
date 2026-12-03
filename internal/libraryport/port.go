@@ -24,6 +24,13 @@ type Port interface {
 	// AlbumsOf returns the current album of each path, 0 for a path the index
 	// has lost.
 	AlbumsOf(ctx context.Context, paths []string) (map[string]int64, error)
+	// AlbumTrackPaths returns the indexed track ID to relative path map for an
+	// album without reading audio files from disk. Returns ErrNotFound if the
+	// album does not exist.
+	AlbumTrackPaths(ctx context.Context, albumID int64) (map[int64]string, error)
+	// AlbumCovers returns the indexed cover_v fingerprint for each album ID
+	// that exists and has a cover version.
+	AlbumCovers(ctx context.Context, albumIDs []int64) (map[int64]string, error)
 	// Suggestions is GET /api/library/albums/:id/suggestions. External false
 	// gives only local suggestions. It never enqueues a fingerprint job.
 	Suggestions(ctx context.Context, albumID int64, external bool) (json.RawMessage, error)
@@ -91,6 +98,7 @@ type AlbumSummary struct {
 	HasMBID bool    `json:"has_mbid"`
 	Issues  []Issue `json:"issues"`
 	Source  string  `json:"source"` // source ID or ""
+	CoverV  string  `json:"cover_v,omitempty"`
 }
 type Issue struct {
 	Kind   string   `json:"kind"`

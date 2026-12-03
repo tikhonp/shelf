@@ -49,6 +49,8 @@ type album struct {
 	Types []string
 	// Source is where it came from. The walk sets it after group.
 	Source AlbumSource
+	// CoverV fingerprints the album's shown cover for cache-busted cover URLs.
+	CoverV string
 }
 
 // key names an album in the index.

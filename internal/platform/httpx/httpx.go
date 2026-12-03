@@ -3,12 +3,14 @@
 package httpx
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -63,6 +65,11 @@ func New(o Options) *echo.Echo {
 	e.Use(middleware.Recover())
 	e.Use(web.SecurityHeaders())
 	e.Use(web.CrossOrigin(o.PublicURL))
+	e.Use(middleware.GzipWithConfig(middleware.GzipConfig{
+		Level:     gzip.BestSpeed,
+		MinLength: 1024,
+		Skipper:   skipGzip,
+	}))
 	e.Use(bodyLimit(o.BodyLimits))
 
 	e.GET("/healthz", healthz(o.Health))
@@ -121,6 +128,28 @@ func pathGuard(next echo.HandlerFunc) echo.HandlerFunc {
 }
 
 func underAPI(p string) bool { return p == "/api" || strings.HasPrefix(p, "/api/") }
+
+// skipGzip leaves SSE streams and already-compressed binary media untouched so
+// streams flush immediately and CPU is not spent re-compressing images, audio,
+// or woff2 fonts.
+func skipGzip(c *echo.Context) bool {
+	p := c.Request().URL.Path
+	if p == "/api/events" ||
+		(strings.HasPrefix(p, "/api/downloads/") && strings.HasSuffix(p, "/log")) {
+		return true
+	}
+	if strings.HasPrefix(p, "/api/library/covers/") ||
+		(strings.HasPrefix(p, "/api/library/albums/") && strings.HasSuffix(p, "/cover")) ||
+		(strings.HasPrefix(p, "/api/agent/v1/albums/") && strings.HasSuffix(p, "/cover")) ||
+		(strings.HasPrefix(p, "/api/library/tracks/") && strings.HasSuffix(p, "/audio")) {
+		return true
+	}
+	switch strings.ToLower(path.Ext(p)) {
+	case ".woff2", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".ico", ".flac", ".mp3", ".m4a", ".ogg", ".opus":
+		return true
+	}
+	return false
+}
 
 // CleanPath reports a path without empty, "." or ".." segments. One
 // trailing slash is fine; RemoveTrailingSlash drops it.

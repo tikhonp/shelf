@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/labstack/echo/v5"
 )
@@ -43,4 +44,27 @@ func CrossOrigin(publicURL *url.URL) echo.MiddlewareFunc {
 			return next(c)
 		}
 	}
+}
+
+// ETagMatches reports whether an If-None-Match header matches etag under
+// RFC 9110 weak comparison.
+func ETagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	target := stripWeak(strings.TrimSpace(etag))
+	if len(target) < 2 || target[0] != '"' || target[len(target)-1] != '"' {
+		return false
+	}
+	for part := range strings.SplitSeq(ifNoneMatch, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" || stripWeak(p) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func stripWeak(s string) string {
+	return strings.TrimPrefix(s, "W/")
 }

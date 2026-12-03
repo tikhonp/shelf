@@ -274,6 +274,7 @@ export interface LibraryAlbum {
   lamp: boolean
   issues: LibraryIssue[]
   source: LibrarySource
+  cover_v?: string
 }
 
 export interface LibraryPage {

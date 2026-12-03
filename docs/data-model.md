@@ -121,10 +121,12 @@ CREATE TABLE library_albums (
     source      TEXT NOT NULL DEFAULT '',        -- a source's ID; empty when nothing tells (00008)
     source_info TEXT NOT NULL DEFAULT '{}',      -- JSON: the album's source as the API answers it (00008)
     types       TEXT NOT NULL DEFAULT ',',       -- release types, lower case: ',single,soundtrack,' (00011)
+    cover_v     TEXT NOT NULL DEFAULT '',        -- fingerprint of the shown folder cover for ?v= URLs (00012)
     UNIQUE (folder, nd_id)
 ) STRICT;
 CREATE INDEX library_albums_title ON library_albums (title COLLATE NOCASE);
 CREATE INDEX library_albums_source ON library_albums (source);
+CREATE INDEX library_albums_nd_id ON library_albums (nd_id);
 
 CREATE TABLE library_files (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,7 +204,7 @@ CREATE TABLE library_change_files (
 - An `audio` row holds its front cover's hash and description before and after. The hashes are equal when the change left the cover alone. An undo that puts a removed cover back gives it its description. A `cover` row is a folder's cover file, with `{}` for its tags. The images live in `/data/library/covers` under their hashes.
 - History has no foreign key to the index, which a walk rebuilds. Paths are relative to the music folder, as in the index.
 - An undo or redo has its save as `target` and lists the keys it left alone in `conflicts`. When it replaces any file, it sets its save's `undone`, to 1 for an undo and 0 for a redo.
-- The `library.retention` job at 05:15 keeps the newest 1,000 saves and deletes, and `ON DELETE CASCADE` takes their undos, redos and files with them. Clear history deletes every ended change, except a save whose undo or redo is still to run. Retention and Clear history also keep a change with an `origin` for 10 minutes after it, or its undo or redo, ended, so the agents module records its outcome first. With agents enabled, Clear and retention first have the agents module read the finished changes, and delete only the ones it has read. If it fails, they delete nothing. The same job removes stored covers no change refers to, except uploads younger than a day, and sweeps expired cached transcodes and stale temp files under `/data/library/transcodes`.
+- The `library.retention` job at 05:15 keeps the newest 1,000 saves and deletes, and `ON DELETE CASCADE` takes their undos, redos and files with them. Clear history deletes every ended change, except a save whose undo or redo is still to run. Retention and Clear history also keep a change with an `origin` for 10 minutes after it, or its undo or redo, ended, so the agents module records its outcome first. With agents enabled, Clear and retention first have the agents module read the finished changes, and delete only the ones it has read. If it fails, they delete nothing. The same job removes stored covers no change refers to, except uploads younger than a day, sweeps expired cached transcodes and stale temp files under `/data/library/transcodes`, and trims expired or over-budget cover thumbnails under `/data/library/thumbs`. Migration `00012_perf.sql` adds `library_change_files (path, change_id)` and `library_changes (album_id, id)` indexes for album-scoped history queries.
 
 `00004_lookups.sql` holds what suggestions looked up. The services can answer again, so nothing here is a record.
 
@@ -295,7 +297,7 @@ The agents module always migrates its STRICT tables, including when the feature 
 | `agents_runs` | Connection-bound external sessions. |
 | `agents_proposals` | Original album context, review group, follow-up link, current revision, pending count, withdrawal and revision-request flags. |
 | `agents_revisions` | Immutable agent/user values, evidence, recorded file paths and revisions, operations, preview and per-operation digests. |
-| `agents_ops` | Stable operation IDs, fingerprints, decisions, reviewer and acceptance links. |
+| `agents_ops` | Stable operation IDs, fingerprints, decisions, reviewer and acceptance links. Migration `00005_perf.sql` indexes `(proposal_id, type, decision)` for kind filtering. |
 | `agents_targets` | Recorded library-relative paths for album links. |
 | `agents_acceptances` | Exact selected revision and preview, stable request key, confirmations, reviewer, library change ID, durable outcome snapshot. `via_save` marks operations already written by an ordinary Save, including operations fully written in a partial Save. New Save snapshots record only the physical tag keys that matched those operations and set `proposal_fields_only` in the preview JSON. |
 | `agents_events` | Ordered feedback, comments, decisions, revisions, memory corrections and write/undo outcomes. |

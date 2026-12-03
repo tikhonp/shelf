@@ -67,6 +67,15 @@ type Module struct {
 	hub           *hub.Hub
 	// covers keeps uploads and the covers changes replaced.
 	covers coverStore
+	// thumbs caches downscaled cover thumbnails in memory and on disk.
+	thumbs *thumbCache
+	// embCache caches the coverMax-scaled embedded copy of uploaded covers.
+	embCache *byteLRU
+	// judgeCache memoizes ffmpeg cover-decode verdicts by (ffmpeg, sha256)
+	// and folder-file stat verdicts with their content hash.
+	judgeMu      sync.Mutex
+	judgeRes     map[string]string
+	judgeFileRes map[string]judgeFileVerdict
 	// transcodes caches MP3 transcodes so the player can seek with ranges.
 	transcodes *transcodeCache
 	sources    *source.Registry
@@ -149,8 +158,11 @@ func (m *Module) scanner() func(ctx context.Context) error {
 // whole library, so it waits for Run, which only serve calls.
 func (m *Module) Init(d module.Deps) error {
 	m.root, m.log, m.jobs, m.hub = d.Cfg.MusicDir, d.Log, d.Jobs, d.Hub
-	m.store = store{db: d.DB, historyReader: m.historyReader}
+	m.store = store{db: d.DB, historyReader: m.historyReader, countsCache: &countsCache{}}
 	m.covers = coverStore{dir: filepath.Join(d.Cfg.DataDir, "library", "covers")}
+	m.thumbs = newThumbCache(filepath.Join(d.Cfg.DataDir, "library", "thumbs"))
+	m.embCache = newByteLRU(16 << 20)
+	m.judgeRes = map[string]string{}
 	m.transcodes = newTranscodeCache(filepath.Join(d.Cfg.DataDir, "library", "transcodes"))
 	m.sources = d.Sources
 	m.userAgent = userAgent(d.Cfg.PublicURL)
@@ -210,6 +222,11 @@ func (m *Module) Run(ctx context.Context) error {
 		m.log.Warn("transcode temp sweep", "error", err)
 	} else if n > 0 {
 		m.log.Info("removed leftover transcode temp files", "count", n)
+	}
+	if n, err := m.thumbs.sweepTmp(); err != nil {
+		m.log.Warn("thumbnail temp sweep", "error", err)
+	} else if n > 0 {
+		m.log.Info("removed leftover thumbnail temp files", "count", n)
 	}
 	removed, err := tagio.Sweep(m.root, os.Getuid())
 	for _, p := range removed {

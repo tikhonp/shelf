@@ -9,14 +9,21 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"runtime"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 )
 
-// ReadPoolSize is the number of read-only connections.
+// ReadPoolSize is the minimum number of read-only connections. Open scales
+// the pool up to the machine's CPU count (capped at 16) so concurrent API
+// and cover requests do not queue behind a tiny pool.
 const ReadPoolSize = 4
+
+func readPoolSize() int {
+	return max(ReadPoolSize, min(16, runtime.NumCPU()))
+}
 
 // DB is the database. W is the only connection that writes: use it through
 // Write. R is a read-only pool for everything that doesn't write.
@@ -30,8 +37,10 @@ type DB struct {
 	path string
 }
 
-// Pragmas set on every connection.
-const pragmas = "&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+// Pragmas set on every connection. cache_size(-16000) gives each connection a
+// 16 MiB page cache (8x SQLite's default) and temp_store(MEMORY) keeps sort
+// and index build scratch space off disk.
+const pragmas = "&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
 
 // DSN builds the data source name for the write connection: WAL, and
 // transactions that take the write lock at BEGIN, so two writers never
@@ -67,7 +76,11 @@ func Open(path string) (*DB, error) {
 		_ = w.Close()
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
-	r.SetMaxOpenConns(ReadPoolSize)
+	pool := readPoolSize()
+	r.SetMaxOpenConns(pool)
+	r.SetMaxIdleConns(pool)
+	r.SetConnMaxLifetime(0)
+	r.SetConnMaxIdleTime(0)
 	if err := r.Ping(); err != nil {
 		_ = w.Close()
 		_ = r.Close()

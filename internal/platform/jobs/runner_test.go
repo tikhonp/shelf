@@ -416,6 +416,41 @@ func TestDeferDoesNotCountAttempt(t *testing.T) {
 	}
 }
 
+func TestDeferZeroYieldsWithinSameTick(t *testing.T) {
+	h := newH(t)
+	var order []string
+	var mu sync.Mutex
+	var slices atomic.Int32
+	var freshID int64
+	reg(t, h.Sys, jobs.Type{Name: "test.slice", Queue: jobs.QueueSystem, MaxAttempts: 1, Steps: []jobs.Step{{Name: "run", Run: func(context.Context, *jobs.Run) error {
+		n := slices.Add(1)
+		mu.Lock()
+		order = append(order, "slice")
+		mu.Unlock()
+		if n == 1 {
+			e := enq(t, h, jobs.Request{Type: "test.fresh"})
+			freshID = e.ID
+			return jobs.Defer(0, "yield to fresh job")
+		}
+		return nil
+	}}}})
+	reg(t, h.Sys, jobs.Type{Name: "test.fresh", Queue: jobs.QueueSystem, MaxAttempts: 1, Steps: []jobs.Step{{Name: "run", Run: func(context.Context, *jobs.Run) error {
+		mu.Lock()
+		order = append(order, "fresh")
+		mu.Unlock()
+		return nil
+	}}}})
+	h.Start(h.Sys)
+	enq(t, h, jobs.Request{Type: "test.slice"})
+	h.Drain()
+	if freshID == 0 {
+		t.Fatal("fresh job was not enqueued")
+	}
+	if len(order) != 3 || order[0] != "slice" || order[1] != "fresh" || order[2] != "slice" {
+		t.Fatalf("order = %v, want [slice fresh slice]", order)
+	}
+}
+
 func TestShutdownInterruptsRunningJobs(t *testing.T) {
 	h := newH(t)
 	g := newGate()

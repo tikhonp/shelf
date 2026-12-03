@@ -157,7 +157,7 @@ watch(
 async function retryDetect() {
   await inbox.detect()
   if (inbox.enabled) {
-    void agents.load()
+    void agents.loadConnections()
     void inbox.loadList()
     if (id.value) void inbox.open(id.value)
   }
@@ -174,7 +174,7 @@ function tryRestoreFocus() {
 onMounted(async () => {
   window.addEventListener('beforeunload', onBeforeUnload)
   if (inbox.enabled === null) await inbox.detect()
-  if (inbox.enabled) void agents.load()
+  if (inbox.enabled) void agents.loadConnections()
 })
 
 watch(

@@ -11,7 +11,7 @@ watch(src, () => (failed.value = false))
 
 <template>
   <span v-vars="{ '--cv': `${size}px` }" class="cv cover" :class="{ round, big }">
-    <img v-if="src && !failed" :src="src" alt="" loading="lazy" @error="failed = true" />
+    <img v-if="src && !failed" :src="src" alt="" loading="lazy" decoding="async" @error="failed = true" />
   </span>
 </template>
 

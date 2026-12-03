@@ -65,6 +65,28 @@ func (l *testLibrary) AlbumsOf(_ context.Context, ps []string) (map[string]int64
 	}
 	return out, nil
 }
+func (l *testLibrary) AlbumTrackPaths(_ context.Context, _ int64) (map[int64]string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[int64]string, len(l.album.Tracks))
+	for _, tr := range l.album.Tracks {
+		out[tr.ID] = tr.Path
+	}
+	return out, nil
+}
+func (l *testLibrary) AlbumCovers(_ context.Context, ids []int64) (map[int64]string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[int64]string{}
+	if l.album.CoverV != "" {
+		for _, id := range ids {
+			if id == l.album.ID {
+				out[id] = l.album.CoverV
+			}
+		}
+	}
+	return out, nil
+}
 func (l *testLibrary) PlanBatch(ctx context.Context, rs []libraryport.PlanRequest) ([]libraryport.Plan, error) {
 	out := make([]libraryport.Plan, len(rs))
 	for i, r := range rs {

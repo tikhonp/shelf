@@ -75,12 +75,13 @@ type albumJSON struct {
 	Lamp   bool        `json:"lamp"`
 	Issues []Issue     `json:"issues"`
 	Source AlbumSource `json:"source"`
+	CoverV string      `json:"cover_v,omitempty"`
 }
 
 func toJSON(r albumRow) albumJSON {
 	j := albumJSON{ID: r.ID, Folder: r.Folder, Title: r.Title, Artist: r.Artist, Year: r.Year, Tracks: r.Tracks,
 		Quality: r.Quality, Duration: float64(r.LengthMS) / 1000, Size: r.Size,
-		AddedAt: r.AddedAt.UTC().Format(time.RFC3339), NavidromeID: r.NDID, HasMBID: r.HasMBID, Lamp: r.Lamp}
+		AddedAt: r.AddedAt.UTC().Format(time.RFC3339), NavidromeID: r.NDID, HasMBID: r.HasMBID, Lamp: r.Lamp, CoverV: r.CoverV}
 	if err := json.Unmarshal([]byte(r.Issues), &j.Issues); err != nil || j.Issues == nil {
 		j.Issues = []Issue{}
 	}
@@ -213,11 +214,7 @@ func (m *Module) filters(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	_, issues, err := m.store.albums(ctx, listQuery{Filter: "issues", Sort: "album", Limit: 1})
-	if err != nil {
-		return err
-	}
-	out := filtersJSON{Albums: n.Albums, Issues: issues, NoMBID: n.NoMBID, Kinds: []countJSON{}, Folders: []countJSON{},
+	out := filtersJSON{Albums: n.Albums, Issues: n.Issues, NoMBID: n.NoMBID, Kinds: []countJSON{}, Folders: []countJSON{},
 		Sources: []sourceCountJSON{}, NoSource: n.Sources[""], Types: []countJSON{}}
 	for _, s := range sourcesOf(m.sources) {
 		if a := n.Sources[s.id]; a > 0 {
@@ -335,7 +332,7 @@ func (m *Module) get(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	if bad := m.badCovers(ctx, out.Folder, opened.paths); bad != nil {
+	if bad := m.badCoversFor(ctx, out.Folder, opened.paths, opened.frontPaths); bad != nil {
 		out.Issues = append(out.Issues, Issue{Kind: BadCover, Fields: bad})
 		out.Lamp = true
 	}
@@ -349,6 +346,8 @@ func (m *Module) get(c *echo.Context) error {
 type openedAlbum struct {
 	// paths are the files read now.
 	paths []string
+	// frontPaths are the paths of tracks with an embedded front cover.
+	frontPaths []string
 	// front holds the tracks with a front cover.
 	front map[int64]bool
 }
@@ -367,11 +366,17 @@ func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlb
 	}
 	rules := m.currentRules()
 	out := detailJSON{albumJSON: toJSON(row), Tracks: []trackJSON{}}
+	reads := tagio.NewReadCache()
+	absPaths := make([]string, len(indexed))
+	for i, old := range indexed {
+		absPaths[i] = filepath.Join(m.root, filepath.FromSlash(old.Path))
+	}
+	reads.Prefetch(absPaths)
 	var fresh []*file
-	for _, old := range indexed {
-		abs := filepath.Join(m.root, filepath.FromSlash(old.Path))
+	for i, old := range indexed {
+		abs := absPaths[i]
 		tj := trackJSON{ID: old.ID, Path: old.Path, Issues: []Issue{}, Standard: []keyJSON{}, Extended: []keyJSON{}, Pictures: []pictureJSON{}}
-		tf, err := tagio.Read(abs)
+		tf, err := reads.Read(abs)
 		if err != nil {
 			tj.Error = strings.ReplaceAll(err.Error(), abs+": ", "")
 			out.Stale = out.Stale || old.Error == ""
@@ -424,9 +429,13 @@ func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlb
 			out.Issues = []Issue{}
 		}
 		out.Lamp = a.lamp()
+		out.CoverV = a.CoverV
 	}
 	for _, f := range fresh {
 		opened.paths = append(opened.paths, f.Path)
+		if opened.front[f.ID] {
+			opened.frontPaths = append(opened.frontPaths, f.Path)
+		}
 	}
 	return out, opened, nil
 }
@@ -436,7 +445,9 @@ func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlb
 func (m *Module) recheck(ctx context.Context, row albumRow, fresh []*file, rules *tagio.Rules) (*album, error) {
 	a := &album{Folder: row.Folder, AlbumID: row.NDID, Files: fresh}
 	a.summarize()
-	a.check(folderImages(m.root, a.folders()), rules)
+	imgs, meta := folderImagesMeta(m.root, a.folders())
+	a.check(imgs, rules)
+	a.CoverV = computeAlbumCoverV(a, meta, rules)
 	others, err := m.store.folderAlbums(ctx, row.Folder)
 	if err != nil {
 		return nil, err
@@ -460,9 +471,11 @@ func (m *Module) recheck(ctx context.Context, row albumRow, fresh []*file, rules
 	return a, nil
 }
 
-// folderImages lists the image files in folders, as the walk does.
-func folderImages(root string, dirs []string) map[string][]string {
+// folderImagesMeta lists the image files in folders with their stat metadata,
+// as the walk does.
+func folderImagesMeta(root string, dirs []string) (map[string][]string, map[string][]imageEntry) {
 	out := map[string][]string{}
+	meta := map[string][]imageEntry{}
 	for _, d := range dirs {
 		checker, skipAll := ignoreForDir(root, d)
 		if skipAll {
@@ -475,11 +488,16 @@ func folderImages(root string, dirs []string) map[string][]string {
 		for _, e := range entries {
 			n := e.Name()
 			if e.Type().IsRegular() && !dotEntry(n) && imageExts[strings.ToLower(path.Ext(n))] && !checker.ignored(path.Join(d, n)) {
-				out[d] = append(out[d], strings.ToLower(n))
+				lower := strings.ToLower(n)
+				out[d] = append(out[d], lower)
+				if info, err := e.Info(); err == nil {
+					meta[d] = append(meta[d], imageEntry{name: n, lower: lower, identity: tagio.FileIdentity(info)})
+				}
 			}
 		}
+		slices.SortFunc(meta[d], func(a, b imageEntry) int { return strings.Compare(a.name, b.name) })
 	}
-	return out
+	return out, meta
 }
 
 // audioTypes are the media types the player gets, by format. Go's own

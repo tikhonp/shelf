@@ -71,11 +71,15 @@ export const useStatus = defineStore('status', () => {
   }
 
   // check reloads every part. A part that fails keeps what it showed.
-  async function check(opts?: { retryDetect?: boolean }) {
+  // Probe MusicBrainz only when requested, such as on the Status page, so
+  // network latency never slows down Library or Inbox.
+  async function check(opts?: { retryDetect?: boolean; musicbrainz?: boolean }) {
     const seq = ++checkSeq
     const sources = useSources()
     const downloads = useDownloads()
-    const base = Promise.allSettled([loadScan(), loadMusicBrainz(), useLibrary().loadIndex()])
+    const baseTasks: Promise<unknown>[] = [loadScan(), useLibrary().loadIndex()]
+    if (opts?.musicbrainz) baseTasks.push(loadMusicBrainz())
+    const base = Promise.allSettled(baseTasks)
     const retryDetect = opts?.retryDetect ?? true
     if (downloads.enabled === null || (retryDetect && downloads.detectError)) {
       await downloads.detect()

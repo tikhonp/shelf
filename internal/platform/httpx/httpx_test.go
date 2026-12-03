@@ -2,6 +2,7 @@ package httpx_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -342,5 +343,57 @@ func TestRequestLoggerUsesExtractedIP(t *testing.T) {
 				t.Errorf("logged ip = %q, want %q", entry.IP, tc.want)
 			}
 		})
+	}
+}
+
+func TestGzipCompressionAndSkips(t *testing.T) {
+	e := app(t, httpx.Options{})
+	big := strings.Repeat(`{"album":"Kind of Blue","artist":"Miles Davis"},`, 60)
+	e.GET("/api/big", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/api/small", func(c *echo.Context) error { return c.String(http.StatusOK, "short") })
+	e.GET("/api/events", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/api/downloads/:id/log", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/api/library/albums/:id/cover", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/api/agent/v1/albums/:id/cover", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/api/library/covers/:id", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/api/library/tracks/:id/audio", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+	e.GET("/fonts/test.woff2", func(c *echo.Context) error { return c.String(http.StatusOK, big) })
+
+	getGzip := func(p string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		return do(e, req)
+	}
+
+	rec := getGzip("/api/big")
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("/api/big: code=%d enc=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+	if rec.Body.Len() >= len(big) {
+		t.Errorf("compressed len %d >= raw %d", rec.Body.Len(), len(big))
+	}
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(zr)
+	if err != nil || string(got) != big {
+		t.Fatalf("gunzip: %v len=%d", err, len(got))
+	}
+
+	for _, p := range []string{
+		"/api/small",
+		"/api/events",
+		"/api/downloads/1/log",
+		"/api/library/albums/1/cover",
+		"/api/agent/v1/albums/1/cover",
+		"/api/library/covers/abc",
+		"/api/library/tracks/1/audio",
+		"/fonts/test.woff2",
+	} {
+		rec := getGzip(p)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "" {
+			t.Errorf("%s: code=%d enc=%q, want uncompressed", p, rec.Code, rec.Header().Get("Content-Encoding"))
+		}
 	}
 }

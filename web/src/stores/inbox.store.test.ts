@@ -857,3 +857,62 @@ test('same-revision refresh dropping an unchanged retry field requires re-review
   expect(store.reviewRequired).toBe(true)
   expect(store.confirm).toEqual([])
 })
+
+test('open reuses live.preview from GET detail without a redundant POST preview, and previews on toggle', async () => {
+  const d = detail()
+  d.current.ops.push({ id: 'mood', type: 'tag', field: 'mood', tracks: [{ track_id: 1, values: ['Dreamy'] }] })
+  d.ops.push({ id: 'mood', type: 'tag', decision: 'pending' })
+  d.summary.pending = 2
+  d.live = { preview: preview('live-digest'), op_stale: {}, refusal: null, before: {} }
+  const calls = stubApi({
+    '/api/inbox/proposals/1': d,
+    '/api/inbox/proposals/1/preview': { preview: preview('subset-digest'), refusal: null, missing: [] },
+  })
+  const store = useInbox()
+  await store.open(1)
+  await flushPromises()
+  expect(store.preview?.digest).toBe('live-digest')
+  expect(store.canAccept).toBe(true)
+  expect(calls.filter((c) => c.url.endsWith('/preview'))).toHaveLength(0)
+
+  store.toggle('mood')
+  await flushPromises()
+  expect(calls.filter((c) => c.url.endsWith('/preview'))).toHaveLength(1)
+  expect(store.preview?.digest).toBe('subset-digest')
+})
+
+test('concurrent detect calls coalesce into one /api/inbox request', async () => {
+  const calls = stubApi({
+    '/api/inbox': { pending: 2, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false },
+  })
+  const store = useInbox()
+  await Promise.all([store.detect(), store.detect()])
+  expect(calls.filter((c) => c.url === '/api/inbox')).toHaveLength(1)
+  expect(store.info?.pending).toBe(2)
+})
+
+test('loadList superseding an in-flight refreshList does not stall later coalesced refreshes', async () => {
+  const firstRefresh = deferred<{ proposals: unknown[]; next: number | null }>()
+  let listCalls = 0
+  stubApi({
+    '/api/inbox/proposals': () => {
+      listCalls++
+      if (listCalls === 2) return firstRefresh.promise
+      return { proposals: [], next: null }
+    },
+  })
+  const store = useInbox()
+  await store.loadList()
+  expect(listCalls).toBe(1)
+
+  const staleRefresh = store.refreshList(true)
+  expect(listCalls).toBe(2)
+  await store.loadList()
+  expect(listCalls).toBe(3)
+
+  firstRefresh.resolve({ proposals: [], next: null })
+  await staleRefresh
+
+  await store.refreshList(true)
+  expect(listCalls).toBe(4)
+})

@@ -981,29 +981,65 @@ type runSummaryJSON struct {
 	Failed  int      `json:"failed"`
 }
 
-func (s store) runSummary(ctx context.Context, id int64) (*runSummaryJSON, error) {
-	info, err := s.run(ctx, id)
-	if errors.Is(err, errNotFound) {
-		return nil, nil
+func (s store) runSummaries(ctx context.Context, ids []int64) (map[int64]*runSummaryJSON, error) {
+	out := map[int64]*runSummaryJSON{}
+	if len(ids) == 0 {
+		return out, nil
 	}
-	if err != nil {
-		return nil, err
+	var runRows []runRow
+	for start := 0; start < len(ids); start += sqlBatchLimit {
+		end := min(start+sqlBatchLimit, len(ids))
+		q, args, err := sqlx.In(`SELECT change_id, fixes, cancelled, analysis_job FROM library_runs WHERE change_id IN (?)`, ids[start:end])
+		if err != nil {
+			return nil, err
+		}
+		var chunk []runRow
+		if err := s.db.R.SelectContext(ctx, &chunk, q, args...); err != nil {
+			return nil, err
+		}
+		runRows = append(runRows, chunk...)
 	}
-	var n struct {
-		Albums  int `db:"albums"`
-		Files   int `db:"files"`
-		Skipped int `db:"skipped"`
-		Failed  int `db:"failed"`
+	if len(runRows) == 0 {
+		return out, nil
 	}
-	err = s.db.R.GetContext(ctx, &n, `SELECT coalesce(sum(state = 'done' AND files > 0), 0) AS albums, coalesce(sum(files), 0) AS files,
-		coalesce(sum(state IN ('skipped', 'cancelled')), 0) AS skipped, coalesce(sum(state = 'failed'), 0) AS failed
-		FROM library_run_albums WHERE run = ?`, id)
-	return &runSummaryJSON{Fixes: info.fixes(), Albums: n.Albums, Files: n.Files, Skipped: n.Skipped, Failed: n.Failed}, err
+	runIDs := make([]int64, 0, len(runRows))
+	for _, r := range runRows {
+		out[r.ChangeID] = &runSummaryJSON{Fixes: r.fixes()}
+		runIDs = append(runIDs, r.ChangeID)
+	}
+	for start := 0; start < len(runIDs); start += sqlBatchLimit {
+		end := min(start+sqlBatchLimit, len(runIDs))
+		q, args, err := sqlx.In(`SELECT run,
+			coalesce(sum(state = 'done' AND files > 0), 0) AS albums,
+			coalesce(sum(files), 0) AS files,
+			coalesce(sum(state IN ('skipped', 'cancelled')), 0) AS skipped,
+			coalesce(sum(state = 'failed'), 0) AS failed
+			FROM library_run_albums WHERE run IN (?) GROUP BY run`, runIDs[start:end])
+		if err != nil {
+			return nil, err
+		}
+		var stats []struct {
+			Run     int64 `db:"run"`
+			Albums  int   `db:"albums"`
+			Files   int   `db:"files"`
+			Skipped int   `db:"skipped"`
+			Failed  int   `db:"failed"`
+		}
+		if err := s.db.R.SelectContext(ctx, &stats, q, args...); err != nil {
+			return nil, err
+		}
+		for _, st := range stats {
+			if sum := out[st.Run]; sum != nil {
+				sum.Albums, sum.Files, sum.Skipped, sum.Failed = st.Albums, st.Files, st.Skipped, st.Failed
+			}
+		}
+	}
+	return out, nil
 }
 
 // runFiles lists the first files a run wrote, for its row in the history. A
 // whole run would be thousands of lines nobody reads. A positive album keeps
-// only the run's writes to that album, matched as belongsToAlbum matches them.
+// only the run's writes to that album, matching saves' album filter.
 func (m *Module) runFiles(ctx context.Context, id, album int64) ([]changeFile, error) {
 	q, args := runChildren(`SELECT id`, id, album)
 	var ids []int64

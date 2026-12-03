@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import type { Op, ProposalSummary } from '../api/agents'
 import { useNow } from '../lib/clock'
+import { albumCoverUrl } from '../lib/covers'
 import { finishedAt } from '../lib/format'
 import { typeAngles } from '../lib/formats'
 import { opLabel, stateClass, stateWord, summaryText } from '../lib/inbox'
@@ -66,7 +67,7 @@ const albumName = computed(() => {
   const a = inbox.proposals.find((p) => p.album.id === inbox.filters.album || p.album.current_id === inbox.filters.album)?.album
   return a ? `${a.title} · ${a.artist}` : `Album ${inbox.filters.album}`
 })
-const cover = (p: ProposalSummary) => (p.album.current_id ? `/api/library/albums/${p.album.current_id}/cover` : '')
+const cover = (p: ProposalSummary) => albumCoverUrl(p.album.current_id, p.album.cover_v)
 // The list sends each op without its values, which is all opLabel reads.
 const fieldNames = (p: ProposalSummary) => [...new Set((p.fields ?? []).map((f) => opLabel(f as Op)))].join(', ') || summaryText(p.summary)
 const second = (p: ProposalSummary) => [p.album.artist, fieldNames(p)].filter(Boolean).join(' · ')

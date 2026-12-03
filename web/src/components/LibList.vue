@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { LibraryAlbum } from '../api/types'
+import { albumCoverUrl } from '../lib/covers'
 import { count } from '../lib/format'
 import { typeAngles } from '../lib/formats'
 import { libraryTape } from '../lib/quality'
@@ -76,7 +77,7 @@ defineExpose({ focusSearch: () => search.value?.focus(), toggleFilter: () => (me
 
 const open = (a: LibraryAlbum) => router.push({ name: 'album', params: { id: a.id } })
 const lit = (a: LibraryAlbum) => a.lamp && a.issues.some((i) => !isGuide(i.kind))
-const cover = (a: LibraryAlbum) => `/api/library/albums/${a.id}/cover`
+const cover = (a: LibraryAlbum) => albumCoverUrl(a.id, a.cover_v)
 const sourceTitle = (a: LibraryAlbum) => (a.source.id ? sourceWords(a.source) : 'No known source')
 const line = (a: LibraryAlbum) => [a.artist, a.year || ''].filter(Boolean).join(' · ')
 
@@ -88,8 +89,12 @@ watch(asked, (q) => {
 
 onMounted(() => {
   const q = asked()
-  if (q !== undefined) library.query = q
-  void Promise.allSettled([library.load(), library.loadFilters(), library.loadIndex()])
+  if (q !== undefined && q !== library.query) {
+    library.query = q
+    void Promise.allSettled([library.load(), library.loadFilters(), library.loadIndex()])
+    return
+  }
+  void library.ensureLoaded()
 })
 </script>
 

@@ -315,10 +315,14 @@ func (m *Module) currentAlbumID(ctx context.Context, lib libraryport.Port, propo
 	if err != nil {
 		return 0, err
 	}
+	return resolveCurrentAlbumID(ctx, lib, r.ops(), r.base(), rows)
+}
+
+func currentAlbumPaths(ops []Op, base []BaseTrack, decisions map[string]string) []string {
 	wanted := map[int64]bool{}
 	all := false
-	for _, o := range r.ops() {
-		if rows[o.ID].Decision != "pending" {
+	for _, o := range ops {
+		if decisions[o.ID] != "pending" {
 			continue
 		}
 		if o.Type == "cover" {
@@ -328,12 +332,36 @@ func (m *Module) currentAlbumID(ctx context.Context, lib libraryport.Port, propo
 			wanted[t.TrackID] = true
 		}
 	}
-	paths := []string{}
-	for _, b := range r.base() {
+	paths := make([]string, 0, len(base))
+	for _, b := range base {
 		if all || len(wanted) == 0 || wanted[b.TrackID] {
 			paths = append(paths, b.Path)
 		}
 	}
+	return paths
+}
+
+func resolveAlbumFromMap(paths []string, of map[string]int64) int64 {
+	if len(paths) == 0 {
+		return 0
+	}
+	var id int64
+	for _, p := range paths {
+		a := of[p]
+		if a == 0 || (id != 0 && a != id) {
+			return 0
+		}
+		id = a
+	}
+	return id
+}
+
+func resolveCurrentAlbumID(ctx context.Context, lib libraryport.Port, ops []Op, base []BaseTrack, rows map[string]opRow) (int64, error) {
+	decisions := make(map[string]string, len(rows))
+	for id, row := range rows {
+		decisions[id] = row.Decision
+	}
+	paths := currentAlbumPaths(ops, base, decisions)
 	if len(paths) == 0 {
 		return 0, nil
 	}
@@ -341,15 +369,7 @@ func (m *Module) currentAlbumID(ctx context.Context, lib libraryport.Port, propo
 	if err != nil {
 		return 0, err
 	}
-	var id int64
-	for _, p := range paths {
-		a := of[p]
-		if a == 0 || id != 0 && a != id {
-			return 0, nil
-		}
-		id = a
-	}
-	return id, nil
+	return resolveAlbumFromMap(paths, of), nil
 }
 
 // checkDuplicates refuses ops that repeat a pending or declined op of

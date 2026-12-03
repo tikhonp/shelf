@@ -229,24 +229,44 @@ export const useInbox = defineStore('inbox', () => {
   const info = ref<InboxInfo | null>(null)
   const detecting = ref(false)
   const detectError = ref('')
+  let detectInFlight: Promise<void> | null = null
+  let detectQueued = false
 
-  async function detect() {
-    detecting.value = true
-    try {
-      info.value = await get<InboxInfo>('/api/inbox')
-      enabled.value = true
-      detectError.value = ''
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
-        enabled.value = false
-        info.value = null
-        detectError.value = ''
-      } else {
-        detectError.value = errorText(err)
-      }
-    } finally {
-      detecting.value = false
+  async function detect(refresh = false) {
+    if (detectInFlight) {
+      if (refresh) detectQueued = true
+      return detectInFlight
     }
+    const run = async () => {
+      detecting.value = true
+      try {
+        info.value = await get<InboxInfo>('/api/inbox')
+        enabled.value = true
+        detectError.value = ''
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          enabled.value = false
+          info.value = null
+          detectError.value = ''
+        } else {
+          detectError.value = errorText(err)
+        }
+      } finally {
+        detecting.value = false
+      }
+    }
+    detectInFlight = (async () => {
+      try {
+        await run()
+        while (detectQueued) {
+          detectQueued = false
+          await run()
+        }
+      } finally {
+        detectInFlight = null
+      }
+    })()
+    return detectInFlight
   }
 
   // The list.
@@ -259,6 +279,9 @@ export const useInbox = defineStore('inbox', () => {
   let listLoaded = false
   let loadedPages = 0
   let failedListOp: 'load' | 'more' | 'refresh' | null = null
+  let refreshInFlight: Promise<void> | null = null
+  let refreshQueued = false
+  let refreshRunToken = 0
 
   function listPath(before?: number) {
     const p = new URLSearchParams({ state: filters.state })
@@ -271,6 +294,9 @@ export const useInbox = defineStore('inbox', () => {
   }
 
   async function loadList() {
+    refreshQueued = false
+    refreshRunToken++
+    refreshInFlight = null
     const seq = ++listSeq
     failedListOp = null
     listLoading.value = true
@@ -316,43 +342,62 @@ export const useInbox = defineStore('inbox', () => {
   }
 
   // refreshList reloads the currently paginated pages in place so SSE refreshes keep pagination and scroll position.
-  async function refreshList() {
+  async function refreshList(coalesce = false) {
     if (!listLoaded) return
-    const seq = ++listSeq
-    const pages = Math.max(1, loadedPages)
-    failedListOp = null
-    listLoading.value = true
-    try {
-      const items: ProposalSummary[] = []
-      const seen = new Set<number>()
-      let cursor: number | null = null
-      let fetched = 0
-      while (fetched < pages) {
-        const page: ProposalPage = await get<ProposalPage>(listPath(cursor ?? undefined))
-        if (seq !== listSeq) return
-        for (const p of page.proposals) {
-          if (!seen.has(p.id)) {
-            seen.add(p.id)
-            items.push(p)
-          }
-        }
-        cursor = page.next ?? null
-        fetched++
-        if (cursor === null) break
-      }
-      if (seq !== listSeq) return
-      proposals.value = items
-      next.value = cursor
-      loadedPages = fetched
-      listError.value = ''
-    } catch (err) {
-      if (seq === listSeq) {
-        failedListOp = 'refresh'
-        listError.value = errorText(err)
-      }
-    } finally {
-      if (seq === listSeq) listLoading.value = false
+    if (coalesce && refreshInFlight) {
+      refreshQueued = true
+      return refreshInFlight
     }
+    const run = async () => {
+      const seq = ++listSeq
+      const pages = Math.max(1, loadedPages)
+      failedListOp = null
+      listLoading.value = true
+      try {
+        const items: ProposalSummary[] = []
+        const seen = new Set<number>()
+        let cursor: number | null = null
+        let fetched = 0
+        while (fetched < pages) {
+          const page: ProposalPage = await get<ProposalPage>(listPath(cursor ?? undefined))
+          if (seq !== listSeq) return
+          for (const p of page.proposals) {
+            if (!seen.has(p.id)) {
+              seen.add(p.id)
+              items.push(p)
+            }
+          }
+          cursor = page.next ?? null
+          fetched++
+          if (cursor === null) break
+        }
+        if (seq !== listSeq) return
+        proposals.value = items
+        next.value = cursor
+        loadedPages = fetched
+        listError.value = ''
+      } catch (err) {
+        if (seq === listSeq) {
+          failedListOp = 'refresh'
+          listError.value = errorText(err)
+        }
+      } finally {
+        if (seq === listSeq) listLoading.value = false
+      }
+    }
+    const token = ++refreshRunToken
+    refreshInFlight = (async () => {
+      try {
+        await run()
+        while (refreshQueued && refreshRunToken === token) {
+          refreshQueued = false
+          if (listLoaded) await run()
+        }
+      } finally {
+        if (refreshRunToken === token) refreshInFlight = null
+      }
+    })()
+    return refreshInFlight
   }
 
   function retryList() {
@@ -406,6 +451,10 @@ export const useInbox = defineStore('inbox', () => {
   let reviewSeq = 0
   let savingReview: number | null = null
   let detailSeq = 0
+  let detailRunToken = 0
+  let detailInFlightPid: number | null = null
+  let detailInFlight: Promise<void> | null = null
+  let detailQueued = false
   let previewSeq = 0
   let recoveringKey = ''
   // reviewedDigests tracks the last reviewed preview digest per op selection across revisions.
@@ -419,6 +468,7 @@ export const useInbox = defineStore('inbox', () => {
   function reset() {
     ++reviewSeq
     ++previewSeq
+    detailQueued = false
     recoveringKey = ''
     reviewedDigests = new Map()
     lastDigest = null
@@ -463,31 +513,54 @@ export const useInbox = defineStore('inbox', () => {
     reset()
   }
 
-  async function loadDetail() {
+  async function loadDetail(coalesce = false) {
     const pid = detailId.value
     if (pid === null) return
-    const seq = ++detailSeq
-    const review = reviewSeq
-    detailLoading.value = !detail.value
-    detailRefreshing.value = true
-    try {
-      const d = await get<ProposalDetail>(`/api/inbox/proposals/${pid}`)
-      if (seq !== detailSeq || review !== reviewSeq) return
-      if (!isStaleDetail(d, detail.value)) take(d)
-      detailError.value = ''
-      detailMissing.value = false
-    } catch (err) {
-      // A failed reload keeps what the page shows and the reviewer's values.
-      if (seq === detailSeq) {
-        detailMissing.value = err instanceof ApiError && err.status === 404
-        detailError.value = detailMissing.value ? 'This proposal is no longer available.' : errorText(err)
-      }
-    } finally {
-      if (seq === detailSeq) {
-        detailLoading.value = false
-        detailRefreshing.value = false
+    if (coalesce && detailInFlight && detailInFlightPid === pid) {
+      detailQueued = true
+      return detailInFlight
+    }
+    const run = async (targetPid: number) => {
+      const seq = ++detailSeq
+      const review = reviewSeq
+      detailLoading.value = !detail.value
+      detailRefreshing.value = true
+      try {
+        const d = await get<ProposalDetail>(`/api/inbox/proposals/${targetPid}`)
+        if (seq !== detailSeq || review !== reviewSeq) return
+        if (!isStaleDetail(d, detail.value)) take(d)
+        detailError.value = ''
+        detailMissing.value = false
+      } catch (err) {
+        // A failed reload keeps what the page shows and the reviewer's values.
+        if (seq === detailSeq) {
+          detailMissing.value = err instanceof ApiError && err.status === 404
+          detailError.value = detailMissing.value ? 'This proposal is no longer available.' : errorText(err)
+        }
+      } finally {
+        if (seq === detailSeq) {
+          detailLoading.value = false
+          detailRefreshing.value = false
+        }
       }
     }
+    detailInFlightPid = pid
+    const token = ++detailRunToken
+    detailInFlight = (async () => {
+      try {
+        await run(pid)
+        while (detailQueued && detailId.value === pid && detailRunToken === token) {
+          detailQueued = false
+          await run(pid)
+        }
+      } finally {
+        if (detailRunToken === token) {
+          detailInFlight = null
+          detailInFlightPid = null
+        }
+      }
+    })()
+    return detailInFlight
   }
 
   function checkFiles() {
@@ -553,7 +626,30 @@ export const useInbox = defineStore('inbox', () => {
       }
       if (Object.keys(drafts.value).length === 0) headSeen.value = d.head
     }
-    void refreshPreview(true)
+    const ops = sorted(selected.value)
+    const allPending = sorted(
+      d.ops.filter((o) => o.decision === 'pending' && d.current.ops.some((c) => c.id === o.id)).map((o) => o.id),
+    )
+    const pendingSet = new Set(allPending)
+    const depsSatisfied = allPending.every((id) => needs(d.current.ops, id).every((dep) => pendingSet.has(dep)))
+    if (
+      d.state !== 'withdrawn' &&
+      d.acceptances.length === 0 &&
+      d.live?.preview != null &&
+      !d.live.refusal &&
+      allPending.length > 0 &&
+      sameList(ops, allPending) &&
+      !ops.every((o) => held(d, o)) &&
+      depsSatisfied
+    ) {
+      ++previewSeq
+      previewing.value = false
+      recoveringKey = ''
+      const warnings = d.live.preview.warnings ?? []
+      setSelection({ preview: d.live.preview, refusal: null, missing: [...new Set(warnings.map((w) => w.kind))] }, keyOf(d.head, ops), opsKeyOf(ops))
+    } else {
+      void refreshPreview(true)
+    }
   }
 
   function dismissDroppedDraft(opId?: string) {
@@ -1101,9 +1197,9 @@ export const useInbox = defineStore('inbox', () => {
 
   // applyHub follows the inbox topic, so an open page shows another reviewer's or the agent's work.
   function applyHub(e: { proposal?: number }) {
-    void detect()
-    if (listLoaded) void refreshList()
-    if (e.proposal != null && e.proposal === detailId.value) void loadDetail()
+    void detect(true)
+    if (listLoaded) void refreshList(true)
+    if (e.proposal != null && e.proposal === detailId.value) void loadDetail(true)
     for (const a of Object.keys(byAlbum.value)) void loadAlbum(Number(a))
   }
 
@@ -1115,14 +1211,14 @@ export const useInbox = defineStore('inbox', () => {
     const sameAlbum =
       (c.album_id > 0 && (c.album_id === d.album.current_id || c.album_id === d.album.id)) ||
       (!!c.folder && c.folder === d.album.folder)
-    if (sameAlbum || c.run) void loadDetail()
+    if (sameAlbum || c.run) void loadDetail(true)
   }
 
   async function reload() {
-    await detect()
+    await detect(true)
     if (!enabled.value) return
-    if (listLoaded) void refreshList()
-    if (detailId.value !== null) void loadDetail()
+    if (listLoaded) void refreshList(true)
+    if (detailId.value !== null) void loadDetail(true)
     for (const a of Object.keys(byAlbum.value)) void loadAlbum(Number(a))
   }
 

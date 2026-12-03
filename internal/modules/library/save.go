@@ -349,7 +349,7 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 		if full, err = m.covers.get(ce.Upload); err != nil {
 			return refuse("no such upload")
 		}
-		if emb, err = embedded(full); err != nil {
+		if emb, err = m.embeddedCover(ce.Upload, full); err != nil {
 			return err
 		}
 		if embID, err = m.covers.put(emb); err != nil {
@@ -499,7 +499,7 @@ func (m *Module) coverMatches(ctx context.Context, row albumRow, files []*file, 
 		if full, err = m.covers.get(ce.Upload); err != nil {
 			return false, nil
 		}
-		if emb, err = embedded(full); err != nil {
+		if emb, err = m.embeddedCover(ce.Upload, full); err != nil {
 			return false, err
 		}
 	}

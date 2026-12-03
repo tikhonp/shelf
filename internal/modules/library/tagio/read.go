@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"go.senan.xyz/taglib"
 )
 
 // ErrNotAudio is a file whose extension is no format shelf knows.
@@ -86,6 +90,51 @@ func (c *ReadCache) Read(path string) (File, error) {
 	return f, err
 }
 
+// Prefetch reads any uncached paths in parallel with bounded concurrency so
+// multi-track operations do not stall on sequential WASM TagLib calls.
+func (c *ReadCache) Prefetch(paths []string) {
+	var missing []string
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if _, ok := c.files[p]; ok {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		missing = append(missing, p)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	if len(missing) == 1 {
+		_, _ = c.Read(missing[0])
+		return
+	}
+	results := make([]cachedFile, len(missing))
+	workers := min(len(missing), min(8, max(2, runtime.NumCPU())))
+	jobs := make(chan int, len(missing))
+	for i := range missing {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				f, err := Read(missing[i])
+				results[i] = cachedFile{file: f, err: err}
+			}
+		})
+	}
+	wg.Wait()
+	for i, p := range missing {
+		c.files[p] = results[i]
+		c.reads++
+	}
+}
+
 func (c *ReadCache) readAs(path string, ft *Format, st os.FileInfo) (File, error) {
 	if hit, ok := c.files[path]; ok {
 		if hit.err != nil || (hit.file.Size == st.Size() && hit.file.ModTime.Equal(st.ModTime())) {
@@ -128,13 +177,29 @@ func Read(path string) (File, error) {
 }
 
 func readAs(path string, ft *Format, st os.FileInfo) (File, error) {
-	tags, err := readTags(path)
-	if err != nil {
-		return File{}, err
+	readStart := globalFileCache.clock()
+	if f, ok := globalFileCache.get(path, st); ok {
+		return f, nil
 	}
-	props, err := readProperties(path)
-	if err != nil {
-		return File{}, err
+	var (
+		tags   map[string][]string
+		tagErr error
+		props  taglib.Properties
+		prErr  error
+		wg     sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		props, prErr = readProperties(path)
+	}()
+	tags, tagErr = readTags(path)
+	wg.Wait()
+	if tagErr != nil {
+		return File{}, tagErr
+	}
+	if prErr != nil {
+		return File{}, prErr
 	}
 	f := File{
 		Path: path, Format: ft, Size: st.Size(), ModTime: st.ModTime(), Tags: tags,
@@ -145,6 +210,9 @@ func readAs(path string, ft *Format, st os.FileInfo) (File, error) {
 	}
 	for _, im := range props.Images {
 		f.Pictures = append(f.Pictures, Picture{Type: im.Type, Description: im.Description, MIME: im.MIMEType})
+	}
+	if stAfter, err := os.Stat(path); err == nil {
+		globalFileCache.put(path, st, stAfter, readStart, f)
 	}
 	return f, nil
 }
