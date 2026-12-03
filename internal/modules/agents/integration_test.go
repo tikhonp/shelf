@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -762,18 +763,49 @@ func TestRealLibraryReadOnlyPrerequisiteSatisfiesDependency(t *testing.T) {
 	}
 }
 
+func needFFmpeg(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+}
+
+func waitChangeDone(t *testing.T, ctx context.Context, lib *library.Module, id int64) {
+	t.Helper()
+	until(t, func() bool {
+		st, e := lib.Port().Changes(ctx, []int64{id})
+		if e != nil {
+			return false
+		}
+		if st[id].State == "failed" {
+			t.Fatalf("change %d failed: %s", id, st[id].Error)
+		}
+		return st[id].State == "done"
+	})
+}
+
+func TestPartialCoverRemovalFLACMultiPictureAndQueuedUndo(t *testing.T) {
+	testPartialCoverRemovalMultiPictureAndQueuedUndo(t, "flac", "Front Cover")
+}
+
 func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
+	// Tag writes to non-FLAC formats hash audio through ffmpeg.
+	needFFmpeg(t)
+	testPartialCoverRemovalMultiPictureAndQueuedUndo(t, "m4a", "")
+}
+
+func testPartialCoverRemovalMultiPictureAndQueuedUndo(t *testing.T, ext, picType string) {
 	music := t.TempDir()
 	dir := filepath.Join(music, "source", "Album")
 	if e := os.MkdirAll(dir, 0755); e != nil {
 		t.Fatal(e)
 	}
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track.m4a"))
+	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track."+ext))
 	if e != nil {
 		t.Fatal(e)
 	}
-	t1 := filepath.Join(dir, "1.m4a")
-	t2 := filepath.Join(dir, "2.m4a")
+	t1 := filepath.Join(dir, "1."+ext)
+	t2 := filepath.Join(dir, "2."+ext)
 	if e = os.WriteFile(t1, fixture, 0644); e != nil {
 		t.Fatal(e)
 	}
@@ -799,12 +831,12 @@ func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
 		if e = taglib.WriteTags(f, map[string][]string{"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}}, 0); e != nil {
 			t.Fatal(e)
 		}
-		if e = taglib.WriteImageOptions(f, pic1, 0, "", "", "image/png"); e != nil {
+		if e = taglib.WriteImageOptions(f, pic1, 0, picType, "", "image/png"); e != nil {
 			t.Fatal(e)
 		}
 	}
-	// Track 1 has a second untyped picture that must survive retrying cover removal.
-	if e = taglib.WriteImageOptions(t1, pic2, 1, "", "", "image/png"); e != nil {
+	// Track 1 has a second front-matching picture that must survive retrying cover removal.
+	if e = taglib.WriteImageOptions(t1, pic2, 1, picType, "", "image/png"); e != nil {
 		t.Fatal(e)
 	}
 	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
@@ -843,11 +875,12 @@ func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
 		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
 		return e == nil && len(album.Tracks) == 2
 	})
+	track2Name := "2." + ext
 	var track2ID int64
 	base := make([]BaseTrack, len(album.Tracks))
 	for i, tr := range album.Tracks {
 		base[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
-		if filepath.Base(tr.Path) == "2.m4a" {
+		if filepath.Base(tr.Path) == track2Name {
 			track2ID = tr.ID
 		}
 	}
@@ -888,29 +921,26 @@ func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
 		} `json:"acceptance"`
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &first)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{first.Acceptance.Change})
-		return e == nil && st[first.Acceptance.Change].State == "done"
-	})
+	waitChangeDone(t, ctx, lib, first.Acceptance.Change)
 
-	// Simulate partial outcome: 1.m4a already lost pic1 (keeping pic2), while 2.m4a failed and still has pic1.
-	if e = taglib.WriteImageOptions(t2, pic1, 0, "", "", "image/png"); e != nil {
+	// Simulate partial outcome: track 1 already lost pic1 (keeping pic2), while track 2 failed and still has pic1.
+	if e = taglib.WriteImageOptions(t2, pic1, 0, picType, "", "image/png"); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='2.m4a: locked' WHERE id=?`, first.Acceptance.Change); e != nil {
+	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error=? WHERE id=?`, track2Name+": locked", first.Acceptance.Change); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path LIKE '%2.m4a'`, first.Acceptance.Change); e != nil {
+	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path LIKE ?`, first.Acceptance.Change, "%"+track2Name); e != nil {
 		t.Fatal(e)
 	}
 	if e = m.reconcile(ctx); e != nil {
 		t.Fatal(e)
 	}
 
-	// Retry preview must plan only 2.m4a and leave 1.m4a's second picture alone.
+	// Retry preview must plan only track 2 and leave track 1's second picture alone.
 	retryPv := preview(t, r, proposal.ID, []string{"cover"})
-	if len(retryPv.Files) != 1 || filepath.Base(retryPv.Files[0].Path) != "2.m4a" {
-		t.Fatalf("cover retry preview files = %+v, want only 2.m4a", retryPv.Files)
+	if len(retryPv.Files) != 1 || filepath.Base(retryPv.Files[0].Path) != track2Name {
+		t.Fatalf("cover retry preview files = %+v, want only %s", retryPv.Files, track2Name)
 	}
 	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"cover"}, "digest": retryPv.Digest, "request_id": "cover-2"}, false)
 	want(t, res, 202)
@@ -920,22 +950,19 @@ func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
 		} `json:"acceptance"`
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &second)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{second.Acceptance.Change})
-		return e == nil && st[second.Acceptance.Change].State == "done"
-	})
+	waitChangeDone(t, ctx, lib, second.Acceptance.Change)
 
-	// Verify 1.m4a kept pic2 and 2.m4a has no pictures left.
+	// Verify track 1 kept pic2 and track 2 has no pictures left.
 	gotPic1, e := taglib.ReadImageOptions(t1, 0)
 	if e != nil || !bytes.Equal(gotPic1, pic2) {
-		t.Fatalf("1.m4a remaining picture mismatch: err=%v len=%d", e, len(gotPic1))
+		t.Fatalf("1.%s remaining picture mismatch: err=%v len=%d", ext, e, len(gotPic1))
 	}
 	if props2, e := taglib.ReadProperties(t2); e != nil || len(props2.Images) != 0 {
-		t.Fatalf("2.m4a pictures after retry: %+v %v", props2.Images, e)
+		t.Fatalf("2.%s pictures after retry: %+v %v", ext, props2.Images, e)
 	}
 
-	// Even if the retry change were marked partial after 2.m4a landed, cover still matches
-	// (because 1.m4a's earlier cover deletion is recorded) and unblocks dependent genre.
+	// Even if the retry change were marked partial after track 2 landed, cover still matches
+	// (because track 1's earlier cover deletion is recorded) and unblocks dependent genre.
 	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='simulated' WHERE id=?`, second.Acceptance.Change); e != nil {
 		t.Fatal(e)
 	}
@@ -951,7 +978,7 @@ func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &detail)
 	if !detail.Live.Unchanged["cover"] {
-		t.Fatalf("live.op_unchanged[cover] = false with 1.m4a's second picture remaining, want true")
+		t.Fatalf("live.op_unchanged[cover] = false with 1.%s's second picture remaining, want true", ext)
 	}
 	// Dependent genre is allowed now, but a queued undo of second.Acceptance.Change blocks it.
 	depPv := preview(t, r, proposal.ID, []string{"genre"})

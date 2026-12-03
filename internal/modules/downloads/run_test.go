@@ -485,19 +485,20 @@ func TestCutOffTrackGoesBackToPending(t *testing.T) {
 	}
 }
 
-// amdl dies with its context, so the track it was on never reaches Done. The
-// fake's -slow albums stop the same way.
+// amdl dies with its context, so the track it was on never reaches Done.
 func TestCancelLeavesNoTrackRunning(t *testing.T) {
 	r := newRig(t)
 	reached := make(chan struct{})
-	r.src.Hook = func(_ context.Context, _ source.Ref, pos int) error {
-		if pos == 2 {
-			close(reached)
+	r.src.AfterStart = func(ctx context.Context, _ source.Ref, pos int) error {
+		if pos != 2 {
+			return nil
 		}
-		return nil
+		close(reached)
+		<-ctx.Done()
+		return ctx.Err()
 	}
 	r.start()
-	d := r.queue(QueueRequest{Ref: album("album-4-slow")})
+	d := r.queue(QueueRequest{Ref: album("album-1")})
 	<-reached
 	if err := r.svc.Cancel(bg, d.ID, "web"); err != nil {
 		t.Fatal(err)

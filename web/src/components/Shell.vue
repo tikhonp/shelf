@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useNow } from '../lib/clock'
 import { ago, clock } from '../lib/format'
@@ -79,6 +79,7 @@ onMounted(() => {
   events.connect()
   void Promise.allSettled([downloads.detect(), status.check(), bulk.check(), inbox.detect()])
 })
+onBeforeUnmount(() => events.disconnect())
 </script>
 
 <template>

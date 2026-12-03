@@ -75,6 +75,11 @@ func (s *Source) Download(ctx context.Context, req source.DownloadRequest, rep s
 			}
 		}
 		rep.Start(t.Position)
+		if s.AfterStart != nil {
+			if err := s.AfterStart(ctx, req.Ref, t.Position); err != nil {
+				return res, err
+			}
+		}
 		if strings.HasSuffix(req.Ref.ID, "-slow") {
 			select {
 			case <-ctx.Done():

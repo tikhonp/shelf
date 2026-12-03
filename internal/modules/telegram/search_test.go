@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tikhonp/shelf/internal/modules/downloads"
+	"github.com/tikhonp/shelf/internal/platform/testwait"
 	"github.com/tikhonp/shelf/internal/source"
 )
 
@@ -49,10 +50,11 @@ func TestTextSearch(t *testing.T) {
 	}
 }
 
-// searchOnly is a source that only searches: it fails, or answers late.
+// searchOnly is a source that only searches: it fails, or stays stuck until
+// wait is closed.
 type searchOnly struct {
 	id   string
-	late time.Duration
+	wait <-chan struct{}
 }
 
 func (s searchOnly) ID() string                           { return s.id }
@@ -61,17 +63,19 @@ func (s searchOnly) Health(context.Context) source.Health { return source.Health
 func (s searchOnly) SearchKinds() []source.Kind           { return []source.Kind{source.KindAlbum} }
 
 func (s searchOnly) Search(context.Context, source.Query) (source.Page, error) {
-	if s.late == 0 {
+	if s.wait == nil {
 		return source.Page{}, errors.New("source down")
 	}
 	// It ignores the context, as a stuck client would.
-	time.Sleep(s.late)
+	<-s.wait
 	return source.Page{Items: []source.Item{{Ref: source.Ref{Source: s.id, Kind: source.KindAlbum, ID: "late"}, Title: "Late Album"}}}, nil
 }
 
 func TestTextSearchSourceFails(t *testing.T) {
-	r := newRig(t, searchOnly{id: "broken"}, searchOnly{id: "slow", late: 300 * time.Millisecond})
-	r.m.b.searchWait = 100 * time.Millisecond
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	r := newRig(t, searchOnly{id: "broken"}, searchOnly{id: "slow", wait: release})
+	r.m.b.searchWait = testwait.For(500 * time.Millisecond)
 	r.say("low tide")
 	got := r.lastSent().buttons()
 	if len(got) != 2 || !strings.HasSuffix(got[0], "=q:fake:album:album-1") || !strings.HasSuffix(got[1], "=q:other:album:album-1") {
@@ -80,6 +84,7 @@ func TestTextSearchSourceFails(t *testing.T) {
 
 	// When no source answers in time, the answer says search is down.
 	r.src.Off, r.other.Off = true, true
+	r.m.b.searchWait = testwait.For(50 * time.Millisecond)
 	r.say("low tide")
 	if got := r.lastSent(); got.text != textSearchDown {
 		t.Fatalf("answered %q", got.text)

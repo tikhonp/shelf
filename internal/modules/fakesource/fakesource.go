@@ -42,6 +42,10 @@ type Source struct {
 	// to hold a download at a track or to see its context end. An error
 	// fails the download.
 	Hook func(ctx context.Context, ref source.Ref, position int) error
+	// AfterStart, when set, runs right after a track is marked running. An
+	// error stops the download without reporting Done for that track, as a
+	// subprocess killed on cancel does.
+	AfterStart func(ctx context.Context, ref source.Ref, position int) error
 	// Fail, when set, is what Search and Item answer.
 	Fail error
 

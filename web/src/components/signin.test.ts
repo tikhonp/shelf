@@ -10,6 +10,9 @@ const wrapper = (state: Wrapper['state'], over: Partial<Wrapper> = {}): Wrapper 
 
 let pinia: ReturnType<typeof createPinia>
 beforeEach(() => {
+  // Freeze Date and timers (keeping setImmediate real for flushPromises) so
+  // SignIn's 1s countdown and poll intervals cannot drift under CI load.
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
   pinia = createPinia()
   setActivePinia(pinia)
 })
@@ -64,7 +67,6 @@ test('the dialog moves from credentials to code to done', async () => {
 })
 
 test('the countdown running out shows the timeout', async () => {
-  vi.useFakeTimers()
   const waiting = wrapper('awaiting_code', { code_deadline: new Date(Date.now() + 2000).toISOString() })
   stubApi({ '/api/applemusic/wrapper': waiting })
   useStatus().wrapper = waiting
