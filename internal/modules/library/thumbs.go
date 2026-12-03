@@ -377,7 +377,7 @@ func (tc *thumbCache) writeDisk(key string, blob thumbBlob) {
 	if tc.dir == "" || (tc.maxBytes > 0 && int64(len(blob.data)) > tc.maxBytes) {
 		return
 	}
-	ext := ".jpg"
+	var ext string
 	switch blob.mime {
 	case "image/jpeg":
 		ext = ".jpg"

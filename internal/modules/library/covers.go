@@ -689,7 +689,7 @@ func (m *Module) getCover(c *echo.Context) error {
 	inm := strings.Join(c.Request().Header.Values("If-None-Match"), ",")
 	wildcard := etagHasWildcard(inm)
 	etag := coverETag(id, bucket)
-	if !(bucket > 0 && wildcard) && web.ETagMatches(inm, etag) {
+	if (bucket <= 0 || !wildcard) && web.ETagMatches(inm, etag) {
 		h := c.Response().Header()
 		h.Set("Cache-Control", "private, max-age=31536000, immutable")
 		h.Set("ETag", etag)
@@ -842,7 +842,7 @@ func (m *Module) albumCover(c *echo.Context) error {
 		contentHash := hashOf(raw)
 		etag := coverETag(contentHash[:16], bucket)
 		h := c.Response().Header()
-		if !(bucket > 0 && wildcard) && web.ETagMatches(inm, etag) {
+		if (bucket <= 0 || !wildcard) && web.ETagMatches(inm, etag) {
 			h.Set("Cache-Control", "private, no-cache")
 			h.Set("ETag", etag)
 			return c.NoContent(http.StatusNotModified)
