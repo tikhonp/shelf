@@ -2,7 +2,6 @@ import type { LibraryChange } from '../api/types'
 import { longDate } from './format'
 import { runNote } from './history'
 
-// A note says what a name means to Navidrome. Names with nothing worth saying have none.
 const fields: Record<string, string> = {
   title: 'The name of this track. It belongs to one track, so select a track to change it.',
   artist: 'The name shown for this track. While Artists is set, Navidrome links the artists from Artists and only shows this.',
@@ -19,7 +18,6 @@ const fields: Record<string, string> = {
   compilation: 'On for every track of a Various Artists album.',
   releasetype: 'First the primary type, then any secondary types, one per value. Navidrome splits a single value on commas.',
 }
-
 const issues: Record<string, string> = {
   missing_tag: 'Without it Navidrome shows a placeholder or the file name.',
   split_album: 'Navidrome groups by tags, so tracks that differ in Album or Album Artist show as two albums.',
@@ -33,8 +31,6 @@ const issues: Record<string, string> = {
   no_cover: 'Navidrome shows the folder cover first, then embedded art.',
   bad_cover: "ffmpeg can't decode it. Repair stages a cover and writes nothing.",
 }
-
-// A run takes each album alone, with no suggestions, so a note says what it does there.
 const fixes: Record<string, string> = {
   no_releasedate: 'Writes RELEASEDATE so the year Navidrome shows stays the same.',
   values_differ: 'Gives every track the value most of them hold. A tie stays as it is.',
@@ -47,8 +43,6 @@ export const fieldNote = (field: string) => fields[field] ?? ''
 export const issueNote = (kind: string) => issues[kind] ?? ''
 export const fixNote = (fix: string) => fixes[fix] ?? ''
 export const scopeNote = 'What an edit reaches. Select a track to edit that track alone.'
-
-// Notes on the Inbox's names and keys. The Accept and Ask for changes notes say what the page used to show at rest.
 export const inboxNotes = {
   memory: 'What agents keep between runs: your rules, the preferences they inferred and their notes. Every connection shares it.',
   confidence: "The agent's own rating, from 0 to 100. Shelf doesn't check it or mix it with other suggestions.",
@@ -65,24 +59,13 @@ export const inboxNotes = {
   declineAll: 'Declines every pending field. Shelf writes nothing, and the agent reads your reason.',
   accept: 'Writes the fields that are on as one change, which History can undo. If the preview changed since you opened it, Shelf shows the new one and asks again.',
 }
-
-// reviewNote is the phone's note for a proposal, opened from the ? cap.
-export function reviewNote(confidence: number | null | undefined, cabled: boolean): string {
-  return [
-    'Accept writes the fields that are on, and History can undo it. Decline declines the ones that are off.',
-    cabled ? 'The red cable joins fields that switch on and off together.' : '',
-    'Press a field to edit its value.',
-    confidence != null ? `${confidence}% is the agent's own confidence.` : '',
-  ].filter(Boolean).join(' ')
-}
-
-// historyNote is the phone's note for an album's History, which has no hover
-// notes. It says what the keys do and gives the open change's full date.
-export function historyNote(open?: LibraryChange): string {
-  return [
-    'Each row is a change to this album, newest first. Open one to see its tags before and after, and its key above the tab bar.',
-    'Undo puts the tags back and Redo writes them again. A field changed since then stays as it is.',
-    open?.run ? runNote(open) : '',
-    open ? `This change started ${longDate(open.created_at)}.` : '',
-  ].filter(Boolean).join(' ')
-}
+export const reviewNote = (confidence: number | null | undefined, cabled: boolean) => [
+  'Accept writes the fields that are on, and History can undo it. Decline declines the ones that are off.',
+  cabled ? 'The red cable joins fields that switch on and off together.' : '', 'Press a field to edit its value.',
+  confidence != null ? `${confidence}% is the agent's own confidence.` : '',
+].filter(Boolean).join(' ')
+export const historyNote = (open?: LibraryChange) => [
+  'Each row is a change to this album, newest first. Open one to see its tags before and after, and its key above the tab bar.',
+  'Undo puts the tags back and Redo writes them again. A field changed since then stays as it is.',
+  open?.run ? runNote(open) : '', open ? `This change started ${longDate(open.created_at)}.` : '',
+].filter(Boolean).join(' ')

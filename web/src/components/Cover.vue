@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { coverUrl } from '../lib/covers'
-import { vVars } from '../lib/vars'
+import { vVars } from '../lib/async'
 
 const props = defineProps<{ url?: string; size: number; round?: boolean; big?: boolean }>()
 const failed = ref(false)

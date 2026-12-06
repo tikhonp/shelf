@@ -409,3 +409,38 @@ test('Sign in again has a Passkey slide under Sign in, and a canceled passkey tu
   expect(sw.attributes('aria-checked')).toBe('false')
   w.unmount()
 })
+
+test('an underlying modal yields Tab and Escape to the native reauthentication dialog', async () => {
+  stubApi({
+    '/api/auth': alice,
+    '/api/library/albums': { albums: [], total: 0, limit: 100, offset: 0 },
+    '/api/library/filters': { albums: 0, issues: 0, no_mbid: 0, kinds: [], folders: [], sources: [], types: [] },
+    '/api/library/index': { indexing: false, ready: true, albums: 0, tracks: 0, read: 0, error: '' },
+    ...appRoutes,
+  })
+  const w = await mountApp(false, '/library')
+  await w.find('button[aria-label="Help"]').trigger('click')
+  await flushPromises()
+  expect(w.find('[aria-labelledby="dk-t"]').exists()).toBe(true)
+
+  useAuth().expired()
+  await flushPromises()
+  const dialog = w.find('dialog').element as HTMLDialogElement
+  dialog.setAttribute('open', '')
+  const passInput = w.find('dialog input[name="password"]').element as HTMLInputElement
+  passInput.focus()
+
+  const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+  document.dispatchEvent(tab)
+  expect(tab.defaultPrevented).toBe(false)
+
+  const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+  document.dispatchEvent(shiftTab)
+  expect(shiftTab.defaultPrevented).toBe(false)
+
+  const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+  document.dispatchEvent(esc)
+  await flushPromises()
+  expect(w.find('[aria-labelledby="dk-t"]').exists()).toBe(true)
+  w.unmount()
+})

@@ -6,166 +6,63 @@ import { useDownloads } from './downloads'
 import { useLibrary } from './library'
 import { useSources } from './sources'
 
-// The parts beside the sources that the Status page and the shell show.
 export const useStatus = defineStore('status', () => {
-  const scan = ref<ScanState | null>(null)
-  const telegram = ref<Telegram | null>(null)
-  const musicbrainz = ref<MusicBrainzState | null>(null)
-  const wrapper = ref<Wrapper | null>(null)
-  // wrapperAnswers is false while the wrapper's container doesn't answer.
-  const wrapperAnswers = ref(true)
-  const checkedAt = ref(0)
+  const scan = ref<ScanState | null>(null), telegram = ref<Telegram | null>(null)
+  const musicbrainz = ref<MusicBrainzState | null>(null), wrapper = ref<Wrapper | null>(null)
+  const wrapperAnswers = ref(true), checkedAt = ref(0)
   let checkSeq = 0
-  let telegramSeq = 0
-  let wrapperSeq = 0
+  const partSeq: Record<string, number> = {}
 
   function clearDownloadParts() {
-    telegramSeq++
-    wrapperSeq++
-    useSources().clear()
-    telegram.value = null
-    wrapper.value = null
-    wrapperAnswers.value = true
+    for (const k of Object.keys(partSeq)) partSeq[k] = (partSeq[k] ?? 0) + 1
+    useSources().clear(); telegram.value = null; wrapper.value = null; wrapperAnswers.value = true
   }
-
-  async function loadScan() {
-    scan.value = await get<ScanState>('/api/library/scan')
+  async function guarded<T>(path: string, onOk: (v: T) => void, onErr: (err: unknown) => void) {
+    const seq = (partSeq[path] = (partSeq[path] ?? 0) + 1), dl = useDownloads(), gen = dl.loadGeneration()
+    const stale = () => seq !== partSeq[path] || dl.loadGeneration() !== gen || dl.enabled === false
+    try { const next = await get<T>(path); if (!stale()) onOk(next) } catch (err) { if (!stale()) onErr(err) }
   }
+  const loadTelegram = () => guarded<Telegram>('/api/telegram', (v) => { telegram.value = v }, (err) => { if (err instanceof ApiError && err.status === 404) telegram.value = null; else throw err })
+  const loadWrapper = () => guarded<Wrapper>('/api/applemusic/wrapper', (v) => { wrapper.value = v; wrapperAnswers.value = true }, (err) => { wrapper.value = null; wrapperAnswers.value = !(err instanceof ApiError && err.status === 503) })
 
-  async function loadTelegram() {
-    const seq = ++telegramSeq
-    const downloads = useDownloads()
-    const gen = downloads.loadGeneration()
-    try {
-      const next = await get<Telegram>('/api/telegram')
-      if (seq !== telegramSeq || downloads.loadGeneration() !== gen || downloads.enabled === false) return
-      telegram.value = next
-    } catch (err) {
-      if (seq !== telegramSeq || downloads.loadGeneration() !== gen || downloads.enabled === false) return
-      if (err instanceof ApiError && err.status === 404) {
-        telegram.value = null
-        return
-      }
-      throw err
-    }
-  }
-
-  async function loadMusicBrainz() {
-    musicbrainz.value = await get<MusicBrainzState>('/api/library/musicbrainz')
-  }
-
-  async function loadWrapper() {
-    const seq = ++wrapperSeq
-    const downloads = useDownloads()
-    const gen = downloads.loadGeneration()
-    try {
-      const next = await get<Wrapper>('/api/applemusic/wrapper')
-      if (seq !== wrapperSeq || downloads.loadGeneration() !== gen || downloads.enabled === false) return
-      wrapper.value = next
-      wrapperAnswers.value = true
-    } catch (err) {
-      if (seq !== wrapperSeq || downloads.loadGeneration() !== gen || downloads.enabled === false) return
-      wrapper.value = null
-      wrapperAnswers.value = !(err instanceof ApiError && err.status === 503)
-    }
-  }
-
-  // check reloads every part. A part that fails keeps what it showed.
-  // Probe MusicBrainz only when requested, such as on the Status page, so
-  // network latency never slows down Library or Inbox.
   async function check(opts?: { retryDetect?: boolean; musicbrainz?: boolean }) {
-    const seq = ++checkSeq
-    const sources = useSources()
-    const downloads = useDownloads()
-    const baseTasks: Promise<unknown>[] = [loadScan(), useLibrary().loadIndex()]
-    if (opts?.musicbrainz) baseTasks.push(loadMusicBrainz())
+    const seq = ++checkSeq, sources = useSources(), dl = useDownloads()
+    const baseTasks: Promise<unknown>[] = [get<ScanState>('/api/library/scan').then((v) => { scan.value = v }), useLibrary().loadIndex()]
+    if (opts?.musicbrainz) baseTasks.push(get<MusicBrainzState>('/api/library/musicbrainz').then((v) => { musicbrainz.value = v }))
     const base = Promise.allSettled(baseTasks)
-    const retryDetect = opts?.retryDetect ?? true
-    if (downloads.enabled === null || (retryDetect && downloads.detectError)) {
-      await downloads.detect()
-    }
-    if (seq !== checkSeq) {
-      await base
-      return
-    }
-    if (downloads.enabled === false) {
-      clearDownloadParts()
-    } else if (downloads.enabled === true) {
-      const gen = downloads.loadGeneration()
-      let downloadsOff = false
-      await sources.load().catch((err) => {
-        if (err instanceof ApiError && err.status === 404) {
-          downloadsOff = true
-          if (seq === checkSeq && downloads.markDisabled(gen)) {
-            clearDownloadParts()
-          }
-        }
-      })
-      if (!downloadsOff && seq === checkSeq && downloads.loadGeneration() === gen) {
+    if (dl.enabled === null || ((opts?.retryDetect ?? true) && dl.detectError)) await dl.detect()
+    if (seq !== checkSeq) { await base; return }
+    if (dl.enabled === false) clearDownloadParts()
+    else if (dl.enabled === true) {
+      const gen = dl.loadGeneration(); let off = false
+      await sources.load().catch((err) => { if (err instanceof ApiError && err.status === 404) { off = true; if (seq === checkSeq && dl.markDisabled(gen)) clearDownloadParts() } })
+      if (!off && seq === checkSeq && dl.loadGeneration() === gen) {
         const extra: Promise<unknown>[] = [loadTelegram()]
         if (sources.byId('applemusic')?.enabled) extra.push(loadWrapper())
         await Promise.allSettled(extra)
       }
     }
-    await base
-    if (seq === checkSeq) checkedAt.value = Date.now()
+    await base; if (seq === checkSeq) checkedAt.value = Date.now()
   }
 
-  function applyScan(e: ScanEvent) {
-    if (scan.value) scan.value = { ...scan.value, ...e }
-  }
-
-  function applyWrapper(w: Wrapper | null | undefined) {
-    if (w) wrapper.value = w
-  }
-
-  async function startScan() {
-    await post('/api/library/scan')
-    if (scan.value) scan.value = { ...scan.value, scanning: true }
-  }
-
+  const applyScan = (e: ScanEvent) => { if (scan.value) scan.value = { ...scan.value, ...e } }
+  const applyWrapper = (w: Wrapper | null | undefined) => { if (w) wrapper.value = w }
+  const startScan = async () => { await post('/api/library/scan'); if (scan.value) scan.value = { ...scan.value, scanning: true } }
   const login = (username: string, password: string) => post<Wrapper>('/api/applemusic/wrapper/login', { username, password })
   const sendCode = (code: string) => post<Wrapper>('/api/applemusic/wrapper/code', { code })
   const restart = () => post<Wrapper>('/api/applemusic/wrapper/restart')
   const wrapperLog = (after: number) => get<{ lines: WrapperLogLine[] }>(`/api/applemusic/wrapper/log?after=${after}`)
-
-  const scanFails = computed(() => !!scan.value?.enabled && !scan.value.ok)
-  const telegramFails = computed(() => !!telegram.value?.enabled && !telegram.value.connected)
-
-  // attention names what the Status tab's lamp is lit for, and nothing when all works.
   const attention = computed(() => {
     const out: string[] = []
     if (useDownloads().enabled) {
-      const sources = useSources()
-      out.push(...sources.failing.map((s) => s.health.message || `${s.name} doesn't work`))
-      if (sources.noneReady && out.length === 0) out.push('No source is ready')
-      if (telegramFails.value) out.push("The Telegram bot isn't connected")
+      const s = useSources()
+      out.push(...s.failing.map((x) => x.health.message || `${x.name} doesn't work`))
+      if (s.noneReady && !out.length) out.push('No source is ready')
+      if (telegram.value?.enabled && !telegram.value.connected) out.push("The Telegram bot isn't connected")
     }
-    if (scanFails.value) out.push("Navidrome doesn't answer")
+    if (scan.value?.enabled && !scan.value.ok) out.push("Navidrome doesn't answer")
     return out
   })
 
-  return {
-    scan,
-    telegram,
-    musicbrainz,
-    wrapper,
-    wrapperAnswers,
-    checkedAt,
-    loadScan,
-    loadTelegram,
-    loadMusicBrainz,
-    loadWrapper,
-    check,
-    applyScan,
-    applyWrapper,
-    startScan,
-    login,
-    sendCode,
-    restart,
-    wrapperLog,
-    scanFails,
-    telegramFails,
-    attention,
-  }
+  return { scan, telegram, musicbrainz, wrapper, wrapperAnswers, checkedAt, loadWrapper, check, applyScan, applyWrapper, startScan, login, sendCode, restart, wrapperLog, attention }
 })

@@ -1,351 +1,177 @@
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
-import { ApiError, errorText, get, post } from '../api/client'
-import type { LibraryAlbumDetail, LibraryChange, LibraryTrack, SaveRefusal, SaveWarning, Suggestion, Suggestions } from '../api/types'
+import { errorText, get, post } from '../api/client'
+import type { LibraryAlbumDetail, LibraryChange, LibraryTrack, SaveWarning, Suggestion, Suggestions } from '../api/types'
+import { refusalOf, sameList } from '../lib/async'
+import { ended } from '../lib/bulk'
 import { albumCoverUrl } from '../lib/covers'
-import { useInbox } from './inbox'
 import { proposalSuggestions, withProposals } from '../lib/proposal-suggestions'
+import { accept, addValue, changes, fix, keyTarget, revert, saveBody, stageEdit, type CoverEdit, type Stage, type Staged, type Target } from '../lib/tags'
+import { useInbox } from './inbox'
 import { useLibrary } from './library'
-import { accept, addValue, changes, fix, keyTarget, revert, saveBody, stageEdit, type CoverEdit, type Stage, type Target } from '../lib/tags'
 
-// StagedCover is a cover edit waiting for Save, with what the editor previews.
-export interface StagedCover extends CoverEdit {
-  preview?: string
+export interface StagedCover extends CoverEdit { preview?: string }
+export interface Outcome { ok: boolean; deleting?: boolean; reason: string; message: string; changes: number; tracks: number; cover: boolean; target?: Target }
+interface Held { stage: Stage; cover: StagedCover | null }
+interface PendingSave { albumId: number; coverOnly: boolean; stage: Stage; cover: StagedCover | null; sent: { changes: number; tracks: number } }
+
+function cloneStage(stage: Stage): Stage {
+  const out: Stage = {}
+  for (const [id, fields] of Object.entries(stage)) out[Number(id)] = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, { values: [...v.values], ...(v.anchor ? { anchor: v.anchor } : {}) }]))
+  return out
 }
-
-// Outcome is how the last Save ended, for the states under the editor.
-export interface Outcome {
-  ok: boolean
-  // deleting says the outcome is a Delete's, not a Save's.
-  deleting?: boolean
-  reason: string
-  message: string
-  // changes and tracks say what a Save held, as the Save bar counted it.
-  changes: number
-  tracks: number
-  cover: boolean
-  // target is the edit a file refused, so its row shows the message too.
-  target?: Target
+function reconcileStage(current: Stage, submitted: Stage): Stage {
+  const out: Stage = {}
+  for (const [id, fields] of Object.entries(current)) {
+    const sub = submitted[Number(id)] ?? {}, kept: Record<Target, Staged> = {}
+    for (const [k, v] of Object.entries(fields)) if (!sub[k] || !sameList(v.values, sub[k]!.values) || (v.anchor ?? '') !== (sub[k]!.anchor ?? '')) kept[k] = v
+    if (Object.keys(kept).length) out[Number(id)] = kept
+  }
+  return out
 }
+const sameCover = (a: StagedCover | null, b: StagedCover | null) => a === b || (!!a && !!b && a.upload === b.upload && !!a.delete === !!b.delete)
 
-interface Held {
-  stage: Stage
-  cover: StagedCover | null
-}
-
-const terminal = (c: LibraryChange) => c.state === 'done' || c.state === 'partial' || c.state === 'failed'
-
-// The opened album, its staged edits and its Save.
 export const useEditor = defineStore('editor', () => {
-  const album = ref<LibraryAlbumDetail | null>(null)
-  const loading = ref(false)
-  const error = ref('')
-  const trackId = ref<number | null>(null)
-  // cursor is the field the keyboard acts on, and noteOn the field showing its note.
-  const cursor = ref<Target | null>(null)
-  const noteOn = ref<Target | null>(null)
-  const localSuggestions = ref<Suggestions | null>(null)
+  const album = ref<LibraryAlbumDetail | null>(null), loading = ref(false), error = ref(''), suggestError = ref('')
+  const trackId = ref<number | null>(null), cursor = ref<Target | null>(null), noteOn = ref<Target | null>(null)
+  const localSuggestions = ref<Suggestions | null>(null), held = ref<Record<number, Held>>({})
+  const saving = ref<LibraryChange | null>(null), deleting = ref<LibraryChange | null>(null), gone = ref<number | null>(null), outcome = ref<Outcome | null>(null)
+  const asks = ref<SaveWarning[] | null>(null), askKey = ref('Save anyway'), coverRev = ref(0)
+  let pending: ((confirm: string[]) => Promise<void>) | null = null, moved: { change: number; album: number } | null = null
+  let pendingSave: PendingSave | null = null, pendingRevSync: { albumId: number; changeId: number } | null = null
+  let opening: AbortController | null = null, suggestingFor: AbortController | null = null
+
   const inbox = useInbox()
   const suggestions = computed(() => withProposals(localSuggestions.value, inbox.enabled && album.value ? proposalSuggestions(inbox.byAlbum[album.value.id] ?? [], album.value.tracks) : []))
-  watch([() => album.value?.id, () => inbox.enabled], ([id, on]) => { if (id && on) void inbox.loadAlbum(id) }, { immediate: true })
-  const suggesting = ref(false)
-  const suggestError = ref('')
-  // held keeps staged edits per album, so opening another album loses none.
-  const held = ref<Record<number, Held>>({})
-  const saving = ref<LibraryChange | null>(null)
-  const deleting = ref<LibraryChange | null>(null)
-  // gone is an album a Delete removed, and the page leaves it.
-  const gone = ref<number | null>(null)
-  const outcome = ref<Outcome | null>(null)
-  const asks = ref<SaveWarning[] | null>(null)
-  // askKey is the dialog's confirm key, because an undo or redo uses the dialog too.
-  const askKey = ref('Save anyway')
-  // coverRev changes the cover's address, so a new cover shows at once.
-  const coverRev = ref(0)
-  let pending: ((confirm: string[]) => Promise<void>) | null = null
-  let coverOnly = false
-  let sent = { changes: 0, tracks: 0 }
-  // moved is a finished change whose album may get a new ID when the walk ends.
-  let moved: { change: number; album: number } | null = null
-  let opening: AbortController | null = null
-  let suggestingFor: AbortController | null = null
+  watch([() => album.value?.id, () => inbox.enabled], ([id, on]) => { if (id && on) void inbox.loadAlbum(id); else if (!id) inbox.clearAlbum() }, { immediate: true })
 
   const here = computed<Held>(() => (album.value && held.value[album.value.id]) || { stage: {}, cover: null })
-  const stage = computed(() => here.value.stage)
-  const cover = computed(() => here.value.cover)
-
-  function hold(next: Partial<Held>) {
-    if (album.value) held.value = { ...held.value, [album.value.id]: { ...here.value, ...next } }
-  }
-
-  const tracks = computed(() => album.value?.tracks ?? [])
-  const readable = computed(() => tracks.value.filter((t) => !t.error))
+  const stage = computed(() => here.value.stage), cover = computed(() => here.value.cover)
+  const holdFor = (albumId: number, next: Partial<Held>) => { held.value = { ...held.value, [albumId]: { ...(held.value[albumId] ?? { stage: {}, cover: null }), ...next } } }
+  const hold = (next: Partial<Held>) => { if (album.value) holdFor(album.value.id, next) }
+  const tracks = computed(() => album.value?.tracks ?? []), readable = computed(() => tracks.value.filter((t) => !t.error))
   const selected = computed(() => tracks.value.find((t) => t.id === trackId.value) ?? null)
-  // scope is the tracks an edit reaches.
   const scope = computed<LibraryTrack[]>(() => (selected.value ? [selected.value] : readable.value))
   const staged = computed(() => changes(stage.value) + (cover.value ? 1 : 0))
-  // kept counts the staged edits of every album. The Sign in again dialog shows it.
   const kept = computed(() => Object.values(held.value).reduce((n, h) => n + changes(h.stage) + (h.cover ? 1 : 0), 0))
   const coverUrl = computed(() => (album.value ? albumCoverUrl(album.value.id, album.value.cover_v, coverRev.value) : ''))
 
-  async function read(id: number, signal?: AbortSignal) {
-    return get<LibraryAlbumDetail>(`/api/library/albums/${id}`, signal)
-  }
+  const read = (id: number, signal?: AbortSignal) => get<LibraryAlbumDetail>(`/api/library/albums/${id}`, signal)
+  const clearOpen = () => { album.value = null; trackId.value = null; localSuggestions.value = null; outcome.value = null; asks.value = null; error.value = '' }
 
   async function open(id: number) {
     if (album.value?.id === id) return
-    opening?.abort()
-    const mine = new AbortController()
-    opening = mine
-    album.value = null
-    trackId.value = null
-    localSuggestions.value = null
-    outcome.value = null
-    asks.value = null
-    loading.value = true
-    error.value = ''
-    try {
-      album.value = await read(id, mine.signal)
-      void loadSuggestions()
-    } catch (err) {
-      if (!mine.signal.aborted) error.value = errorText(err)
-    } finally {
-      if (opening === mine) loading.value = false
-    }
+    opening?.abort(); const mine = (opening = new AbortController()); clearOpen(); loading.value = true
+    try { album.value = await read(id, mine.signal); if (pendingRevSync?.albumId === id) pendingRevSync = null; void loadSuggestions() } catch (err) { if (!mine.signal.aborted) error.value = errorText(err) } finally { if (opening === mine) loading.value = false }
   }
-
-  function close() {
-    opening?.abort()
-    suggestingFor?.abort()
-    album.value = null
-    trackId.value = null
-    localSuggestions.value = null
-    outcome.value = null
-    asks.value = null
-    error.value = ''
-  }
-
-  // reload reads the files again and keeps what is staged.
-  async function reload(keepOutcome = false) {
-    if (!album.value) return
-    album.value = await read(album.value.id)
-    if (!keepOutcome) outcome.value = null
-  }
-
+  const close = () => { opening?.abort(); suggestingFor?.abort(); clearOpen() }
+  async function reload(keepOutcome = false) { if (album.value) { const id = album.value.id; album.value = await read(id); if (pendingRevSync?.albumId === id) pendingRevSync = null; if (!keepOutcome) outcome.value = null } }
   async function loadSuggestions(anchor?: string) {
     if (!album.value) return
-    suggestingFor?.abort()
-    const mine = new AbortController()
-    suggestingFor = mine
-    suggesting.value = true
-    suggestError.value = ''
-    const q = anchor ? `?anchor=${encodeURIComponent(anchor)}` : ''
-    try {
-      localSuggestions.value = await get<Suggestions>(`/api/library/albums/${album.value.id}/suggestions${q}`, mine.signal)
-    } catch (err) {
-      if (!mine.signal.aborted) suggestError.value = errorText(err)
-    } finally {
-      if (suggestingFor === mine) suggesting.value = false
-    }
+    suggestingFor?.abort(); const mine = (suggestingFor = new AbortController()); suggestError.value = ''
+    try { localSuggestions.value = await get<Suggestions>(`/api/library/albums/${album.value.id}/suggestions${anchor ? `?anchor=${encodeURIComponent(anchor)}` : ''}`, mine.signal) }
+    catch (err) { if (!mine.signal.aborted) suggestError.value = errorText(err) }
   }
 
-  // A fingerprint job has news of an album, which matters only while it's open.
-  function suggestionsChanged(id: number) {
-    if (album.value?.id === id) void loadSuggestions()
-  }
-
+  const suggestionsChanged = (id: number) => { if (album.value?.id === id) void loadSuggestions() }
   const edit = (target: Target, values: string[]) => hold({ stage: stageEdit(stage.value, scope.value, target, values) })
   const drop = (target: Target) => hold({ stage: revert(stage.value, scope.value, target) })
   const add = (target: Target, value: string) => hold({ stage: addValue(stage.value, scope.value, target, value) })
   const take = (s: Suggestion, multi: boolean) => hold({ stage: accept(stage.value, readable.value, scope.value, s, multi) })
-  // refusedOn is the message of a Save a file refused because of this row's edit.
   const refusedOn = (target: Target) => (outcome.value && !outcome.value.ok && outcome.value.target === target ? outcome.value.message : '')
-  const stageCover = (c: StagedCover | null) => hold({ cover: c })
-  const discard = () => hold({ stage: {}, cover: null })
-
-  function fixable(issue: { kind: string; fields?: string[] }) {
-    return fix(issue, readable.value, suggestions.value, stage.value) !== null
-  }
-
-  function applyFix(issue: { kind: string; fields?: string[] }) {
-    const next = fix(issue, readable.value, suggestions.value, stage.value)
-    if (next) hold({ stage: next })
-  }
-
-  async function send(body: ReturnType<typeof saveBody>, again: (confirm: string[]) => Promise<void>) {
-    if (!album.value) return
-    outcome.value = null
-    sent = { changes: changes(stage.value), tracks: body.tracks.length }
-    try {
-      saving.value = await post<LibraryChange>(`/api/library/albums/${album.value.id}/save`, body)
-      asks.value = null
-      pending = null
-    } catch (err) {
-      const refusal = err instanceof ApiError ? (err.body as SaveRefusal | undefined) : undefined
-      if (refusal?.reason === 'confirm') {
-        ask(refusal.confirm ?? [], again)
-        return
-      }
-      asks.value = null
-      const target = refusal?.field ?? (refusal?.key ? keyTarget(refusal.key) : undefined)
-      outcome.value = { ...failure(refusal?.reason ?? 'error', errorText(err)), ...(target ? { target } : {}) }
-    }
-  }
-
-  async function save(confirm: string[] = []) {
-    coverOnly = false
-    const c = cover.value
-    const coverEdit = c ? { ...(c.upload ? { upload: c.upload } : {}), ...(c.delete ? { delete: true } : {}) } : undefined
-    await send(saveBody(readable.value, stage.value, confirm, coverEdit), save)
-  }
-
-  // saveCoverAlone writes a cover at once as its own undo step, and staged edits
-  // keep waiting.
-  async function saveCoverAlone(upload: string, confirm: string[] = []) {
-    coverOnly = true
-    await send(saveBody(readable.value, {}, confirm, { upload }), (c) => saveCoverAlone(upload, c))
-  }
-
+  const stageCover = (c: StagedCover | null) => hold({ cover: c }), discard = () => hold({ stage: {}, cover: null })
+  const fixable = (issue: { kind: string; fields?: string[] }) => fix(issue, readable.value, suggestions.value, stage.value) !== null
+  const applyFix = (issue: { kind: string; fields?: string[] }) => { const n = fix(issue, readable.value, suggestions.value, stage.value); if (n) hold({ stage: n }) }
   const failure = (reason: string, message: string, del = false): Outcome => ({ ok: false, deleting: del, reason, message, changes: 0, tracks: 0, cover: false })
 
-  // remove deletes the album's release folder, once the owner confirms.
-  async function remove(confirm: string[] = []) {
-    if (!album.value) return
-    outcome.value = null
+  const ask = (warnings: SaveWarning[], again: (c: string[]) => Promise<void>, key = 'Save anyway') => { asks.value = warnings; askKey.value = key; pending = again }
+  const confirmAsks = () => pending?.(asks.value?.map((w) => w.kind) ?? []), cancelAsks = () => { asks.value = null; pending = null }
+
+  async function syncCoverRevisions(albumId: number, changeId: number): Promise<boolean> {
     try {
-      deleting.value = await post<LibraryChange>(`/api/library/albums/${album.value.id}/delete`, { confirm })
-      asks.value = null
-      pending = null
-    } catch (err) {
-      const refusal = err instanceof ApiError ? (err.body as SaveRefusal | undefined) : undefined
-      if (refusal?.reason === 'confirm') {
-        ask(refusal.confirm ?? [], remove, 'Delete')
-        return
+      const full = await get<LibraryChange>(`/api/library/changes/${changeId}`)
+      if (album.value?.id === albumId) {
+        const next = new Map((full.files ?? []).filter((f) => f.kind === 'audio' && f.written).map((f) => [f.track_id, f.revision]))
+        album.value = { ...album.value, cover_v: '', tracks: album.value.tracks.map((t) => ({ ...t, revision: next.get(t.id) ?? t.revision })) }
       }
-      asks.value = null
-      outcome.value = failure(refusal?.reason ?? 'error', errorText(err), true)
+      if (pendingRevSync?.changeId === changeId) pendingRevSync = null; return true
+    } catch { pendingRevSync = { albumId, changeId }; return false }
+  }
+  async function submit(path: string, body: unknown, again: (c: string[]) => Promise<void>, del = false, job?: PendingSave) {
+    if (!album.value) return; outcome.value = null
+    try { const ch = await post<LibraryChange>(`/api/library/albums/${album.value.id}/${path}`, body); if (del) deleting.value = ch; else { saving.value = ch; pendingSave = job ?? null }; cancelAsks() }
+    catch (err) {
+      const refusal = refusalOf(err)
+      if (refusal?.reason === 'confirm') { ask(refusal.confirm ?? [], again, del ? 'Delete' : 'Save anyway'); return }
+      asks.value = null; const target = !del ? (refusal?.field ?? (refusal?.key ? keyTarget(refusal.key) : undefined)) : undefined
+      outcome.value = { ...failure(refusal?.reason ?? 'error', errorText(err), del), ...(target ? { target } : {}) }
     }
   }
-
-  function settleDelete(c: LibraryChange) {
-    deleting.value = null
-    void useLibrary().load()
-    if (c.state === 'failed') {
-      outcome.value = failure(c.reason, c.error, true)
-      return
+  async function save(confirm: string[] = []) {
+    if (!album.value) return
+    const startId = album.value.id
+    if (pendingRevSync?.albumId === startId) {
+      const ok = await syncCoverRevisions(pendingRevSync.albumId, pendingRevSync.changeId)
+      if (album.value?.id !== startId) return
+      if (!ok) { outcome.value = failure('error', 'Cover was saved, but Shelf could not read the new file revisions. Try Save again.'); return }
     }
-    if (c.state === 'partial') {
-      outcome.value = failure('partial', c.error, true)
-      return
-    }
-    const { [c.album_id]: _, ...rest } = held.value
-    held.value = rest
-    gone.value = c.album_id
+    const c = cover.value, snapStage = cloneStage(stage.value), snapCover = c ? { ...c } : null
+    const body = saveBody(readable.value, snapStage, confirm, c ? { ...(c.upload ? { upload: c.upload } : {}), ...(c.delete ? { delete: true } : {}) } : undefined)
+    await submit('save', body, save, false, { albumId: startId, coverOnly: false, stage: snapStage, cover: snapCover, sent: { changes: changes(snapStage), tracks: body.tracks.length } })
   }
-
-  function ask(warnings: SaveWarning[], again: (confirm: string[]) => Promise<void>, key = 'Save anyway') {
-    asks.value = warnings
-    askKey.value = key
-    pending = again
+  async function saveCoverAlone(upload: string, confirm: string[] = []) {
+    if (!album.value) return
+    const body = saveBody(readable.value, {}, confirm, { upload })
+    await submit('save', body, (c) => saveCoverAlone(upload, c), false, { albumId: album.value.id, coverOnly: true, stage: {}, cover: cover.value ? { ...cover.value } : null, sent: { changes: 0, tracks: body.tracks.length } })
   }
+  const remove = (confirm: string[] = []) => submit('delete', { confirm }, remove, true)
 
-  const confirmAsks = () => pending?.(asks.value?.map((w) => w.kind) ?? [])
-  const cancelAsks = () => {
-    asks.value = null
-    pending = null
+  async function refresh(c: LibraryChange, expectedAlbumId?: number) {
+    if (!album.value || (expectedAlbumId !== undefined && album.value.id !== expectedAlbumId)) return
+    const o = outcome.value
+    try { const fresh = await read(c.album_id || album.value.id); if (expectedAlbumId === undefined || album.value?.id === expectedAlbumId) { album.value = fresh; outcome.value = o } } catch {}
   }
-
   async function settle(c: LibraryChange) {
-    saving.value = null
+    const job = pendingSave; pendingSave = null; saving.value = null
+    const targetId = job?.albumId ?? (c.album_id || album.value?.id), isCurrent = !!album.value && album.value.id === targetId
     if (c.state === 'done') {
-      outcome.value = { ok: true, reason: '', message: '', ...sent, changes: coverOnly ? 0 : sent.changes, cover: c.cover }
-      coverRev.value++
-      if (album.value) moved = { change: c.id, album: album.value.id }
-      if (coverOnly) {
-        await takeRevisions(c.id)
-        hold({ cover: null })
-      } else {
-        hold({ stage: {}, cover: null })
-        await refresh(c)
-        void loadSuggestions()
+      const wasCoverOnly = !!job?.coverOnly, info = job?.sent ?? { changes: 0, tracks: 0 }
+      if (isCurrent) { outcome.value = { ok: true, reason: '', message: '', ...info, changes: wasCoverOnly ? 0 : info.changes, cover: c.cover }; coverRev.value++; moved = { change: c.id, album: album.value!.id } }
+      if (targetId !== undefined) {
+        const cur = held.value[targetId] ?? { stage: {}, cover: null }, clearCover = !job || sameCover(cur.cover, job.cover)
+        if (wasCoverOnly) {
+          if (clearCover) holdFor(targetId, { cover: null })
+          if (!(await syncCoverRevisions(targetId, c.id)) && album.value?.id === targetId) outcome.value = failure('error', 'Cover saved, but Shelf could not read the new file revisions. Press Save to retry reading them.')
+        } else {
+          holdFor(targetId, { stage: job ? reconcileStage(cur.stage, job.stage) : {}, ...(clearCover ? { cover: null } : {}) })
+          if (isCurrent) { await refresh(c, targetId); if (album.value?.id === targetId) void loadSuggestions() }
+        }
       }
-      void useLibrary().load()
-      return
+      void useLibrary().load(); return
     }
-    outcome.value = failure(c.reason, c.error)
-    // A partial write moved some revisions, and the staged edits go out with the new ones.
-    if (c.state === 'partial') await refresh(c)
+    if (isCurrent) { outcome.value = failure(c.reason, c.error); if (c.state === 'partial') await refresh(c, targetId) }
   }
-
-  // A cover write moves the revisions of staged edits. Reopening would also
-  // accept a change another tool made in between, so they come from the change.
-  async function takeRevisions(id: number) {
-    const c = await get<LibraryChange>(`/api/library/changes/${id}`)
-    if (!album.value) return
-    const next = new Map((c.files ?? []).filter((f) => f.kind === 'audio' && f.written).map((f) => [f.track_id, f.revision]))
-    album.value = { ...album.value, cover_v: '', tracks: album.value.tracks.map((t) => ({ ...t, revision: next.get(t.id) ?? t.revision })) }
+  function settleDelete(c: LibraryChange) {
+    deleting.value = null; void useLibrary().load()
+    if (c.state !== 'done') { outcome.value = failure(c.state === 'partial' ? 'partial' : c.reason, c.error, true); return }
+    const { [c.album_id]: _, ...rest } = held.value; held.value = rest; gone.value = c.album_id
   }
-
-  // A Save can give the album a new ID, and the old one then answers 404.
-  async function refresh(c: LibraryChange) {
-    if (!album.value) return
-    const id = c.album_id || album.value.id
-    const kept = outcome.value
-    try {
-      album.value = await read(id)
-    } catch {
-      return
-    }
-    outcome.value = kept
-  }
-
-  // A Save that changes the album's Navidrome ID gives it a new row at the next
-  // walk, and the old ID then answers 404. The staged edits go with the album.
   async function follow() {
-    const m = moved
-    moved = null
-    if (!m || album.value?.id !== m.album) return
-    const c = await get<LibraryChange>(`/api/library/changes/${m.change}`)
-    if (c.album_id === m.album || album.value?.id !== m.album) return
-    const kept = held.value[m.album]
-    const next = await read(c.album_id)
-    if (kept) {
-      const { [m.album]: _, ...rest } = held.value
-      held.value = { ...rest, [c.album_id]: kept }
-    }
+    const m = moved; moved = null; if (!m || album.value?.id !== m.album) return
+    const c = await get<LibraryChange>(`/api/library/changes/${m.change}`); if (c.album_id === m.album || album.value?.id !== m.album) return
+    const keptHeld = held.value[m.album], next = await read(c.album_id)
+    if (keptHeld) { const { [m.album]: _, ...rest } = held.value; held.value = { ...rest, [c.album_id]: keptHeld } }
     album.value = next
   }
-
-  // afterReverse catches up with an undo or redo, which can move the album's ID
-  // back as a Save moved it.
-  async function afterReverse(c: LibraryChange) {
-    if (!album.value) return
-    moved = { change: c.id, album: album.value.id }
-    album.value = { ...album.value, cover_v: '' }
-    coverRev.value++
-    await reload().catch(() => {})
-  }
-
+  async function afterReverse(c: LibraryChange) { if (album.value) { moved = { change: c.id, album: album.value.id }; album.value = { ...album.value, cover_v: '' }; coverRev.value++; await reload().catch(() => {}) } }
   function applyChange(c: LibraryChange) {
-    if (deleting.value?.id === c.id) {
-      deleting.value = c
-      if (terminal(c)) settleDelete(c)
-      return
-    }
-    if (saving.value?.id !== c.id) return
-    saving.value = c
-    if (terminal(c)) void settle(c)
+    if (deleting.value?.id === c.id) { deleting.value = c; if (ended(c)) settleDelete(c); return }
+    if (saving.value?.id === c.id) { saving.value = c; if (ended(c)) void settle(c) }
   }
-
-  // The event stream has no replay, so a reconnect asks about a running Save.
-  async function recheck() {
-    const c = saving.value ?? deleting.value
-    if (!c) return
-    applyChange(await get<LibraryChange>(`/api/library/changes/${c.id}`))
-  }
+  const recheck = async () => { const c = saving.value ?? deleting.value; if (c) applyChange(await get<LibraryChange>(`/api/library/changes/${c.id}`)) }
 
   return {
-    album, loading, error, trackId, cursor, noteOn, suggestions, suggesting, suggestError, saving, deleting, gone, outcome, asks, askKey, coverRev,
+    album, loading, error, trackId, cursor, noteOn, suggestions, suggestError, saving, deleting, gone, outcome, asks, askKey,
     held, stage, cover, tracks, readable, selected, scope, staged, kept, coverUrl,
     open, close, reload, loadSuggestions, suggestionsChanged, edit, drop, add, take, refusedOn, stageCover, discard, fixable, applyFix,
     save, saveCoverAlone, remove, ask, confirmAsks, cancelAsks, applyChange, recheck, follow, afterReverse,

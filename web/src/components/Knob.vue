@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { vVars } from '../lib/vars'
+import { vVars } from '../lib/async'
 
 const props = defineProps<{ color: 'red' | 'blue' | 'grey'; size: number; angle: number; label: string }>()
 defineEmits<{ press: [] }>()
@@ -12,11 +12,7 @@ const vars = computed(() => ({ '--s': `${props.size}px`, '--a': `${props.angle}d
 </template>
 
 <style scoped>
-.rs .knob { --s: 48px; --a: 0deg; --ring: 0px;
-  --tooth: #9AA1A9;
-  --cap: radial-gradient(circle at 38% 30%, rgba(255, 255, 255, .28), rgba(255, 255, 255, 0) 40%), radial-gradient(circle closest-side, #A9B0B8 0 72%, #7E858E 76%, #C6CCD2 81%, #A7AEB6 92%, #7C838C 100%);
-  --ptr: #101216; --ptr-w: 2px; --ptr-len: .2;
-  position: relative; flex: none; display: inline-block; width: var(--s); height: var(--s); border-radius: 50%; }
+.rs .knob { --s: 48px; --a: 0deg; --ring: 0px; --tooth: #9AA1A9; --cap: radial-gradient(circle at 38% 30%, rgba(255, 255, 255, .28), rgba(255, 255, 255, 0) 40%), radial-gradient(circle closest-side, #A9B0B8 0 72%, #7E858E 76%, #C6CCD2 81%, #A7AEB6 92%, #7C838C 100%); --ptr: #101216; --ptr-w: 2px; --ptr-len: .2; position: relative; flex: none; display: inline-block; width: var(--s); height: var(--s); border-radius: 50%; }
 .rs .knob > i { position: absolute; inset: var(--ring); border-radius: 50%; background: radial-gradient(circle at 30% 22%, rgba(255, 255, 255, .55), rgba(255, 255, 255, 0) 42%), radial-gradient(circle closest-side, #0A0F18 0 76%, #2A2E35 78%, transparent 79.5%), conic-gradient(from -90deg, #F1F3F5, #DADDE1 60deg, #B9BDC3 110deg, #8B9097 160deg, #6A6E75 205deg, #979BA2 245deg, #D6D9DD 300deg, #F1F3F5); box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .6), 2px 4px 7px rgba(0, 0, 0, .55), 0 1px 1px rgba(0, 0, 0, .4); transition: transform .08s ease; }
 .rs .knob > i::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: repeating-conic-gradient(var(--tooth) 0 8deg, #0A0F18 8deg 15deg); -webkit-mask: radial-gradient(circle closest-side, transparent 64%, #000 64% 74.5%, transparent 75%); mask: radial-gradient(circle closest-side, transparent 64%, #000 64% 74.5%, transparent 75%); }
 .rs .knob > i::after { content: ""; position: absolute; inset: 16%; border-radius: 50%; background: var(--cap); box-shadow: inset 0 -2px 3px rgba(0, 0, 0, .3), 0 0 0 1px rgba(5, 10, 20, .6); }
@@ -31,4 +27,7 @@ const vars = computed(() => ({ '--s': `${props.size}px`, '--a': `${props.angle}d
 .rs button.knob { appearance: none; margin: 0; border: 0; padding: 0; background: none; color: inherit; cursor: pointer; }
 .rs button.knob:active > i { transform: scale(.96); }
 .rs button.knob:active::after, .rs button.knob:active::before { transform: rotate(var(--a)) scale(.96); }
+@media (prefers-reduced-motion: reduce) {
+  .rs .knob > i, .rs .knob::after, .rs .knob::before, .rs .knob.red > i::before { transition: none; }
+}
 </style>

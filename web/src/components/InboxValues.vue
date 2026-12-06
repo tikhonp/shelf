@@ -1,28 +1,26 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
+import Icon from './Icon.vue'
 
-// One tag's values, one input per value. A value is never split on commas or semicolons.
 const props = defineProps<{ values: string[]; label: string; long?: boolean; disabled?: boolean }>()
 const emit = defineEmits<{ update: [values: string[]] }>()
 const root = ref<HTMLElement>()
 
-function change(i: number, v: string) {
-  emit('update', props.values.map((x, j) => (j === i ? v : x)))
-}
+const change = (i: number, v: string) => emit('update', props.values.map((x, j) => (j === i ? v : x)))
 function remove(i: number) {
   emit('update', props.values.filter((_, j) => j !== i))
   void nextTick(() => {
     const inputs = root.value?.querySelectorAll<HTMLElement>('input, textarea')
-    if (inputs && inputs.length > 0) inputs[Math.min(i, inputs.length - 1)]?.focus()
+    if (inputs?.length) inputs[Math.min(i, inputs.length - 1)]?.focus()
     else root.value?.querySelector<HTMLElement>('.lf-add')?.focus()
   })
 }
 function add() {
-  const nextIndex = props.values.length
+  const idx = props.values.length
   emit('update', [...props.values, ''])
   void nextTick(() => {
     const inputs = root.value?.querySelectorAll<HTMLElement>('input, textarea')
-    ;(inputs?.[nextIndex] ?? inputs?.[inputs.length - 1])?.focus()
+    ;(inputs?.[idx] ?? inputs?.[inputs.length - 1])?.focus()
   })
 }
 </script>
@@ -32,9 +30,9 @@ function add() {
     <div v-for="(v, i) in values" :key="i" class="line g8">
       <textarea v-if="long" class="ib-text grow" rows="5" :value="v" :disabled="disabled" :aria-label="`${label}, value ${i + 1}`" @input="change(i, ($event.target as HTMLTextAreaElement).value)"></textarea>
       <input v-else class="lib-in grow" :value="v" :disabled="disabled" :aria-label="`${label}, value ${i + 1}`" @input="change(i, ($event.target as HTMLInputElement).value)" />
-      <button v-if="!disabled" type="button" class="key sm icon" :aria-label="`Remove ${label} value ${i + 1}`" title="Remove value" @click="remove(i)">×</button>
+      <button v-if="!disabled" type="button" class="key sm icon" :aria-label="`Remove ${label} value ${i + 1}`" title="Remove value" @click="remove(i)"><Icon name="close" /></button>
     </div>
-    <p v-if="values.length === 0" class="t2 sm">No values: the tag is removed.</p>
-    <button v-if="!disabled" type="button" class="lf-add" @click="add">Add value</button>
+    <p v-if="!values.length" class="t2 sm">No values: the tag is removed.</p>
+    <button v-if="!disabled" type="button" class="lf-add" @click="add"><Icon name="plus" size="s" />Add value</button>
   </div>
 </template>

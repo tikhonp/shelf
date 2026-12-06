@@ -1708,3 +1708,38 @@ test('switching from scrolled pinned Fields to Brief keeps pinned min-height unt
   await w.get('.ib-body').trigger('scroll')
   expect(w.get('.ib-body').classes()).not.toContain('ib-keep-pinned')
 })
+
+test('overlapping Memory corrections keep per-document drafts and saving A does not close B', async () => {
+  let resolveA!: (v: unknown) => void
+  const docA = { id: 1, layer: 'rule' as const, key: 'rule.a', title: 'Rule A', scope: 'All', body: 'Body A', confidence: null, status: 'active' as const, version: 1, author_kind: 'user' as const, author: 'alice', updated_at: '2026-12-05T00:00:00Z', corrected_event: null, evidence: [] }
+  const docB = { id: 2, layer: 'rule' as const, key: 'rule.b', title: 'Rule B', scope: 'All', body: 'Body B', confidence: null, status: 'active' as const, version: 1, author_kind: 'user' as const, author: 'alice', updated_at: '2026-12-05T00:00:00Z', corrected_event: null, evidence: [] }
+  stubApi({
+    '/api/inbox': { pending: 0, connections: 1, changes_requested: 0, accounts: 'none', can_create_connections: false },
+    '/api/inbox/memory': { memory: [docA, docB], next: null },
+    '/api/inbox/memory/1': () => new Promise((r) => { resolveA = r }),
+  })
+  const { default: MemoryPage } = await import('../pages/MemoryPage.vue')
+  const router = createAppRouter(createMemoryHistory())
+  await router.push('/inbox/memory')
+  const w = mount(MemoryPage, { global: { plugins: [createPinia(), router] } })
+  await flushPromises()
+
+  const cards = () => w.findAll('article.mem')
+  await cards()[0]!.findAll('button').find((b) => b.text() === 'Correct')!.trigger('click')
+  await cards()[0]!.find('textarea').setValue('Updated A')
+  const submitA = cards()[0]!.find('form').trigger('submit')
+  await flushPromises()
+
+  await cards()[1]!.findAll('button').find((b) => b.text() === 'Correct')!.trigger('click')
+  await cards()[1]!.find('textarea').setValue('Unsaved B')
+
+  resolveA({ ...docA, body: 'Updated A', version: 2 })
+  await submitA
+  await flushPromises()
+
+  expect(cards()[0]!.find('form').exists()).toBe(false)
+  expect(cards()[0]!.text()).toContain('Updated A')
+  expect(cards()[1]!.find('form').exists()).toBe(true)
+  expect((cards()[1]!.find('textarea').element as HTMLTextAreaElement).value).toBe('Unsaved B')
+  w.unmount()
+})

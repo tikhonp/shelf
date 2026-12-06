@@ -2,12 +2,12 @@
 import { onMounted, watch } from 'vue'
 import { RouterView } from 'vue-router'
 import { setAuthHandling } from './api/client'
-import AccountDesk from './components/AccountDesk.vue'
-import AccountLogin from './components/AccountLogin.vue'
+import AccountAuth from './components/AccountAuth.vue'
 import Shell from './components/Shell.vue'
 import { useAuth } from './stores/auth'
 import { useEvents } from './stores/events'
 import { usePlayer } from './stores/player'
+
 const auth = useAuth()
 setAuthHandling(auth.expired, () => auth.locked)
 onMounted(() => void auth.check().catch(() => {}))
@@ -18,9 +18,9 @@ watch(() => auth.locked, (locked) => {
 </script>
 
 <template>
-  <AccountDesk v-if="!auth.mounted" />
+  <AccountAuth v-if="!auth.mounted" mode="desk" />
   <div v-if="auth.mounted" :inert="auth.locked || undefined" :aria-hidden="auth.locked || undefined">
     <Shell><RouterView /></Shell>
   </div>
-  <AccountLogin v-if="auth.locked && auth.mounted" />
+  <AccountAuth v-if="auth.locked && auth.mounted" mode="dialog" />
 </template>

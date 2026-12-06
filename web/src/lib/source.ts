@@ -1,30 +1,20 @@
 import type { LibrarySource } from '../api/types'
-
-const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+import { longMonths } from './format'
 
 function day(time?: string): string {
   if (!time) return ''
   const d = new Date(time)
-  if (Number.isNaN(d.getTime())) return ''
-  // No-break spaces keep the date on one line on the phone.
-  return `${d.getDate()}\u00a0${months[d.getMonth()]}\u00a0${d.getFullYear()}`
+  return Number.isNaN(d.getTime()) ? '' : `${d.getDate()}\u00a0${longMonths[d.getMonth()]}\u00a0${d.getFullYear()}`
 }
 
-// sourceWords says where an album came from and how shelf knows it.
 export function sourceWords(s: LibrarySource): string {
   if (!s.id) return 'No known source'
-  const on = day(s.at)
-  const when = on ? ` on ${on}` : ''
-  switch (s.by) {
-    case 'download':
-      return `Downloaded from ${s.name}${when}`
-    case 'import':
-      return `From ${s.name}, in the old bot's history`
-    case 'file':
-      return `Downloaded from ${s.name}${when}, says its shelf.txt`
-    case 'folder':
-      return `From ${s.name}, going by its folder`
-    default:
-      return s.name
+  const when = day(s.at) ? ` on ${day(s.at)}` : ''
+  const map: Record<string, string> = {
+    download: `Downloaded from ${s.name}${when}`,
+    import: `From ${s.name}, in the old bot's history`,
+    file: `Downloaded from ${s.name}${when}, says its shelf.txt`,
+    folder: `From ${s.name}, going by its folder`,
   }
+  return (s.by && map[s.by]) || s.name
 }

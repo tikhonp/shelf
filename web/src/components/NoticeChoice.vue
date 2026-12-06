@@ -4,7 +4,6 @@ import { useSettings, type NoticeLevel } from '../stores/settings'
 import PartCard from './PartCard.vue'
 
 const settings = useSettings()
-
 const levels: { id: NoticeLevel; label: string; about: string }[] = [
   { id: 'off', label: 'Off', about: 'No notice when a download ends.' },
   { id: 'failures', label: 'Failures', about: 'A notice when a download fails, ends with errors or is incomplete.' },
@@ -25,7 +24,5 @@ const about = computed(() => levels.find((l) => l.id === settings.notices)?.abou
 </template>
 
 <style scoped>
-@media (min-width: 720px) {
-  .rs .choice { flex: 1 1 320px; }
-}
+@media (min-width: 720px) { .rs .choice { flex: 1 1 320px; } }
 </style>

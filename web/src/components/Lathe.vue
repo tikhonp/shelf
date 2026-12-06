@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { vVars } from '../lib/vars'
+import { vVars } from '../lib/async'
 import Cover from './Cover.vue'
 
 const props = defineProps<{ size: number; progress: number; cover: string; spin: boolean }>()

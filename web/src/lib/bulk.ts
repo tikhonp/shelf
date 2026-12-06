@@ -2,39 +2,22 @@ import type { RunLine, RunProgress, RunSummary } from '../api/types'
 import { count } from './format'
 import { issueName } from './tags'
 
-// The fixes a run offers, in the order the bank shows them.
 export const bulkFixes = ['no_releasedate', 'values_differ', 'tags_disagree', 'various_artists', 'replaygain']
-
 export const fixName = (fix: string) => (fix === 'replaygain' ? 'ReplayGain' : issueName(fix))
-
 const fixCount = (n: number) => `${n} ${n === 1 ? 'fix' : 'fixes'}`
-
-export function runTitle(fixes: string[]): string {
-  return fixes.length === 1 ? `Run: ${fixName(fixes[0]!)}` : `Run: ${fixCount(fixes.length)}`
-}
-
+export const runTitle = (fixes: string[]) => (fixes.length === 1 ? `Run: ${fixName(fixes[0]!)}` : `Run: ${fixCount(fixes.length)}`)
 export const runSub = (r: RunSummary) => `${count(r.albums, 'album')} · ${count(r.files, 'file')}`
 
-// lineText is a line of the run's log.
 export function lineText(l: RunLine): string {
-  if (l.state === 'skipped') return `${l.album}: skipped, ${l.message}`
-  if (l.state === 'failed') return `${l.album}: failed, ${l.message}`
+  if (l.state === 'skipped' || l.state === 'failed') return `${l.album}: ${l.state}, ${l.message}`
   if (l.files === 0) return `${l.album}: ${l.message || 'nothing to change'}`
   return l.fixes > 0 ? `${l.album}: ${fixCount(l.fixes)}, ${count(l.files, 'file')}` : `${l.album}: ${count(l.files, 'file')}`
 }
 
-// backupWords warns how much data a bulk run rewrites on disk.
-export function backupWords(size: string): string {
-  return `This run rewrites up to ${size}. Incremental backups will copy these files again.`
-}
+export const backupWords = (size: string) => `This run rewrites up to ${size}. Incremental backups will copy these files again.`
 
-const maxCells = 40
-
-// meterCells fits a run into the meter. Each lamp is one album until the run
-// outgrows the row, and then lamps share albums.
 export function meterCells(r: Pick<RunProgress, 'total' | 'done' | 'skipped' | 'failed'>) {
-  const total = Math.min(r.total, maxCells)
-  const scale = r.total > 0 ? total / r.total : 0
+  const total = Math.min(r.total, 40), scale = r.total > 0 ? total / r.total : 0
   return { total, done: Math.floor(r.done * scale), failed: Math.floor((r.skipped + r.failed) * scale) }
 }
 

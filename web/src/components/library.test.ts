@@ -1181,3 +1181,61 @@ test('a stale album history download error does not clear the current album down
   expect(w.text()).toContain('Downloaded')
   w.unmount()
 })
+
+test('a stale lyrics lookup from an earlier track does not overwrite the active lyrics dialog', async () => {
+  let resolveTrack1!: (v: unknown) => void
+  const { w } = await at('/library/7', {
+    '/api/library/albums/7': detail({
+      tracks: [
+        { ...track(1), title: 'First', standard: [{ key: 'TITLE', fields: ['title'], values: ['First'] }, { key: 'LYRICS', fields: ['lyrics'], values: ['Old 1'] }] },
+        { ...track(2), title: 'Second', standard: [{ key: 'TITLE', fields: ['title'], values: ['Second'] }, { key: 'LYRICS', fields: ['lyrics'], values: ['Old 2'] }] },
+      ],
+    }),
+    '/api/library/tracks/1/suggestions': () => new Promise((r) => { resolveTrack1 = r }),
+    '/api/library/tracks/2/suggestions': { suggestions: [{ field: 'lyrics', values: ['Line B1\nLine B2'], source: 'LRCLIB', confidence: 92 }], unavailable: [] },
+  })
+  await button(w, 'All fields').trigger('click')
+  await flushPromises()
+  const trackBtns = w.findAll('.lib-tracks button.lib-open')
+  await trackBtns[1]!.trigger('click')
+  await w.find('#tag-LYRICS').trigger('click')
+  await flushPromises()
+  await w.find('[role="dialog"] button[aria-label="Close"]').trigger('click')
+
+  await trackBtns[2]!.trigger('click')
+  await w.find('#tag-LYRICS').trigger('click')
+  await flushPromises()
+  expect(w.find('[role="dialog"]').text()).toContain('2 lines')
+
+  resolveTrack1({ suggestions: [{ field: 'lyrics', values: ['Stale 1\nStale 2\nStale 3\nStale 4'], source: 'LRCLIB', confidence: 99 }], unavailable: [] })
+  await flushPromises()
+  expect(w.find('[role="dialog"]').text()).toContain('2 lines')
+  expect(w.find('[role="dialog"]').text()).not.toContain('4 lines')
+  w.unmount()
+})
+
+test('switching tracks closes an open lyrics dialog so track A text cannot be applied to track B', async () => {
+  const { w } = await at('/library/7', {
+    '/api/library/albums/7': detail({
+      tracks: [
+        { ...track(1), title: 'First', standard: [{ key: 'TITLE', fields: ['title'], values: ['First'] }, { key: 'LYRICS', fields: ['lyrics'], values: ['Lyrics A'] }] },
+        { ...track(2), title: 'Second', standard: [{ key: 'TITLE', fields: ['title'], values: ['Second'] }, { key: 'LYRICS', fields: ['lyrics'], values: ['Lyrics B'] }] },
+      ],
+    }),
+    '/api/library/tracks/1/suggestions': { suggestions: [{ field: 'lyrics', values: ['Suggested A'], source: 'LRCLIB', confidence: 90 }], unavailable: [] },
+  })
+  await button(w, 'All fields').trigger('click')
+  await flushPromises()
+  const trackBtns = w.findAll('.lib-tracks button.lib-open')
+  await trackBtns[1]!.trigger('click')
+  await w.find('#tag-LYRICS').trigger('click')
+  await flushPromises()
+  expect(w.find('[role="dialog"]').exists()).toBe(true)
+
+  const { useEditor } = await import('../stores/editor')
+  useEditor().trackId = 2
+  await flushPromises()
+  expect(w.find('[role="dialog"]').exists()).toBe(false)
+  expect(useEditor().staged).toBe(0)
+  w.unmount()
+})

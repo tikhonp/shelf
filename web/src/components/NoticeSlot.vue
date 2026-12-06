@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { usePhone } from '../lib/viewport'
+import { usePhone } from '../lib/async'
 import { useDownloads } from '../stores/downloads'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'

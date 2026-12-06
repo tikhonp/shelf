@@ -11,81 +11,48 @@ import { useLibrary } from './library'
 import { useSources } from './sources'
 import { useStatus } from './status'
 
+const read = <T>(m: Event) => JSON.parse((m as MessageEvent<string>).data) as T
+
 export const useEvents = defineStore('events', () => {
   const connected = ref(false)
-  let stream: EventSource | null = null
-  let opened = false
+  let stream: EventSource | null = null, opened = false
 
-  // reload reads again what the page shows, because the stream has no replay.
   function reload() {
-    const downloads = useDownloads()
-    const status = useStatus()
-    const library = useLibrary()
-    const editor = useEditor()
-    const dl = downloads.detect(true).then(() => status.check({ retryDetect: false }))
+    const dl = useDownloads().detect(true).then(() => useStatus().check({ retryDetect: false }))
+    const lib = useLibrary(), ed = useEditor()
     return Promise.allSettled([
-      dl, editor.saving || editor.deleting ? editor.recheck() : editor.reload(true), useBulk().check(),
-      library.loadIndex(), library.load(), library.loadFilters(), useHistory().load(), useInbox().reload(),
+      dl, ed.saving || ed.deleting ? ed.recheck() : ed.reload(true), useBulk().check(),
+      lib.loadIndex(), lib.load(), lib.loadFilters(), useHistory().load(), useInbox().reload(),
     ])
   }
 
-  // A page kept for the back button would hold its stream, and browsers allow
-  // six connections to a host, so a few reloads would hang the next one.
-  function leave() {
-    stream?.close()
-    stream = null
-    connected.value = false
-  }
-  function back(e: PageTransitionEvent) {
-    if (e.persisted) connect()
-  }
+  const leave = () => { stream?.close(); stream = null; connected.value = false }
+  const back = (e: PageTransitionEvent) => { if (e.persisted) connect() }
 
   function connect() {
     if (stream) return
     window.addEventListener('pagehide', leave)
     window.addEventListener('pageshow', back)
     stream = new EventSource('/api/events')
-    stream.onopen = () => {
-      connected.value = true
-      if (opened) void reload()
-      opened = true
-    }
-    stream.onerror = () => {
-      connected.value = false
-      void useAuth().check().then(() => { if (useAuth().locked) disconnect() }).catch(() => {})
-    }
-    stream.addEventListener('download', (m) => useDownloads().applyEvent(read<DownloadEvent>(m)))
-    stream.addEventListener('scan', (m) => useStatus().applyScan(read<ScanEvent>(m)))
-    stream.addEventListener('library', (m) => {
-      if (useLibrary().applyIndex(read<LibraryIndex>(m))) void useEditor().follow()
-    })
-    stream.addEventListener('change', (m) => {
-      const c = read<LibraryChange>(m)
-      useEditor().applyChange(c)
-      useHistory().applyChange(c)
-      useInbox().applyLibraryChange(c)
-    })
-    stream.addEventListener('inbox', (m) => useInbox().applyHub(read<{ proposal?: number }>(m)))
-    stream.addEventListener('run', (m) => useBulk().applyRun(read<RunProgress>(m)))
-    stream.addEventListener('suggestions', (m) => useEditor().suggestionsChanged(read<{ album: number }>(m).album))
-    stream.addEventListener('source', (m) => {
-      const e = read<SourceEvent>(m)
-      useSources().applyEvent(e)
-      useStatus().applyWrapper(e.wrapper)
-    })
+    stream.onopen = () => { connected.value = true; if (opened) void reload(); opened = true }
+    stream.onerror = () => { connected.value = false; void useAuth().check().then(() => { if (useAuth().locked) disconnect() }).catch(() => {}) }
+    const on = <T>(topic: string, fn: (v: T) => void) => stream!.addEventListener(topic, (m) => fn(read<T>(m)))
+    on<DownloadEvent>('download', (e) => useDownloads().applyEvent(e))
+    on<ScanEvent>('scan', (e) => useStatus().applyScan(e))
+    on<LibraryIndex>('library', (e) => { if (useLibrary().applyIndex(e)) void useEditor().follow() })
+    on<LibraryChange>('change', (c) => { useEditor().applyChange(c); useHistory().applyChange(c); useInbox().applyLibraryChange(c) })
+    on<{ proposal?: number }>('inbox', (e) => useInbox().applyHub(e))
+    on<RunProgress>('run', (e) => useBulk().applyRun(e))
+    on<{ album: number }>('suggestions', (e) => useEditor().suggestionsChanged(e.album))
+    on<SourceEvent>('source', (e) => { useSources().applyEvent(e); useStatus().applyWrapper(e.wrapper) })
   }
 
   function disconnect() {
     window.removeEventListener('pagehide', leave)
     window.removeEventListener('pageshow', back)
-    // A stream closed for authentication missed events, even if it never opened.
     opened ||= stream !== null
     leave()
   }
 
   return { connected, connect, disconnect }
 })
-
-function read<T>(m: Event): T {
-  return JSON.parse((m as MessageEvent<string>).data) as T
-}

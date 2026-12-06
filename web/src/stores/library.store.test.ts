@@ -76,3 +76,61 @@ test('older loadFilters response cannot overwrite a newer post-walk response', a
   await p1
   expect(store.filters?.albums).toBe(2)
 })
+
+test('loading more during a pending search does not cancel the debounce or append to stale results', async () => {
+  vi.useFakeTimers()
+  const urls: string[] = []
+  const album = (id: number): LibraryPage['albums'][number] => ({ id, folder: `f/${id}`, title: `Album ${id}`, artist: 'A', year: 2020, tracks: 1, duration: 100, size: 1000, added_at: '2026-01-01T00:00:00Z', quality: 'FLAC 16/44.1', navidrome_id: '', has_mbid: false, source: { id: '', name: '' }, cover_v: '', lamp: false, issues: [] })
+  stubApi({
+    '/api/library/albums': (url: string): LibraryPage => {
+      urls.push(url)
+      if (url.includes('q=two')) return { albums: [album(2)], total: 1, limit: 100, offset: 0 }
+      return { albums: [album(1)], total: 2, limit: 100, offset: 0 }
+    },
+  })
+
+  try {
+    const store = useLibrary()
+    await store.load()
+    expect(store.albums.map((a) => a.id)).toEqual([1])
+
+    store.search('two')
+    await store.more()
+    expect(urls.filter((u) => u.includes('offset=1'))).toEqual([])
+    expect(store.albums.map((a) => a.id)).toEqual([1])
+
+    await vi.advanceTimersByTimeAsync(250)
+    expect(urls.some((u) => u.includes('q=two') && u.includes('offset=0'))).toBe(true)
+    expect(store.albums.map((a) => a.id)).toEqual([2])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('in-flight pagination does not append stale results after a new query is typed before debounce fires', async () => {
+  vi.useFakeTimers()
+  const page2 = deferred<LibraryPage>()
+  const album = (id: number): LibraryPage['albums'][number] => ({ id, folder: `f/${id}`, title: `Album ${id}`, artist: 'A', year: 2020, tracks: 1, duration: 100, size: 1000, added_at: '2026-01-01T00:00:00Z', quality: 'FLAC 16/44.1', navidrome_id: '', has_mbid: false, source: { id: '', name: '' }, cover_v: '', lamp: false, issues: [] })
+  stubApi({
+    '/api/library/albums': (url: string): LibraryPage | Promise<LibraryPage> => {
+      if (url.includes('q=two')) return { albums: [album(3)], total: 1, limit: 100, offset: 0 }
+      if (url.includes('offset=1')) return page2.promise
+      return { albums: [album(1)], total: 2, limit: 100, offset: 0 }
+    },
+  })
+
+  try {
+    const store = useLibrary()
+    await store.load()
+    const loadingMore = store.more()
+    store.search('two')
+    page2.resolve({ albums: [album(2)], total: 2, limit: 100, offset: 1 })
+    await loadingMore
+    expect(store.albums.map((a) => a.id)).toEqual([1])
+
+    await vi.advanceTimersByTimeAsync(250)
+    expect(store.albums.map((a) => a.id)).toEqual([3])
+  } finally {
+    vi.useRealTimers()
+  }
+})

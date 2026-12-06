@@ -24,7 +24,7 @@ const inbox = useInbox()
       <h3 class="px t3">Dates</h3>
       <ul><li>A date is YYYY, YYYY-MM or YYYY-MM-DD.</li><li>RELEASEDATE is this edition, ORIGINALDATE is the first release, and DATE is the recording date. A plain YEAR counts as the release date.</li><li>While ORIGINALDATE is set and no release date exists, Navidrome reads DATE as the release date.</li></ul>
       <h3 class="px t3">Covers</h3>
-      <ul><li>A cover of 500x500 to 1000x1000 is plenty. shelf stops embedded art at 1000x1000 and keeps the folder file at full size.</li><li>Navidrome shows the folder cover first, so a cover edit changes both.</li></ul>
+      <ul><li>A cover of 500x500 to 1000x1000 is plenty. Shelf stops embedded art at 1000x1000 and keeps the folder file at full size.</li><li>Navidrome shows the folder cover first, so a cover edit changes both.</li></ul>
       <template v-if="inbox.enabled">
         <h3 class="px t3">Agents</h3>
         <ul><li>An agent can research tags, such as performers, and propose them. Proposals show beside fields and in the Inbox.</li></ul>

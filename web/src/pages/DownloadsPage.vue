@@ -1,171 +1,129 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import Counters from '../components/Counters.vue'
-import CurrentDownload from '../components/CurrentDownload.vue'
+import type { Download, DownloadStatus } from '../api/types'
+import Cover from '../components/Cover.vue'
+import DetectError from '../components/DetectError.vue'
 import DownloadDeck from '../components/DownloadDeck.vue'
 import DownloadPanel from '../components/DownloadPanel.vue'
-import HistoryList from '../components/HistoryList.vue'
 import Icon from '../components/Icon.vue'
 import NoticeSlot from '../components/NoticeSlot.vue'
 import QueueShelf from '../components/QueueShelf.vue'
 import ScrollMore from '../components/ScrollMore.vue'
-import { useNow } from '../lib/clock'
-import { isTyping, moved } from '../lib/cursor'
-import { ago } from '../lib/format'
-import { usePhone } from '../lib/viewport'
+import { isTyping, moved, toggleIn, useMinute, usePhone } from '../lib/async'
+import { ago, downloadResultWord, finishedAt, kindWord, originWord, partialSummary, size, took } from '../lib/format'
 import { useDownloads } from '../stores/downloads'
+import { useSources } from '../stores/sources'
 import { useStatus } from '../stores/status'
 
-const route = useRoute()
-const router = useRouter()
-const phone = usePhone()
-const now = useNow()
-const downloads = useDownloads()
-const status = useStatus()
-const cursor = ref(-1)
+const route = useRoute(), router = useRouter(), phone = usePhone(), now = useMinute(), downloads = useDownloads(), sources = useSources(), status = useStatus()
+const cursor = ref(-1), histRoot = ref<HTMLElement>(), expanded = ref<number[]>([])
+const id = computed(() => (route.params.id ? Number(route.params.id) : undefined)), close = () => void router.push('/downloads')
+const failed = computed(() => downloads.failedSince(now.value))
+const scanWords = computed(() => { const s = status.scan; return !s?.enabled ? '' : s.scanning ? 'Scanning' : s.last_scan ? `Last scan ${ago(s.last_scan, now.value)}` : 'No scan yet' })
+const pillClass = (s: DownloadStatus) => (s === 'running' ? 'run' : s), retryable = (d: Download) => d.status === 'failed' || d.status === 'partial' || d.status === 'canceled'
+const isGroup = (d: Download) => d.kind === 'artist' || d.kind === 'label'
+const note = (d: Download) => d.status === 'partial' ? [d.artist, partialSummary(d)].filter(Boolean).join(' · ') : d.status === 'skipped' ? 'Already downloaded' : d.error || d.artist
+const toggleGroup = async (d: Download) => { const c = expanded.value.includes(d.id); expanded.value = toggleIn(expanded.value, d.id); if (c) { if (id.value !== d.id) downloads.closeDetail(d.id) } else await downloads.loadDetail(d.id).catch(() => {}) }
 
-const id = computed(() => (route.params.id ? Number(route.params.id) : undefined))
-const close = () => void router.push('/downloads')
-const scanWords = computed(() => {
-  const s = status.scan
-  if (!s?.enabled) return ''
-  if (s.scanning) return 'Scanning'
-  return s.last_scan ? `Last scan ${ago(s.last_scan, now.value)}` : 'No scan yet'
-})
-
-// With downloads off the page doesn't exist, so its addresses lead back to the library.
-watch(
-  () => downloads.enabled,
-  (on) => {
-    if (on === false) void router.replace('/library')
-  },
-  { immediate: true },
-)
-
-async function retryDetect() {
-  await downloads.detect()
-  if (downloads.enabled) void status.check()
-}
-
+watch(() => downloads.enabled, (on) => { if (on === false) void router.replace('/library') }, { immediate: true })
+watch(cursor, () => void nextTick(() => histRoot.value?.querySelector('.row.cur')?.scrollIntoView?.({ block: 'nearest' })))
+const retryDetect = async () => { await downloads.detect(); if (downloads.enabled) void status.check() }
 function key(e: KeyboardEvent) {
-  if (downloads.enabled !== true) return
+  if (e.defaultPrevented || downloads.enabled !== true) return
   if (e.key === 'Escape' && id.value) return close()
   if (isTyping(e)) return
   const next = moved(e.key, cursor.value, downloads.history.length)
-  if (next !== null) {
-    e.preventDefault()
-    cursor.value = next
-  } else if (e.key === 'Enter' && (e.target as HTMLElement).tagName === 'BODY') {
-    const d = downloads.history[cursor.value]
-    if (d) void router.push(`/downloads/${d.id}`)
-  }
+  if (next !== null) { e.preventDefault(); cursor.value = next }
+  else if (e.key === 'Enter' && (e.target as HTMLElement).tagName === 'BODY') { const d = downloads.history[cursor.value]; if (d) void router.push(`/downloads/${d.id}`) }
 }
-onMounted(() => {
-  document.addEventListener('keydown', key)
-  if (downloads.enabled === null) void downloads.detect()
-})
+onMounted(() => { document.addEventListener('keydown', key); if (downloads.enabled === null) void downloads.detect() })
 onBeforeUnmount(() => document.removeEventListener('keydown', key))
 </script>
 
 <template>
-  <div v-if="downloads.enabled === null && downloads.detectError" :class="phone ? 'stack' : 'page'">
-    <section class="win dl-detect-err" aria-labelledby="dl-err-h">
-      <div class="tb">
-        <RouterLink v-if="phone" class="wbtn" to="/library" aria-label="Back to the library" title="Library"><Icon name="back" /></RouterLink>
-        <h1 id="dl-err-h">Downloads</h1>
-        <span class="stripes"></span>
-      </div>
-      <div class="pad col g8" role="alert">
-        <p class="bad-text">{{ downloads.detectError }}</p>
-        <div class="line g8">
-          <button type="button" class="key sm" :disabled="downloads.detecting" @click="retryDetect">Retry</button>
-        </div>
-      </div>
-    </section>
-  </div>
+  <DetectError v-if="downloads.enabled === null && downloads.detectError" title="Downloads" :error="downloads.detectError" :busy="downloads.detecting" back-to="/library" @retry="retryDetect" />
   <template v-else-if="downloads.enabled">
-  <div v-if="phone" class="stack">
-    <DownloadPanel v-if="id" :id="id" @close="close" />
-    <section v-else class="win" aria-label="Downloads">
-      <div class="tb">
-        <h1>Downloads</h1>
-        <span class="stripes"></span>
-        <button v-if="status.scan?.enabled" type="button" class="wbtn" :disabled="status.scan.scanning" :aria-label="`Scan the library now. ${scanWords}`" title="Scan now" @click="status.startScan()"><Icon name="scan" /></button>
-      </div>
-      <div class="vscroll win-scroll">
-        <template v-if="downloads.busy"><Counters /></template>
-        <DownloadDeck v-for="d in downloads.running" :key="d.id" :download="d" />
-        <section v-if="!downloads.busy" class="deck idle">
-          <div class="deck-top"><span class="led off"></span><h2 class="px">Nothing downloading</h2><span class="stripes"></span></div>
-          <p class="t2">Download an album, a track or a playlist from Search, and it shows here while it runs.</p>
-          <RouterLink class="key block" to="/search">Go to Search</RouterLink>
-        </section>
-        <section v-if="downloads.queued.length" class="col g8">
-          <h2 class="px sec">Queue · {{ downloads.queued.length }}</h2>
-          <QueueShelf />
-        </section>
-        <section class="col">
-          <h2 class="px sec under">History</h2>
-          <div v-if="downloads.loadError" class="note dl-load-err" role="alert">
-            <span class="led bad"></span>
-            <p>{{ downloads.loadError }}</p>
-            <button type="button" class="key sm" :disabled="downloads.detecting" @click="downloads.detect(true)">Retry</button>
-          </div>
-          <HistoryList v-model:cursor="cursor" />
-          <ScrollMore v-if="downloads.historyNext !== null" class="more" :load="downloads.loadMore" :count="downloads.history.length" />
-        </section>
-        <p v-if="scanWords" class="t3 sm center">{{ scanWords }}</p>
-      </div>
-    </section>
-    <NoticeSlot />
-  </div>
-  <div v-else class="page">
-    <div class="page-main col dl-main">
-      <Counters />
-      <CurrentDownload v-for="d in downloads.running" :key="d.id" :download="d" />
-      <section v-if="!downloads.busy" class="deck idle">
-        <div class="deck-top"><span class="led off"></span><h1 class="px">Nothing downloading</h1><span class="stripes"></span></div>
-        <p class="t2">Download an album, a track or a playlist from Search, and it shows here while it runs.</p>
-      </section>
-      <section class="win" aria-label="History">
-        <div class="tb"><h2>History</h2><span class="stripes"></span></div>
-        <div v-if="downloads.loadError" class="note dl-load-err" role="alert">
-          <span class="led bad"></span>
-          <p>{{ downloads.loadError }}</p>
-          <button type="button" class="key sm" :disabled="downloads.detecting" @click="downloads.detect(true)">Retry</button>
-        </div>
-        <HistoryList v-model:cursor="cursor" :selected="id" />
-        <div v-if="downloads.historyNext !== null" class="more-row"><ScrollMore :load="downloads.loadMore" :count="downloads.history.length" /></div>
-      </section>
-    </div>
-    <aside v-if="id || downloads.queued.length || downloads.deskNotice" class="page-side">
-      <NoticeSlot />
+    <div v-if="phone" class="stack">
       <DownloadPanel v-if="id" :id="id" @close="close" />
-      <section v-else-if="downloads.queued.length" class="win" aria-label="Queue">
-        <div class="tb"><h2>Queue · {{ downloads.queued.length }}</h2><span class="stripes"></span></div>
-        <div class="side"><QueueShelf /></div>
+      <section v-else class="win" aria-label="Downloads">
+        <div class="tb"><h1>Downloads</h1><span class="stripes"></span><button v-if="status.scan?.enabled" type="button" class="wbtn" :disabled="status.scan.scanning" :aria-label="`Scan the library now. ${scanWords}`" title="Scan now" @click="status.startScan()"><Icon name="scan" /></button></div>
+        <div class="vscroll win-scroll">
+          <div v-if="downloads.busy" class="counters">
+            <div class="panel cell"><div class="px num big">{{ downloads.running.length }}</div><div class="xs t2">running</div></div>
+            <div class="panel cell"><div class="px num big">{{ downloads.queued.length }}</div><div class="xs t2">queued</div></div>
+            <div class="panel cell"><div class="px num big line g8"><span v-if="failed" class="led bad"></span>{{ failed }}</div><div class="xs t2">failed, 24 hours</div></div>
+          </div>
+          <DownloadDeck v-for="d in downloads.running" :key="d.id" :download="d" />
+          <section v-if="!downloads.busy" class="deck idle"><div class="deck-top"><span class="led off"></span><h2 class="px">Nothing downloading</h2><span class="stripes"></span></div><p class="t2">Download an album, a track or a playlist from Search, and it shows here while it runs.</p><RouterLink class="key block" to="/search">Go to Search</RouterLink></section>
+          <section v-if="downloads.queued.length" class="col g8"><h2 class="px sec">Queue · {{ downloads.queued.length }}</h2><QueueShelf /></section>
+          <section class="col">
+            <h2 class="lib-h flat ph-sec">History</h2>
+            <div v-if="downloads.loadError" class="note dl-load-err" role="alert"><span class="led bad"></span><p class="grow">{{ downloads.loadError }}</p><button type="button" class="key sm" :disabled="downloads.detecting" @click="downloads.detect(true)">Retry</button></div>
+            <div class="rows ph-list">
+              <div v-for="d in downloads.history" :key="d.id" class="row ph-row">
+                <Cover :url="d.cover_url" :size="44" />
+                <RouterLink class="two plain" :to="`/downloads/${d.id}`">
+                  <span class="ttl sm-ttl"><span class="ell">{{ d.title || d.url }}</span></span>
+                  <span class="sub ell">{{ [d.artist, sources.name(d.source), finishedAt(d.finished_at, now), `By ${d.author || 'Unknown'}`].filter(Boolean).join(' · ') }}</span>
+                  <span class="line g8 extra"><span class="pill" :class="pillClass(d.status)">{{ downloadResultWord(d) }}</span><span class="xs t2 ell">{{ d.status === 'failed' ? d.error : d.status === 'partial' ? partialSummary(d).replace(' tracks', '') : originWord(d.origin, d.origin_user) }}</span></span>
+                </RouterLink>
+                <button v-if="retryable(d)" type="button" class="key icon" :aria-label="`Retry ${d.title}`" @click="downloads.retry(d.id)"><Icon name="retry" /></button>
+              </div>
+            </div>
+            <ScrollMore v-if="downloads.historyNext !== null" class="more" :load="downloads.loadMore" :count="downloads.history.length" />
+          </section>
+          <p v-if="scanWords" class="t3 sm center">{{ scanWords }}</p>
+        </div>
       </section>
-    </aside>
-  </div>
+      <NoticeSlot />
+    </div>
+    <div v-else class="page">
+      <div class="page-main col dl-main">
+        <div class="counters">
+          <div class="lcd row-lcd dl-lcd"><span class="lcd-big num">{{ downloads.running.length }}</span><span class="lcd-l">RUNNING</span></div>
+          <div class="lcd row-lcd dl-lcd"><span class="lcd-big num">{{ downloads.queued.length }}</span><span class="lcd-l">QUEUED</span></div>
+          <div class="lcd row-lcd dl-lcd"><span class="lcd-big num">{{ failed }}</span><span class="lcd-l">FAILED, 24 HOURS</span></div>
+        </div>
+        <DownloadDeck v-for="d in downloads.running" :key="d.id" :download="d" full />
+        <section v-if="!downloads.busy" class="deck idle"><div class="deck-top"><span class="led off"></span><h1 class="px">Nothing downloading</h1><span class="stripes"></span></div><p class="t2">Download an album, a track or a playlist from Search, and it shows here while it runs.</p></section>
+        <section class="win" aria-label="History">
+          <div class="tb"><h2>History</h2><span class="stripes"></span></div>
+          <div v-if="downloads.loadError" class="note dl-load-err" role="alert"><span class="led bad"></span><p class="grow">{{ downloads.loadError }}</p><button type="button" class="key sm" :disabled="downloads.detecting" @click="downloads.detect(true)">Retry</button></div>
+          <div ref="histRoot" class="rows hist-rows" role="table" aria-label="History">
+            <div class="row thead g-hist" role="row"><span role="columnheader">Finished</span><span role="columnheader">Title</span><span role="columnheader" class="opt">Source</span><span role="columnheader" class="opt">Kind</span><span role="columnheader">Result</span><span role="columnheader" class="r opt">Took</span><span role="columnheader" class="r opt">Size</span><span role="columnheader"><span class="sr">Actions</span></span></div>
+            <template v-for="(d, i) in downloads.history" :key="d.id">
+              <div class="row g-hist click" :class="{ cur: i === cursor || d.id === id }" role="row" @click="cursor = i; router.push(`/downloads/${d.id}`)">
+                <span role="cell" class="t2 num sm">{{ finishedAt(d.finished_at, now) }}</span>
+                <span role="cell" class="two"><span class="ttl sm-ttl"><span class="ell">{{ d.title || d.url }}</span></span><span class="sub ell" :class="{ 'bad-text': d.status === 'failed' }">{{ note(d) }}</span></span>
+                <span role="cell" class="two opt"><span class="src">{{ sources.name(d.source) }}</span><span class="xs t3">{{ `${originWord(d.origin, d.origin_user)} · By ${d.author || 'Unknown'}` }}</span></span>
+                <span role="cell" class="t2 sm opt">{{ kindWord(d.kind) }}</span>
+                <span role="cell"><span class="pill" :class="pillClass(d.status)">{{ downloadResultWord(d) }}</span></span>
+                <span role="cell" class="r num t2 sm opt">{{ took(d.started_at, d.finished_at) }}</span>
+                <span role="cell" class="r num t2 sm opt">{{ size(d.bytes) }}</span>
+                <span role="cell" class="r line g4 acts"><button v-if="isGroup(d)" type="button" class="key sm icon flat" :aria-expanded="expanded.includes(d.id)" :aria-label="`Albums of ${d.title}`" @click.stop="toggleGroup(d)"><Icon name="chevron" size="s" /></button><button v-if="retryable(d)" type="button" class="key sm" @click.stop="downloads.retry(d.id)"><Icon name="retry" size="s" />Retry</button></span>
+              </div>
+              <template v-if="expanded.includes(d.id)"><RouterLink v-for="c in downloads.details[d.id]?.children ?? []" :key="c.id" class="row child plain" :to="`/downloads/${c.id}`"><span class="ell">{{ c.title || c.url }}</span><span class="pill" :class="pillClass(c.status)">{{ downloadResultWord(c) }}</span></RouterLink></template>
+            </template>
+          </div>
+          <div v-if="downloads.historyNext !== null" class="pad"><ScrollMore :load="downloads.loadMore" :count="downloads.history.length" /></div>
+        </section>
+      </div>
+      <aside v-if="id || downloads.queued.length || downloads.deskNotice" class="page-side">
+        <NoticeSlot />
+        <DownloadPanel v-if="id" :id="id" @close="close" />
+        <section v-else-if="downloads.queued.length" class="win" aria-label="Queue"><div class="tb"><h2>Queue · {{ downloads.queued.length }}</h2><span class="stripes"></span></div><div class="pad"><QueueShelf /></div></section>
+      </aside>
+    </div>
   </template>
 </template>
 
 <style scoped>
-.rs .page > .dl-detect-err { flex: 1; max-width: 640px; }
-.rs .dl-detect-err .pad { padding: 14px; }
-.rs .dl-load-err { margin: 12px 14px 0; align-items: center; }
-.rs .dl-load-err p { flex: 1; }
-.rs .deck { display: flex; flex-direction: column; gap: 12px; padding: 14px; background: repeating-linear-gradient(90deg, rgba(255, 255, 255, .03) 0 1px, transparent 1px 3px), linear-gradient(160deg, color-mix(in srgb, var(--deck) 80%, #fff), var(--deck) 45%); border: 1px solid var(--ink); border-radius: 7px; box-shadow: inset 1px 1px 0 rgba(255, 255, 255, .14), 2px 4px 10px rgba(0, 0, 0, .3); }
-.rs .deck-top { display: flex; align-items: center; gap: 10px; color: var(--text-2); }
-.rs .deck-top .px, .rs .deck-top > span:not(.led):not(.stripes) { font-family: var(--label); font-size: 13px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
-.rs .deck .stripes { background: repeating-linear-gradient(90deg, rgba(0, 0, 0, .55) 0 12px, transparent 12px 17px); }
-.rs .deck-keys { display: flex; flex-wrap: wrap; gap: 12px; }
-.rs .sec { font-size: 17px; }
-.rs .under { padding-bottom: 6px; border-bottom: 2px solid var(--ink); }
-.rs .more { margin-top: 12px; }
-.rs .more-row { padding: 14px; }
-.rs .dl-main { gap: 20px; }
-.rs .side { padding: 14px; }
-.rs .idle h1, .rs .idle h2 { font-size: 15px; font-weight: 500; }
+.rs .dl-load-err { margin: 12px 14px 0; align-items: center; } .rs .ph-sec, .rs .ph-list { margin: 0 -12px; }
+.rs .sec { font-size: 17px; } .rs .more { margin-top: 12px; } .rs .dl-main { gap: 20px; } .rs .idle :is(h1, h2) { font-size: 15px; font-weight: 500; }
+.rs .counters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; } .rs .cell { padding: 8px 10px; } .rs .big { font-size: 24px; line-height: 1; }
+.rs .dl-lcd { align-items: baseline; padding: 8px 14px; } .rs .dl-lcd .lcd-big { font-size: 30px; } .rs .click { cursor: pointer; } .rs .sm-ttl { font-size: 14px; }
+.rs .ph-row { grid-template-columns: 44px minmax(0, 1fr) auto; align-items: start; padding: 10px 12px; } .rs .extra { margin-top: 3px; } .rs .acts { justify-content: flex-end; }
+.rs .child { display: flex; justify-content: space-between; gap: 12px; min-height: 44px; padding-left: 84px; }
+@media (max-width: 719px) { .rs .counters { gap: 8px; } }
 </style>

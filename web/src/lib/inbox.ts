@@ -1,26 +1,13 @@
 import type { Acceptance, Decision, MemoryEvidence, Op, OpDecision, OpName, Preview, ProposalDetail, ProposalEvent, ProposalState, ProposalSummary } from '../api/agents'
+import { baseName, sameList } from './async'
 import { fieldLabel } from './tags'
 
-const base = (path: string) => path.split('/').pop() || path
-
-export function previewCounts(preview: Preview) {
-  return {
-    files: preview.files.filter((f) => f.keys.length > 0 || f.cover_before !== f.cover_after).length,
-    tags: preview.files.reduce((n, f) => n + f.keys.length, 0),
-    folder: preview.folder.filter((f) => f.before !== f.after).length,
-  }
-}
-
-export const fieldGroups = {
-  artists: 'Artists',
-  release: 'Release',
-  credits: 'Credits',
-  tracks: 'Tracks',
-  ids: 'MusicBrainz IDs',
-  artwork: 'Artwork',
-  other: 'Other tags',
-}
-
+export const previewCounts = (preview: Preview) => ({
+  files: preview.files.filter((f) => f.keys.length > 0 || f.cover_before !== f.cover_after).length,
+  tags: preview.files.reduce((n, f) => n + f.keys.length, 0),
+  folder: preview.folder.filter((f) => f.before !== f.after).length,
+})
+export const fieldGroups = { artists: 'Artists', release: 'Release', credits: 'Credits', tracks: 'Tracks', ids: 'MusicBrainz IDs', artwork: 'Artwork', other: 'Other tags' }
 export function fieldGroup(op: Op): keyof typeof fieldGroups {
   if (op.type === 'cover') return 'artwork'
   const key = (op.field ?? op.tag_key ?? '').toLowerCase().replace(/[ _-]/g, '')
@@ -31,130 +18,71 @@ export function fieldGroup(op: Op): keyof typeof fieldGroups {
   if (/^(album.*|original(date|year)|release.*|date|year|genre|style|mood|label|publisher|catalog(number|no)|barcode|compilation|media|copyright|script|language|replaygainalbum.*)$/.test(key)) return 'release'
   return 'other'
 }
-
-// trackLabel names a track by its file, from whichever record still has the path.
 export function trackLabel(d: ProposalDetail, trackId: number): string {
-  const previews = [d.live?.preview, d.current.preview].filter((p): p is Preview => !!p)
-  for (const p of previews) {
-    const f = p.files.find((x) => x.track_id === trackId)
-    if (f) return base(f.path)
-  }
+  const f = d.live?.preview?.files.find((x) => x.track_id === trackId) ?? d.current.preview?.files.find((x) => x.track_id === trackId)
+  if (f) return baseName(f.path)
   const b = d.current.base.find((x) => x.track_id === trackId)
-  return b?.path ? base(b.path) : `Track ${trackId}`
+  return b?.path ? baseName(b.path) : `Track ${trackId}`
 }
-
-// opLabel is the field an op changes, in the editor's words where it has them.
-export function opLabel(op: Pick<OpName, 'id' | 'type' | 'field' | 'tag_key' | 'action'>): string {
-  if (op.type === 'cover') return op.action === 'remove' ? 'Remove cover' : 'Replace cover'
-  if (op.field) return fieldLabel(op.field)
-  return op.tag_key ?? op.id
-}
-
+export const opLabel = (op: Pick<OpName, 'id' | 'type' | 'field' | 'tag_key' | 'action'>) =>
+  op.type === 'cover' ? (op.action === 'remove' ? 'Remove cover' : 'Replace cover') : op.field ? fieldLabel(op.field) : (op.tag_key ?? op.id)
 export function opName(ops: Op[], id: string, decisions: OpDecision[] = []): string {
   const op = ops.find((item) => item.id === id)
   if (op) return opLabel(op)
-  const decision = decisions.find((item) => item.id === id)
-  if (decision && (decision.type === 'cover' || decision.field || decision.tag_key)) return opLabel(decision)
-  return fieldLabel(id)
+  const d = decisions.find((item) => item.id === id)
+  return d && (d.type === 'cover' || d.field || d.tag_key) ? opLabel(d) : fieldLabel(id)
 }
-
-// wasLine says what the tracks hold now, under a proposed value. Nothing shows when Shelf couldn't read them.
 export function wasLine(before: (string[] | undefined)[]): string {
   const known = before.filter((v): v is string[] => !!v)
-  if (known.length === 0) return ''
-  const first = known[0]!
-  if (known.some((v) => v.length !== first.length || v.some((x, i) => x !== first[i]))) return 'Was different on each track'
-  return first.length ? `Was ${first.join(' / ')}` : 'Was empty'
+  if (!known.length) return ''
+  return known.some((v) => !sameList(v, known[0]!)) ? 'Was different on each track' : known[0]!.length ? `Was ${known[0]!.join(' / ')}` : 'Was empty'
 }
-
 export const isLong = (op: Op) => op.type === 'tag' && /lyrics/i.test(op.field ?? op.tag_key ?? '')
+export const stateWord = (p: Pick<ProposalSummary, 'state' | 'changes_requested'>) =>
+  p.state === 'withdrawn' ? 'Withdrawn' : p.state === 'reviewed' ? 'Reviewed' : p.changes_requested ? 'Changes requested' : 'Pending'
+export const stateClass = (s: ProposalState, changesRequested = false) =>
+  s === 'withdrawn' ? 'canceled' : s === 'reviewed' ? 'done' : changesRequested ? 'partial' : 'queued'
 
-export function stateWord(p: Pick<ProposalSummary, 'state' | 'changes_requested'>): string {
-  if (p.state === 'withdrawn') return 'Withdrawn'
-  if (p.state === 'reviewed') return 'Reviewed'
-  return p.changes_requested ? 'Changes requested' : 'Pending'
-}
+const decisions: Record<Decision, [string, string]> = { pending: ['Pending', 'queued'], accepted: ['Accepted', 'done'], declined: ['Declined', 'failed'], superseded: ['Superseded', 'skipped'] }
+export const decisionWord = (d: Decision) => decisions[d][0]
+export const decisionClass = (d: Decision) => decisions[d][1]
+export const summaryText = (s: ProposalSummary['summary']) => (['pending', 'accepted', 'declined', 'superseded'] as const).filter((k) => s[k] > 0).map((k) => `${s[k]} ${k}`).join(' · ')
 
-export function stateClass(s: ProposalState, changesRequested = false): string {
-  if (s === 'withdrawn') return 'canceled'
-  if (s === 'reviewed') return 'done'
-  return changesRequested ? 'partial' : 'queued'
-}
-
-const decisions: Record<Decision, string> = { pending: 'Pending', accepted: 'Accepted', declined: 'Declined', superseded: 'Superseded' }
-export const decisionWord = (d: Decision) => decisions[d]
-export const decisionClass = (d: Decision) => (d === 'accepted' ? 'done' : d === 'declined' ? 'failed' : d === 'superseded' ? 'skipped' : 'queued')
-
-// summaryText counts a proposal's fields by decision: "2 pending · 1 accepted".
-export function summaryText(s: ProposalSummary['summary']): string {
-  return (['pending', 'accepted', 'declined', 'superseded'] as const)
-    .filter((k) => s[k] > 0)
-    .map((k) => `${s[k]} ${k}`)
-    .join(' · ')
-}
-
-// outcome says what the library did with an acceptance. Accepted means approved, not written.
-export function outcomeWord(a: Acceptance): string {
-  const o = a.outcome
-  if (o.expired) return 'Left the history'
-  if (o.undone) return 'Undone'
-  switch (o.state) {
-    case 'done': return 'Written'
-    case 'partial': return 'Partly written'
-    case 'failed': return 'Failed'
-    case 'writing': return 'Writing'
-    case 'undone': return 'Undone'
-    case 'expired': return 'Left the history'
-    default: return 'Queued'
-  }
-}
-
-export function outcomeClass(a: Acceptance): string {
-  const o = a.outcome
-  if (o.expired || o.undone || o.state === 'undone' || o.state === 'expired') return 'canceled'
-  if (o.state === 'done') return 'done'
-  if (o.state === 'partial') return 'partial'
-  if (o.state === 'failed') return 'failed'
-  if (o.state === 'writing') return 'run'
-  return 'queued'
-}
+const outcomeMap: Record<string, [string, string]> = { done: ['Written', 'done'], partial: ['Partly written', 'partial'], failed: ['Failed', 'failed'], writing: ['Writing', 'run'], undone: ['Undone', 'canceled'], expired: ['Left the history', 'canceled'] }
+const outcomeKey = (a: Acceptance) => (a.outcome.expired ? 'expired' : a.outcome.undone ? 'undone' : (a.outcome.state ?? ''))
+export const outcomeWord = (a: Acceptance) => outcomeMap[outcomeKey(a)]?.[0] ?? 'Queued'
+export const outcomeClass = (a: Acceptance) => outcomeMap[outcomeKey(a)]?.[1] ?? 'queued'
 
 const eventWords: Record<string, string> = {
-  proposal_created: 'proposed',
-  proposal_revised: 'revised the proposal',
-  proposal_edited: 'edited values',
-  proposal_withdrawn: 'withdrew the proposal',
-  comment: 'commented',
-  changes_requested: 'requested changes',
-  accepted: 'accepted',
-  declined: 'declined',
-  outcome: 'reported the outcome',
+  proposal_created: 'proposed', proposal_revised: 'revised the proposal', proposal_edited: 'edited values',
+  proposal_withdrawn: 'withdrew the proposal', comment: 'commented', changes_requested: 'requested changes',
+  accepted: 'accepted', declined: 'declined', outcome: 'reported the outcome',
 }
-
-// eventLine is one entry of the discussion, without its body.
 export function eventLine(e: ProposalEvent, ops: Op[] = [], decisions: OpDecision[] = []): string {
   const actor = e.actor_kind === 'system' ? 'Shelf' : e.actor || (e.actor_kind === 'agent' ? 'Agent' : 'Unknown')
-  const what = eventWords[e.kind] ?? e.kind.replace(/_/g, ' ')
-  const data = e.data ?? {}
-  const names = Array.isArray(data.ops) ? ` ${(data.ops as string[]).map((id) => opName(ops, id, decisions)).join(', ')}` : ''
+  const what = eventWords[e.kind] ?? e.kind.replace(/_/g, ' '), data = e.data ?? {}
   if (e.kind === 'proposal_revised' || e.kind === 'proposal_edited') return `${actor} ${what}: revision ${String(data.from ?? '?')} to ${String(data.to ?? '?')}`
   if (e.kind === 'outcome') return `${actor}: change ${String(data.change_id ?? '')} ${String(data.state ?? '')}${data.undone ? ', undone' : ''}`
+  const names = Array.isArray(data.ops) ? ` ${(data.ops as string[]).map((id) => opName(ops, id, decisions)).join(', ')}` : ''
   return `${actor} ${what}${names}`
 }
-
-export function decidedLine(op: OpDecision): string {
-  if (op.decision === 'pending' || !op.decided_by) return ''
-  return `${decisionWord(op.decision)} by ${op.decided_by}${op.decided_rev ? ` at revision ${op.decided_rev}` : ''}`
-}
-
-// evidenceText names one memory evidence item; a proposal gets a link beside it.
-export function evidenceText(e: MemoryEvidence): string {
-  if (e.proposal != null) return `Proposal ${e.proposal}`
-  if (e.event != null) return `Event ${e.event}`
-  if (e.change != null) return `Library change ${e.change}`
-  if (e.note) return e.note
-  return JSON.stringify(e)
-}
-
-// coverSrc shows a cover hash from the library's cover store; "" is no cover.
+export const decidedLine = (op: OpDecision) => op.decision === 'pending' || !op.decided_by ? '' : `${decisionWord(op.decision)} by ${op.decided_by}${op.decided_rev ? ` at revision ${op.decided_rev}` : ''}`
+export const evidenceText = (e: MemoryEvidence) => e.proposal != null ? `Proposal ${e.proposal}` : e.event != null ? `Event ${e.event}` : e.change != null ? `Library change ${e.change}` : e.note ?? JSON.stringify(e)
 export const coverSrc = (hash: string) => (hash ? `/api/library/covers/${encodeURIComponent(hash)}` : '')
+export function shortPaths(paths: string[]): Record<string, string> {
+  const unique = [...new Set(paths)], split = unique.map((p) => p.split('/').filter(Boolean)), depth = new Array<number>(unique.length).fill(1)
+  let groups = [unique.map((_, i) => i)]
+  for (let k = 1; groups.length; k++) {
+    const next: number[][] = []
+    for (const group of groups) {
+      const buckets = new Map<string, number[]>()
+      for (const idx of group) {
+        const segs = split[idx]!, key = segs.length ? segs.slice(-k).join('/') : unique[idx]!
+        const b = buckets.get(key); if (b) b.push(idx); else buckets.set(key, [idx])
+      }
+      for (const b of buckets.values()) if (b.length > 1 && b.some((idx) => split[idx]!.length > k)) { for (const idx of b) depth[idx] = k + 1; next.push(b) }
+    }
+    groups = next
+  }
+  return Object.fromEntries(unique.map((p, i) => [p, split[i]!.length ? split[i]!.slice(-depth[i]!).join('/') : p]))
+}

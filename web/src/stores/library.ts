@@ -1,42 +1,21 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { errorText, get } from '../api/client'
 import type { LibraryAlbum, LibraryFilters, LibraryIndex, LibraryPage } from '../api/types'
+import type { KnownField } from '../lib/tags'
 
 export type LibrarySort = 'album' | 'artist' | 'year' | 'added'
 
-const pageSize = 100
-const searchWait = 250
-
-// The album list and what the filter menu offers.
 export const useLibrary = defineStore('library', () => {
-  const albums = ref<LibraryAlbum[]>([])
-  const total = ref(0)
-  const loading = ref(false)
-  const error = ref('')
-  const query = ref('')
-  const filter = ref('all')
-  const folder = ref('')
-  // A source's ID, or 'none' for the albums no source is known for.
-  const source = ref('')
-  // A release type, lower case, or 'none' for the albums with no type.
-  const type = ref('')
-  const sort = ref<LibrarySort>('album')
-  const filters = ref<LibraryFilters | null>(null)
-  const index = ref<LibraryIndex | null>(null)
-  let controller: AbortController | null = null
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let indexInFlight: Promise<void> | null = null
-  let loaded = false
-  let stale = false
-  let walkGen = 0
-  let filtersSeq = 0
-  let indexSeq = 0
-  let sseIndexing: boolean | null = null
+  const albums = shallowRef<LibraryAlbum[]>([]), total = ref(0), loading = ref(false), error = ref('')
+  const query = ref(''), filter = ref('all'), folder = ref(''), source = ref(''), type = ref(''), sort = ref<LibrarySort>('album')
+  const filters = ref<LibraryFilters | null>(null), index = ref<LibraryIndex | null>(null), knownKeys = shallowRef<KnownField[] | null>([])
+  let controller: AbortController | null = null, timer: ReturnType<typeof setTimeout> | undefined, keysLoaded = false, keysInFlight: Promise<void> | null = null
+  let indexInFlight: Promise<void> | null = null, loaded = false, stale = false, walkGen = 0, filtersSeq = 0, indexSeq = 0, sseIndexing: boolean | null = null, listKey = ''
 
+  const currentKey = () => JSON.stringify([query.value.trim(), filter.value, folder.value, source.value, type.value, sort.value])
   function address(offset: number) {
-    const p = new URLSearchParams({ sort: sort.value, limit: String(pageSize), offset: String(offset) })
-    // Newest first is what a year or a date is sorted for.
+    const p = new URLSearchParams({ sort: sort.value, limit: '100', offset: String(offset) })
     if (sort.value === 'year' || sort.value === 'added') p.set('order', 'desc')
     if (query.value.trim()) p.set('q', query.value.trim())
     if (filter.value !== 'all') p.set('filter', filter.value)
@@ -45,109 +24,49 @@ export const useLibrary = defineStore('library', () => {
     if (type.value) p.set('type', type.value)
     return `/api/library/albums?${p}`
   }
-
   async function fetchPage(offset: number) {
-    controller?.abort()
-    const mine = new AbortController()
-    controller = mine
-    const gen = walkGen
-    loading.value = true
-    error.value = ''
-    let reloadAfter = false
+    const reqKey = currentKey()
+    if (offset > 0 && reqKey !== listKey) return
+    if (offset === 0) clearTimeout(timer)
+    controller?.abort(); const mine = (controller = new AbortController()), gen = walkGen
+    loading.value = true; error.value = ''; let reloadAfter = false
     try {
       const page = await get<LibraryPage>(address(offset), mine.signal)
+      if (offset > 0 && (reqKey !== listKey || reqKey !== currentKey())) return
       albums.value = offset === 0 ? page.albums : [...albums.value, ...page.albums]
-      total.value = page.total
-      loaded = true
-      if (gen !== walkGen) {
-        stale = true
-        reloadAfter = offset === 0 && controller === mine
-      } else {
-        stale = false
-      }
-    } catch (err) {
-      if (!mine.signal.aborted) error.value = errorText(err)
-    } finally {
-      if (controller === mine) loading.value = false
-    }
-    if (reloadAfter) {
-      await Promise.allSettled([fetchPage(0), loadFilters()])
-    }
+      if (offset === 0) listKey = reqKey
+      total.value = page.total; loaded = true; stale = gen !== walkGen; reloadAfter = stale && offset === 0 && controller === mine
+    } catch (err) { if (!mine.signal.aborted) error.value = errorText(err) }
+    finally { if (controller === mine) loading.value = false }
+    if (reloadAfter) await Promise.allSettled([fetchPage(0), loadFilters()])
   }
-
-  const load = () => fetchPage(0)
-  const more = () => fetchPage(albums.value.length)
+  const load = () => fetchPage(0), more = () => fetchPage(albums.value.length)
   const hasMore = computed(() => albums.value.length < total.value)
-
-  function search(text: string) {
-    query.value = text
-    clearTimeout(timer)
-    timer = setTimeout(() => void load(), searchWait)
+  const filtering = computed(() => filter.value !== 'all' || folder.value !== '' || source.value !== '' || type.value !== '')
+  const search = (text: string) => { query.value = text; clearTimeout(timer); timer = setTimeout(() => void load(), 250) }
+  const setSort = (s: LibrarySort) => { sort.value = s; void load() }
+  const setFilter = (f: string, inFolder = '', fromSource = '', ofType = '') => { filter.value = f; folder.value = inFolder; source.value = fromSource; type.value = ofType; void load() }
+  const clear = () => { query.value = ''; setFilter('all') }
+  const loadFilters = async () => { const seq = ++filtersSeq, next = await get<LibraryFilters>('/api/library/filters'); if (seq === filtersSeq) filters.value = next }
+  function loadKeys() {
+    if (keysLoaded) return Promise.resolve()
+    if (keysInFlight) return keysInFlight
+    return (keysInFlight = get<{ fields: KnownField[] }>('/api/library/keys').then(
+      (a) => { knownKeys.value = a.fields; keysLoaded = true },
+      () => { knownKeys.value = null },
+    ).finally(() => { keysInFlight = null }))
   }
-
-  function setSort(s: LibrarySort) {
-    sort.value = s
-    void load()
-  }
-
-  function setFilter(f: string, inFolder = '', fromSource = '', ofType = '') {
-    filter.value = f
-    folder.value = inFolder
-    source.value = fromSource
-    type.value = ofType
-    void load()
-  }
-
-  function clear() {
-    query.value = ''
-    setFilter('all')
-  }
-
-  async function loadFilters() {
-    const seq = ++filtersSeq
-    const next = await get<LibraryFilters>('/api/library/filters')
-    if (seq === filtersSeq) filters.value = next
-  }
-
-  async function loadIndex() {
+  function loadIndex() {
     if (indexInFlight) return indexInFlight
     const seq = ++indexSeq
-    indexInFlight = (async () => {
-      try {
-        const next = await get<LibraryIndex>('/api/library/index')
-        if (seq === indexSeq) index.value = next
-      } finally {
-        indexInFlight = null
-      }
-    })()
-    return indexInFlight
+    return (indexInFlight = get<LibraryIndex>('/api/library/index').then((next) => { if (seq === indexSeq) index.value = next }).finally(() => { indexInFlight = null }))
   }
-
-  function ensureLoaded() {
-    if (!loaded || stale) {
-      return Promise.allSettled([load(), loadFilters(), loadIndex()])
-    }
-    return Promise.allSettled([filters.value ? Promise.resolve() : loadFilters(), index.value ? Promise.resolve() : loadIndex()])
-  }
-
-  // A walk that ends changes what the list holds, and one running on an empty
-  // index fills it as it goes. Only refetch immediately when the Library list
-  // has been loaded; otherwise mark stale so the next visit reloads cleanly.
+  const ensureLoaded = () => !loaded || stale ? Promise.allSettled([load(), loadFilters(), loadIndex()]) : Promise.allSettled([filters.value ? Promise.resolve() : loadFilters(), index.value ? Promise.resolve() : loadIndex()])
   function applyIndex(next: LibraryIndex) {
-    indexSeq++
-    // Track walk transitions from SSE events independently of HTTP loadIndex polls.
-    const ended = !next.indexing && (sseIndexing ?? true)
-    sseIndexing = next.indexing
-    index.value = next
-    if (ended) {
-      walkGen++
-      if (loaded) void Promise.allSettled([load(), loadFilters()])
-      else stale = true
-    }
+    indexSeq++; const ended = !next.indexing && (sseIndexing ?? true); sseIndexing = next.indexing; index.value = next
+    if (ended) { walkGen++; if (loaded) void Promise.allSettled([load(), loadFilters()]); else stale = true }
     return ended
   }
 
-  const filtering = computed(() => filter.value !== 'all' || folder.value !== '' || source.value !== '' || type.value !== '')
-
-  return { albums, total, loading, error, query, filter, folder, source, type, sort, filters, index, hasMore, filtering, load, more, search, setSort, setFilter, clear, loadFilters, loadIndex, ensureLoaded, applyIndex }
+  return { albums, total, loading, error, query, filter, folder, source, type, sort, filters, index, knownKeys, hasMore, filtering, load, more, search, setSort, setFilter, clear, loadFilters, loadIndex, loadKeys, ensureLoaded, applyIndex }
 })

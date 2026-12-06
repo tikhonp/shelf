@@ -262,3 +262,47 @@ test('saveCoverAlone clears cover_v so the editor fetches the replaced cover whi
   expect(e.staged).toBe(1)
   expect(e.tracks[0]?.revision).toBe('r1-new')
 })
+
+test('a completed save reconciles only its originating album and preserves another open album', async () => {
+  const { e } = await opened({
+    '/api/library/albums/8': album(8, [track(11), track(12)]),
+    '/api/library/albums/8/suggestions': noSuggestions,
+  })
+  e.edit('album', ['Saved A'])
+  await e.save()
+  await e.open(8)
+  e.edit('album', ['Draft B'])
+  expect(e.staged).toBe(1)
+
+  e.applyChange(change({ id: 1, album_id: 7, state: 'done' }))
+  await flushPromises()
+  expect(e.album?.id).toBe(8)
+  expect(e.staged).toBe(1)
+  expect(e.held[7]?.stage).toEqual({})
+})
+
+test('a Save started on album A does not submit album B if the album switches during cover revision sync', async () => {
+  let changeAttempts = 0
+  let resolveSync!: (v: unknown) => void
+  const { e, calls } = await opened({
+    '/api/library/albums/8': album(8, [track(11), track(12)]),
+    '/api/library/albums/8/suggestions': noSuggestions,
+    '/api/library/changes/1': () => (++changeAttempts === 1 ? new Reply(500, { error: 'boom' }) : new Promise((r) => { resolveSync = r })),
+  })
+  e.edit('album', ['Draft A'])
+  await e.saveCoverAlone('up1')
+  e.applyChange(change({ id: 1, album_id: 7, state: 'done', cover: true }))
+  await flushPromises()
+  expect(e.outcome?.ok).toBe(false)
+
+  const pendingSave = e.save()
+  await e.open(8)
+  e.edit('album', ['Draft B'])
+  resolveSync(change({ id: 1, album_id: 7, state: 'done', cover: true, files: [] }))
+  await pendingSave
+  await flushPromises()
+
+  expect(calls.some((c) => c.url === '/api/library/albums/8/save')).toBe(false)
+  expect(e.album?.id).toBe(8)
+  expect(e.staged).toBe(1)
+})
