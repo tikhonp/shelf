@@ -16,7 +16,7 @@ FROM golang:${GO_VERSION}-alpine AS base
 # dev: the compose stack's hot-reload container. goose matches the version
 # in go.mod.
 FROM base AS dev
-RUN go install github.com/air-verse/air@v1.67.4 && \
+RUN go install github.com/air-verse/air@v1.67.5 && \
     go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -73,7 +73,7 @@ RUN --mount=type=cache,target=/go/pkg/mod/ \
 # `docker buildx imagetools inspect ghcr.io/worldobservationlog/wrapper-lite:latest`.
 # tini is PID 1, so it reaps the wrapper-lite processes a SIGKILL orphans,
 # and passes Docker's SIGTERM to the supervisor.
-FROM ghcr.io/worldobservationlog/wrapper-lite@sha256:fa16685e73c95cce0400dce6eda3c6c8e524d16e9a2b146d9112d2f9df2d97a4 AS wrapper
+FROM ghcr.io/worldobservationlog/wrapper-lite@sha256:5f9783319471b3fd931a1ed5191f1cc43c16601f0b1b4f5721b23c6588e1ef4b AS wrapper
 RUN apt-get update && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/*
 COPY --from=build-wrapper /out/shelf-wrapper /usr/local/bin/shelf-wrapper
 ARG APP_VERSION=dev
@@ -98,7 +98,7 @@ CMD []
 # amdl and the Qobuz segmented fallback call ffmpeg. amdl is the upstream
 # static binary. chromaprint ships fpcalc, which the library's AcoustID
 # lookups call.
-FROM alpine:3.24 AS prod
+FROM alpine:3.25 AS prod
 RUN apk add --no-cache ca-certificates chromaprint ffmpeg tzdata
 COPY --from=ghcr.io/zhaarey/apple-music-downloader:0.1.4 /usr/local/bin/amdl /usr/local/bin/amdl
 COPY --from=build /out/shelf /usr/local/bin/shelf

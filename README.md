@@ -37,7 +37,7 @@ Container images are published to GitHub Container Registry:
 - `ghcr.io/tikhonp/shelf` (`linux/amd64`, `linux/arm64`)
 - `ghcr.io/tikhonp/shelf-wrapper` (`linux/amd64`, optional, required only for Apple Music downloads)
 
-Prebuilt static `shelf` binaries and SHA-256 checksums for Linux and macOS are attached to each [GitHub Release](https://github.com/tikhonp/shelf/releases). Native runs need `ffmpeg` on `PATH` for ReplayGain, transcoding, and cover checks, plus `fpcalc` (Chromaprint) if you set `SHELF_ACOUSTID_KEY`.
+Each tagged release has notes and container image tags on [GitHub Releases](https://github.com/tikhonp/shelf/releases). To run Shelf natively instead of in Docker, build it from source with `npm --prefix web run build` and `go build ./cmd/shelf`, and install `ffmpeg` on `PATH` for ReplayGain, transcoding, and cover checks, plus `fpcalc` for `SHELF_ACOUSTID_KEY`.
 
 ## Configuration
 

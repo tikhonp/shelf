@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Match the Node version in the Dockerfile's web stage.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         timeout-minutes: 10
         with:
           node-version: 26
@@ -200,7 +200,7 @@ jobs:
             VCS_REF=${{ github.sha }}
           tags: ${{ steps.version.outputs.wrapper_tags }}
 
-  # Creates a GitHub Release on v* tags with prebuilt static binaries and checksums.
+  # Creates a GitHub Release on v* tags with container image notes.
   release:
     needs: [test, lint, web, image]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
@@ -215,54 +215,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        timeout-minutes: 10
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        timeout-minutes: 10
-        with:
-          node-version: 26
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build embedded web UI
-        run: |
-          npm --prefix web ci
-          npm --prefix web run build
-
-      - name: Build release archives
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -eu
-          if ! printf '%s' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'; then
-            echo "::error::invalid release tag format: $TAG"
-            exit 1
-          fi
-          mkdir -p dist
-
-          build_shelf() {
-            goos="$1"
-            goarch="$2"
-            stage=$(mktemp -d)
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
-              -ldflags "-s -w -X github.com/tikhonp/shelf/internal/platform/obs.AppVersion=${TAG}" \
-              -o "$stage/shelf" ./cmd/shelf
-            cp README.md LICENSE.md "$stage/"
-            tar -C "$stage" -czf "dist/shelf_${TAG}_${goos}_${goarch}.tar.gz" shelf README.md LICENSE.md
-            rm -rf "$stage"
-          }
-
-          build_shelf linux amd64
-          build_shelf linux arm64
-          build_shelf darwin amd64
-          build_shelf darwin arm64
-
-          (cd dist && sha256sum *.tar.gz > checksums.txt)
-
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -270,6 +222,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
+          if ! printf '%s' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'; then
+            echo "::error::invalid release tag format: $TAG"
+            exit 1
+          fi
           REPO_LOWER=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
           NOTES=$(cat <<EOF
           ### Container images
@@ -295,10 +251,10 @@ jobs:
               ;;
           esac
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            echo "Release ${TAG} already exists"
           else
             # shellcheck disable=SC2086
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" \
               --verify-tag \
               --title "$TAG" \
               --notes "$NOTES" \

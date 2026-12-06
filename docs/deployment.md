@@ -6,10 +6,10 @@ Music Shelf runs as a Docker container next to Navidrome, or as a standalone bin
 
 | Package | Built from | Platforms | Runs as |
 | --- | --- | --- | --- |
-| `ghcr.io/tikhonp/shelf` | `Dockerfile`, target `prod`: `alpine:3.24` with `ca-certificates`, `chromaprint` (`fpcalc`), `ffmpeg`, `tzdata`, `amdl` from `ghcr.io/zhaarey/apple-music-downloader:0.1.4`, and the `shelf` binary | `linux/amd64`, `linux/arm64` | `10001:10001` |
+| `ghcr.io/tikhonp/shelf` | `Dockerfile`, target `prod`: `alpine:3.25` with `ca-certificates`, `chromaprint` (`fpcalc`), `ffmpeg`, `tzdata`, `amdl` from `ghcr.io/zhaarey/apple-music-downloader:0.1.4`, and the `shelf` binary | `linux/amd64`, `linux/arm64` | `10001:10001` |
 | `ghcr.io/tikhonp/shelf-wrapper` | `Dockerfile`, target `wrapper`: pinned `ghcr.io/worldobservationlog/wrapper-lite` plus `tini` and `shelf-wrapper` | `linux/amd64` only | `root`, privileged |
 
-Pushes to `main` publish `:main` and `:<sha>`. Pushing a `vX.Y.Z` tag such as `v1.3.0` publishes `:<tag>` (and advances `:v<major>.<minor>`, `:v<major>`, and `:latest` when it is the highest stable release in that scope) and creates a GitHub Release with prebuilt static `shelf` binaries for Linux and macOS plus `checksums.txt`. The GitHub workflow also supports `workflow_dispatch` to rebuild a branch or tag manually.
+Pushes to `main` publish `:main` and `:<sha>`. Pushing a `vX.Y.Z` tag such as `v1.3.0` publishes `:<tag>`, advances `:v<major>.<minor>`, `:v<major>`, and `:latest` when it is the highest stable release in that scope, and creates a GitHub Release with release notes and container image tags. The GitHub workflow also supports `workflow_dispatch` to rebuild a branch or tag manually.
 
 When deploying `shelf-wrapper` alongside `shelf`, keep both images on the same version tag because they share the control API types.
 
@@ -17,9 +17,9 @@ When deploying `shelf-wrapper` alongside `shelf`, keep both images on the same v
 
 ### Running the standalone binary
 
-Download the archive for your OS and architecture from GitHub Releases and verify `checksums.txt`. On macOS, remove the quarantine attribute on the unsigned binary before running it (`xattr -d com.apple.quarantine ./shelf`). Set `SHELF_DATA_DIR` and `SHELF_MUSIC_DIR` to writable directories, then run `shelf serve`.
+Shelf publishes container images only. To run a standalone binary, build the embedded web UI and Go binary from source with `npm --prefix web ci && npm --prefix web run build` and `CGO_ENABLED=0 go build ./cmd/shelf`. Set `SHELF_DATA_DIR` and `SHELF_MUSIC_DIR` to writable directories, then run `./shelf serve`.
 
-Install `ffmpeg` on `PATH` for ReplayGain, browser transcoding, and cover checks. Install `fpcalc` (from Chromaprint) if you configure `SHELF_ACOUSTID_KEY`. For Apple Music downloads, `amdl` must also be on `PATH`.
+Install `ffmpeg` on `PATH` for ReplayGain, browser transcoding, and cover checks. Install `fpcalc` from Chromaprint if you configure `SHELF_ACOUSTID_KEY`. For Apple Music downloads, `amdl` must also be on `PATH`.
 
 ## Docker Compose
 
