@@ -86,7 +86,7 @@ func New() *Module {
 		ReconcileEvery:    5 * time.Minute,
 		ReconcileDebounce: 2 * time.Second,
 		limits:            limits,
-		limiter:           newLimiter(limits.RateLimit, limits.RateBurst),
+		limiter:           newLimiter(limits.RateLimit),
 		gate:              make(chan struct{}, 1),
 		reconcileGate:     make(chan struct{}, 1),
 	}
@@ -132,7 +132,7 @@ func (m *Module) init(d deps) error {
 		return errors.New("agents: no database")
 	}
 	m.enabled, m.limits, m.public, m.log, m.db, m.hub, m.accounts = d.enabled, d.limits.WithDefaults(), d.public, d.log, d.db, d.hub, d.accounts
-	m.limiter = newLimiter(m.limits.RateLimit, m.limits.RateBurst)
+	m.limiter = newLimiter(m.limits.RateLimit)
 	if m.log == nil {
 		m.log = slog.Default()
 	}
@@ -153,12 +153,12 @@ func (m *Module) Routes(api *echo.Group) {
 }
 
 // BodyLimits lets cover uploads and proposals past the platform's 1 MiB.
-func (m *Module) BodyLimits() map[string]int64 {
+func (*Module) BodyLimits() map[string]int64 {
 	return map[string]int64{
 		"/api/agent/v1/covers":                  uploadLimit + 1<<20,
-		"/api/agent/v1/proposals":               m.limits.ProposalBodyLimit,
-		"/api/agent/v1/proposals/:id/revisions": m.limits.ProposalBodyLimit,
-		"/api/inbox/proposals/:id/revisions":    m.limits.ProposalBodyLimit,
+		"/api/agent/v1/proposals":               proposalBodyLimit,
+		"/api/agent/v1/proposals/:id/revisions": proposalBodyLimit,
+		"/api/inbox/proposals/:id/revisions":    proposalBodyLimit,
 	}
 }
 

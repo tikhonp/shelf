@@ -17,6 +17,17 @@ import (
 	"github.com/tikhonp/shelf/internal/libraryport"
 )
 
+const (
+	maxTitle          = 200
+	maxReason         = 4000
+	maxUncertainties  = 2000
+	maxBody           = 4000
+	maxGroup          = 100
+	proposalBodyLimit = 8 << 20
+	maxAgentRevisions = 50
+	maxAgentComments  = 100
+)
+
 type textFields struct {
 	Title         string      `json:"title"`
 	Reason        string      `json:"reason"`
@@ -42,15 +53,15 @@ type reviseBody struct {
 	textFields
 }
 
-func (m *Module) checkText(t *textFields) error {
-	if n := utf8.RuneCountInString(t.Title); n < 1 || n > m.limits.MaxTitle {
-		return invalid("title has 1 to %d characters", m.limits.MaxTitle)
+func checkText(t *textFields) error {
+	if n := utf8.RuneCountInString(t.Title); n < 1 || n > maxTitle {
+		return invalid("title has 1 to %d characters", maxTitle)
 	}
-	if n := utf8.RuneCountInString(t.Reason); n < 1 || n > m.limits.MaxReason {
-		return invalid("reason has 1 to %d characters", m.limits.MaxReason)
+	if n := utf8.RuneCountInString(t.Reason); n < 1 || n > maxReason {
+		return invalid("reason has 1 to %d characters", maxReason)
 	}
-	if utf8.RuneCountInString(t.Uncertainties) > m.limits.MaxUncertainties {
-		return invalid("uncertainties has at most %d characters", m.limits.MaxUncertainties)
+	if utf8.RuneCountInString(t.Uncertainties) > maxUncertainties {
+		return invalid("uncertainties has at most %d characters", maxUncertainties)
 	}
 	if t.Confidence != nil && (*t.Confidence < 0 || *t.Confidence > 100) {
 		return invalid("confidence is 0 to 100")
@@ -59,7 +70,7 @@ func (m *Module) checkText(t *textFields) error {
 		t.Evidence = []Evidence{}
 	}
 	normalize(t.Ops)
-	return checkEvidence(t.Evidence, m.limits.MaxEvidence)
+	return checkEvidence(t.Evidence)
 }
 
 var errNoLibrary = fail(http.StatusServiceUnavailable, "unavailable", "the library is not available")
@@ -91,7 +102,7 @@ type prepared struct {
 // ops touch, and of every track for a cover op. fresh are the ops an agent
 // sent new or changed. Each must change the files, so an agent can't fill
 // the Inbox with values the files already hold.
-func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album libraryport.Album, ops []Op, pending []string, base []BaseTrack, checkBase bool, fresh []string, scope opCheckScope) (prepared, error) {
+func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album libraryport.Album, ops []Op, pending []string, base []BaseTrack, checkBase bool, fresh []string) (prepared, error) {
 	p := prepared{album: album, ops: ops, pending: pending, digests: map[string]string{}, fps: map[string]string{}}
 	tracks := map[int64]libraryport.Track{}
 	paths := map[int64]string{}
@@ -118,7 +129,7 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 			}
 		}
 	}
-	if err := checkOpsWithScope(ops, validationTracks, m.limits, scope); err != nil {
+	if err := checkOps(ops, validationTracks); err != nil {
 		return p, err
 	}
 	pendOps := pick(ops, pending)
@@ -440,22 +451,22 @@ func insertTargets(ctx context.Context, tx *sqlx.Tx, id int64, paths []string) e
 func (m *Module) postProposal(c *echo.Context) error {
 	ctx, conn := c.Request().Context(), current(c)
 	var b createBody
-	if err := decode(c, m.limits.ProposalBodyLimit, &b); err != nil {
+	if err := decode(c, proposalBodyLimit, &b); err != nil {
 		return err
 	}
-	if err := m.checkText(&b.textFields); err != nil {
+	if err := checkText(&b.textFields); err != nil {
 		return err
 	}
 	if b.AlbumID <= 0 {
 		return invalid("album_id is required")
 	}
-	if utf8.RuneCountInString(b.Group) > m.limits.MaxGroup {
-		return invalid("group has at most %d characters", m.limits.MaxGroup)
+	if utf8.RuneCountInString(b.Group) > maxGroup {
+		return invalid("group has at most %d characters", maxGroup)
 	}
 	var followUp int64
 	if b.FollowUpOf != nil {
 		followUp = *b.FollowUpOf
-		if n := utf8.RuneCountInString(b.FollowUpReason); n < 1 || n > m.limits.MaxUncertainties {
+		if n := utf8.RuneCountInString(b.FollowUpReason); n < 1 || n > maxUncertainties {
 			return invalid("a follow-up needs a follow_up_reason saying what changed")
 		}
 	} else if b.FollowUpReason != "" {
@@ -479,7 +490,7 @@ func (m *Module) postProposal(c *echo.Context) error {
 	for i, o := range b.Ops {
 		ids[i] = o.ID
 	}
-	p, err := m.prepare(ctx, lib, album, b.Ops, ids, b.Base, true, ids, opCheckScope{})
+	p, err := m.prepare(ctx, lib, album, b.Ops, ids, b.Base, true, ids)
 	if err != nil {
 		return err
 	}
@@ -491,7 +502,7 @@ func (m *Module) postProposal(c *echo.Context) error {
 		if err := m.spend(ctx, tx, conn.ID, "proposal", 1); err != nil {
 			return err
 		}
-		if err := m.checkPendingQuota(ctx, tx, conn.ID); err != nil {
+		if err := m.checkPendingQuota(ctx, tx); err != nil {
 			return err
 		}
 		if followUp != 0 {
@@ -557,10 +568,10 @@ func (m *Module) postRevision(c *echo.Context) error {
 		return err
 	}
 	var b reviseBody
-	if err := decode(c, m.limits.ProposalBodyLimit, &b); err != nil {
+	if err := decode(c, proposalBodyLimit, &b); err != nil {
 		return err
 	}
-	if err := m.checkText(&b.textFields); err != nil {
+	if err := checkText(&b.textFields); err != nil {
 		return err
 	}
 	if err := m.checkRunRead(ctx, conn, b.RunID); err != nil {
@@ -589,14 +600,12 @@ func (m *Module) postRevision(c *echo.Context) error {
 	}
 	old := head.ops()
 	var changed, dropped, added, pending []string
-	unchanged := map[string]bool{}
 	for _, o := range old {
 		n, ok := opByID(b.Ops, o.ID)
 		if rows[o.ID].Decision != "pending" {
 			if !ok || !sameOp(n, o) {
 				return conflict("decided_op", fmt.Sprintf("op %q is %s; keep it unchanged", o.ID, rows[o.ID].Decision), "op", o.ID)
 			}
-			unchanged[o.ID] = true
 			continue
 		}
 		switch {
@@ -606,7 +615,6 @@ func (m *Module) postRevision(c *echo.Context) error {
 			changed = append(changed, o.ID)
 			pending = append(pending, o.ID)
 		default:
-			unchanged[o.ID] = true
 			pending = append(pending, o.ID)
 		}
 	}
@@ -638,8 +646,7 @@ func (m *Module) postRevision(c *echo.Context) error {
 	for i := range b.Base {
 		b.Base[i].Path = recordedPaths[b.Base[i].TrackID]
 	}
-	scope := opCheckScope{unchanged: unchanged, priorOps: len(old), priorEdits: countOpEdits(old)}
-	p, err := m.prepare(ctx, lib, album, b.Ops, pending, b.Base, true, append(append([]string{}, changed...), added...), scope)
+	p, err := m.prepare(ctx, lib, album, b.Ops, pending, b.Base, true, append(append([]string{}, changed...), added...))
 	if err != nil {
 		return err
 	}
@@ -656,8 +663,12 @@ func (m *Module) postRevision(c *echo.Context) error {
 		if err := m.checkRun(ctx, tx, conn, b.RunID); err != nil {
 			return err
 		}
-		if err := m.spend(ctx, tx, conn.ID, "revision", 1); err != nil {
+		var revs int
+		if err := tx.GetContext(ctx, &revs, `SELECT count(*) FROM agents_revisions WHERE proposal_id = ? AND author_kind = 'agent'`, id); err != nil {
 			return err
+		}
+		if revs >= maxAgentRevisions {
+			return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("this proposal reached the limit of %d agent revisions", maxAgentRevisions), "kind", "proposal_revisions")
 		}
 		if err := checkDuplicates(ctx, tx, id, prop.FollowUpOf.Int64, p.fps, append(append([]string{}, changed...), added...)); err != nil {
 			return err
@@ -748,7 +759,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 		return err
 	}
 	var b userReviseBody
-	if err := decode(c, m.limits.ProposalBodyLimit, &b); err != nil {
+	if err := decode(c, proposalBodyLimit, &b); err != nil {
 		return err
 	}
 	if len(b.Ops) == 0 {
@@ -772,7 +783,6 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	old := head.ops()
 	ops := head.ops()
 	type change struct {
 		Op      string `json:"op"`
@@ -857,13 +867,9 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 		return invalid("the edit changes nothing")
 	}
 	pending := []string{}
-	unchanged := map[string]bool{}
-	for i, o := range ops {
+	for _, o := range ops {
 		if rows[o.ID].Decision == "pending" {
 			pending = append(pending, o.ID)
-		}
-		if sameOp(o, old[i]) {
-			unchanged[o.ID] = true
 		}
 	}
 	lib, err := m.lib()
@@ -874,8 +880,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	scope := opCheckScope{unchanged: unchanged, priorOps: len(ops), priorEdits: countOpEdits(ops)}
-	p, err := m.prepare(ctx, lib, album, ops, pending, head.base(), false, nil, scope)
+	p, err := m.prepare(ctx, lib, album, ops, pending, head.base(), false, nil)
 	if err != nil {
 		return err
 	}
@@ -943,8 +948,8 @@ func (m *Module) postWithdraw(c *echo.Context) error {
 	if err := decode(c, 1<<20, &b); err != nil {
 		return err
 	}
-	if utf8.RuneCountInString(b.Reason) > m.limits.MaxBody {
-		return invalid("reason has at most %d characters", m.limits.MaxBody)
+	if utf8.RuneCountInString(b.Reason) > maxBody {
+		return invalid("reason has at most %d characters", maxBody)
 	}
 	prop, err := getProposal(ctx, m.db.R, id)
 	if err != nil {
@@ -1000,9 +1005,9 @@ type commentBody struct {
 	Body  string `json:"body"`
 }
 
-func (m *Module) checkComment(s string) error {
-	if n := utf8.RuneCountInString(s); n < 1 || n > m.limits.MaxBody {
-		return invalid("a comment has 1 to %d characters", m.limits.MaxBody)
+func checkComment(s string) error {
+	if n := utf8.RuneCountInString(s); n < 1 || n > maxBody {
+		return invalid("a comment has 1 to %d characters", maxBody)
 	}
 	return nil
 }
@@ -1017,7 +1022,7 @@ func (m *Module) postAgentComment(c *echo.Context) error {
 	if err := decode(c, 1<<20, &b); err != nil {
 		return err
 	}
-	if err := m.checkComment(b.Body); err != nil {
+	if err := checkComment(b.Body); err != nil {
 		return err
 	}
 	var eid int64
@@ -1029,8 +1034,12 @@ func (m *Module) postAgentComment(c *echo.Context) error {
 		if err := m.checkRun(ctx, tx, conn, b.RunID); err != nil {
 			return err
 		}
-		if err := m.spend(ctx, tx, conn.ID, "comment", 1); err != nil {
+		var comments int
+		if err := tx.GetContext(ctx, &comments, `SELECT count(*) FROM agents_events WHERE proposal_id = ? AND actor_kind = 'agent' AND kind = 'comment'`, id); err != nil {
 			return err
+		}
+		if comments >= maxAgentComments {
+			return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("this proposal reached the limit of %d agent comments", maxAgentComments), "kind", "proposal_comments")
 		}
 		e := agentEvent(conn, b.RunID, "comment")
 		e.Proposal, e.Revision, e.Body = id, p.Head, b.Body

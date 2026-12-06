@@ -422,69 +422,21 @@ func TestIPHeader(t *testing.T) {
 
 func TestAgentLimits(t *testing.T) {
 	allVars := map[string]string{
-		"SHELF_AGENT_ENABLED":                "true",
-		"SHELF_AGENT_DAILY_LOOKUPS":          "11",
-		"SHELF_AGENT_DAILY_RUNS":             "12",
-		"SHELF_AGENT_DAILY_COMMENTS":         "13",
-		"SHELF_AGENT_DAILY_OFFERS":           "14",
-		"SHELF_AGENT_DAILY_UPLOADS":          "15",
-		"SHELF_AGENT_DAILY_UPLOAD_BYTES":     "16",
-		"SHELF_AGENT_DAILY_PROPOSALS":        "17",
-		"SHELF_AGENT_DAILY_REVISIONS":        "18",
-		"SHELF_AGENT_DAILY_MEMORY":           "19",
-		"SHELF_AGENT_PENDING_PER_CONNECTION": "20",
-		"SHELF_AGENT_PENDING_TOTAL":          "21",
-		"SHELF_AGENT_MAX_OPS":                "22",
-		"SHELF_AGENT_MAX_EDITS":              "23",
-		"SHELF_AGENT_MAX_VALUES":             "24",
-		"SHELF_AGENT_MAX_VALUE_LEN":          "25",
-		"SHELF_AGENT_MAX_LYRICS_LEN":         "26",
-		"SHELF_AGENT_MAX_EVIDENCE":           "27",
-		"SHELF_AGENT_MAX_REQUIRES":           "28",
-		"SHELF_AGENT_MAX_TITLE":              "29",
-		"SHELF_AGENT_MAX_REASON":             "30",
-		"SHELF_AGENT_MAX_UNCERTAINTIES":      "31",
-		"SHELF_AGENT_MAX_BODY":               "32",
-		"SHELF_AGENT_MAX_GROUP":              "33",
-		"SHELF_AGENT_MAX_CLIENT":             "34",
-		"SHELF_AGENT_MAX_ALBUMS_PAGE":        "35",
-		"SHELF_AGENT_RATE_LIMIT":             "36",
-		"SHELF_AGENT_RATE_BURST":             "37",
-		"SHELF_AGENT_PROPOSAL_BODY_LIMIT":    "38",
+		"SHELF_AGENT_ENABLED":         "true",
+		"SHELF_AGENT_DAILY_PROPOSALS": "17",
+		"SHELF_AGENT_DAILY_LOOKUPS":   "11",
+		"SHELF_AGENT_MAX_PENDING":     "20",
+		"SHELF_AGENT_RATE_LIMIT":      "36",
 	}
 	c, err := Load(env(allVars))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	want := AgentLimits{
-		DailyLookups:         11,
-		DailyRuns:            12,
-		DailyComments:        13,
-		DailyOffers:          14,
-		DailyUploads:         15,
-		DailyUploadBytes:     16,
-		DailyProposals:       17,
-		DailyRevisions:       18,
-		DailyMemory:          19,
-		PendingPerConnection: 20,
-		PendingTotal:         21,
-		MaxOps:               22,
-		MaxEdits:             23,
-		MaxValues:            24,
-		MaxValueLen:          25,
-		MaxLyricsLen:         26,
-		MaxEvidence:          27,
-		MaxRequires:          28,
-		MaxTitle:             29,
-		MaxReason:            30,
-		MaxUncertainties:     31,
-		MaxBody:              32,
-		MaxGroup:             33,
-		MaxClient:            34,
-		MaxAlbumsPage:        35,
-		RateLimit:            36,
-		RateBurst:            37,
-		ProposalBodyLimit:    38,
+		DailyProposals: 17,
+		DailyLookups:   11,
+		MaxPending:     20,
+		RateLimit:      36,
 	}
 	if c.AgentLimits != want {
 		t.Fatalf("AgentLimits = %+v, want %+v", c.AgentLimits, want)
@@ -520,7 +472,7 @@ func TestAgentLimits(t *testing.T) {
 	}
 
 	// WithDefaults preserves positive overrides and fills zero/negative fields.
-	partial := AgentLimits{DailyProposals: 5, RateBurst: -2}.WithDefaults()
+	partial := AgentLimits{DailyProposals: 5, RateLimit: -2}.WithDefaults()
 	def := DefaultAgentLimits()
 	def.DailyProposals = 5
 	if partial != def {

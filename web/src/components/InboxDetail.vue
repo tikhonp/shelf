@@ -100,15 +100,12 @@ const tapeValue = (e: Evidence) => e.text || e.url || [
 const tapeSource = (e: Evidence) => (typeof e.source === 'string' && e.source ? e.source : kinds[e.kind] ?? e.kind)
 const href = (e: Evidence) => (e.kind === 'link' && typeof e.url === 'string' && /^https?:\/\//i.test(e.url) ? e.url : '')
 
-const maxBody = computed(() => inbox.info?.max_body ?? 4000)
-const replyLen = computed(() => [...inbox.replyDraft.trim()].length)
-const replyTooLong = computed(() => replyLen.value > maxBody.value)
 const askBlocked = computed(() => inbox.replyAsking && !hasPending.value)
 watch(hasPending, (p) => { if (!p && inbox.replyAsking && !inbox.replyDraft.trim()) inbox.replyAsking = false })
 async function send() {
-  const sent = inbox.replyDraft, trimmed = sent.trim(), sentAsking = inbox.replyAsking, pid = d.value?.id
-  if (!trimmed || replyTooLong.value || inbox.busy || askBlocked.value) return
-  if (!(await (hasPending.value && sentAsking ? inbox.requestChanges(trimmed) : inbox.comment(trimmed))) || d.value?.id !== pid) return
+  const sent = inbox.replyDraft, sentAsking = inbox.replyAsking, pid = d.value?.id
+  if (!sent.trim() || inbox.busy || askBlocked.value) return
+  if (!(await (hasPending.value && sentAsking ? inbox.requestChanges(sent) : inbox.comment(sent))) || d.value?.id !== pid) return
   if (inbox.replyDraft === sent) { inbox.replyDraft = ''; if (inbox.replyAsking === sentAsking) inbox.replyAsking = false }
   else if (inbox.replyDraft.startsWith(sent)) inbox.replyDraft = inbox.replyDraft.slice(sent.length).trimStart()
 }
@@ -201,13 +198,12 @@ const sendAsComment = () => { inbox.replyAsking = false; return send() }
           <li v-for="a in otherAcceptances" :key="`acceptance-${a.id}`" class="ib-ev-row user"><span class="sm"><strong>{{ a.author }} accepted {{ a.ops.map(name).join(', ') }}</strong> <span class="t2">{{ ago(a.created_at, now) }}</span></span><InboxAcceptance :acceptance="a" :album-id="albumId" :phone="phone" /></li>
         </ol>
         <form class="col g8 pad" aria-label="Reply" @submit.prevent="send">
-          <div v-if="askBlocked" class="note ib-ask-blocked col g4 sm" role="alert"><span>No pending fields remain, so this can no longer ask for changes. Your draft is kept.</span><div class="line g12 wrap"><button type="button" class="link sm" :disabled="inbox.busy || !inbox.replyDraft.trim() || replyTooLong" @click="sendAsComment">Send as comment</button><button type="button" class="link sm" @click="inbox.replyAsking = false">Keep editing as comment</button></div></div>
-          <label class="lbl-f">Reply<textarea v-model="inbox.replyDraft" class="ib-text" rows="3"></textarea></label>
-          <p v-if="replyTooLong" class="bad-text sm" role="alert">Reply is {{ replyLen }} characters; maximum is {{ maxBody }}.</p>
+          <div v-if="askBlocked" class="note ib-ask-blocked col g4 sm" role="alert"><span>No pending fields remain, so this can no longer ask for changes. Your draft is kept.</span><div class="line g12 wrap"><button type="button" class="link sm" :disabled="inbox.busy || !inbox.replyDraft.trim()" @click="sendAsComment">Send as comment</button><button type="button" class="link sm" @click="inbox.replyAsking = false">Keep editing as comment</button></div></div>
+          <label class="lbl-f">Reply<textarea v-model="inbox.replyDraft" class="ib-text" rows="3" maxlength="4000"></textarea></label>
           <div class="line g12 wrap">
             <span v-if="!phone" class="grow"></span>
             <button v-if="hasPending" type="button" class="rocker" :class="{ flat: phone }" role="switch" :aria-checked="inbox.replyAsking" @click="inbox.replyAsking = !inbox.replyAsking"><span class="rk" aria-hidden="true">ON<span class="rk-case"><span class="rk-paddle"></span></span>OFF</span><span class="rk-t"><span class="rk-name"><LibTip title="Ask for changes" :note="tip(inboxNotes.ask)">Ask for changes</LibTip></span></span></button>
-            <button type="submit" class="key sm ib-send" :class="{ 'ib-send-row': phone }" data-wide="Ask for changes" :disabled="inbox.busy || !inbox.replyDraft.trim() || replyTooLong || askBlocked"><span>{{ inbox.replyAsking ? 'Ask for changes' : 'Send comment' }}</span></button>
+            <button type="submit" class="key sm ib-send" :class="{ 'ib-send-row': phone }" data-wide="Ask for changes" :disabled="inbox.busy || !inbox.replyDraft.trim() || askBlocked"><span>{{ inbox.replyAsking ? 'Ask for changes' : 'Send comment' }}</span></button>
           </div>
         </form>
       </div>

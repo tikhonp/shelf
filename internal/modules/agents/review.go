@@ -42,11 +42,9 @@ type selectedPlan struct {
 	depSources   map[string]depSource
 }
 
-func selectedOps(r revisionRow, rows map[string]opRow, ids []string, maxOps int, retry, satisfied, checkLive map[int64]bool) ([]Op, map[string]string, map[string]string, error) {
-	revOps := r.ops()
-	limit := max(maxOps, len(revOps))
-	if len(ids) == 0 || len(ids) > limit {
-		return nil, nil, nil, invalid("select 1 to %d operations", limit)
+func selectedOps(r revisionRow, rows map[string]opRow, ids []string, retry, satisfied, checkLive map[int64]bool) ([]Op, map[string]string, map[string]string, error) {
+	if len(ids) == 0 || len(ids) > maxOps {
+		return nil, nil, nil, invalid("select 1 to %d operations", maxOps)
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -62,7 +60,7 @@ func selectedOps(r revisionRow, rows map[string]opRow, ids []string, maxOps int,
 			return nil, nil, nil, conflict("decided_op", "operation already decided", "op", id)
 		}
 	}
-	ops := pick(revOps, ids)
+	ops := pick(r.ops(), ids)
 	if len(ops) != len(ids) {
 		return nil, nil, nil, invalid("selection is not in this revision")
 	}
@@ -158,7 +156,7 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 			satisfied[a.ID] = !o.Undone && !undoing && (slices.Contains([]string{"queued", "writing", "done"}, o.State) || a.ViaSave && o.State == "partial")
 		}
 	}
-	ops, checkDeps, satisfiedDeps, e := selectedOps(r, rows, b.Ops, m.limits.MaxOps, retry, satisfied, checkLive)
+	ops, checkDeps, satisfiedDeps, e := selectedOps(r, rows, b.Ops, retry, satisfied, checkLive)
 	if e != nil {
 		return out, e
 	}
@@ -456,19 +454,19 @@ func (m *Module) postDecision(c *echo.Context, kind string) error {
 	if e = decode(c, 1<<20, &b); e != nil {
 		return e
 	}
-	if utf8.RuneCountInString(b.Reason) > m.limits.MaxBody {
+	if utf8.RuneCountInString(b.Reason) > maxBody {
 		return invalid("reason too long")
 	}
 	text := b.Reason
 	if kind == "changes_requested" {
 		text = strings.TrimSpace(b.Comment)
-		if e = m.checkComment(text); e != nil {
+		if e = checkComment(text); e != nil {
 			return e
 		}
 	}
 	if kind == "comment" {
 		text = strings.TrimSpace(b.Body)
-		if e = m.checkComment(text); e != nil {
+		if e = checkComment(text); e != nil {
 			return e
 		}
 	}

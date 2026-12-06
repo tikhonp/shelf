@@ -249,6 +249,7 @@ The design's own decisions are in [ui/design/README.md](ui/design/README.md): th
 | A new connection gets every permission, and its rockers stay closed until Choose. | Keeps the Connect form short while still allowing restricted scopes. |
 | `POST /runs` lists only the calling connection's outstanding work. | The prompt has an agent answer only its own proposals, and the lists stay short. |
 | The built-in agent setup prompt keeps only Shelf's API contract, Navidrome tagging rules, and rule-learning workflow. | Each self-hoster develops their own tagging rules in Memory instead of inheriting fixed preferences. |
+| Agent throttling uses four environment variables: `SHELF_AGENT_DAILY_PROPOSALS`, `SHELF_AGENT_DAILY_LOOKUPS`, `SHELF_AGENT_MAX_PENDING`, and `SHELF_AGENT_RATE_LIMIT`. Request burst is three times the rate limit, cover offers share the daily lookup budget, and internal storage and shape caps stay fixed constants (500 MiB daily cover upload bytes, 2,000 daily runs, 50 agent revisions and 100 agent comments per proposal). | Four settings bound inbox backlog, daily proposal output, external service lookups, and API request rate without per-endpoint quota sprawl or dynamic schema bounds, while fixed internal ceilings keep disk and database growth bounded. |
 
 ## First account from the web UI
 

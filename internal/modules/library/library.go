@@ -22,7 +22,6 @@ import (
 	"github.com/tikhonp/shelf/internal/modules/library/lrclib"
 	"github.com/tikhonp/shelf/internal/modules/library/musicbrainz"
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
-	"github.com/tikhonp/shelf/internal/platform/config"
 	"github.com/tikhonp/shelf/internal/platform/hub"
 	"github.com/tikhonp/shelf/internal/platform/jobs"
 	"github.com/tikhonp/shelf/internal/platform/module"
@@ -60,7 +59,6 @@ type Module struct {
 	afterSlice func()
 
 	historyReader libraryport.HistoryReader
-	agentLimits   config.AgentLimits
 	root          string
 	log           *slog.Logger
 	store         store
@@ -102,7 +100,7 @@ type Module struct {
 
 // New returns the module.
 func New() *Module {
-	return &Module{Every: IndexEvery, DeleteWait: DeleteWait, FFmpeg: "ffmpeg", agentLimits: config.DefaultAgentLimits(), kick: make(chan struct{}, 1), rules: tagio.DefaultRules()}
+	return &Module{Every: IndexEvery, DeleteWait: DeleteWait, FFmpeg: "ffmpeg", kick: make(chan struct{}, 1), rules: tagio.DefaultRules()}
 }
 
 func (*Module) Name() string { return Name }
@@ -159,7 +157,7 @@ func (m *Module) scanner() func(ctx context.Context) error {
 // Init keeps the music folder's path and the database. The walk reads the
 // whole library, so it waits for Run, which only serve calls.
 func (m *Module) Init(d module.Deps) error {
-	m.root, m.log, m.jobs, m.hub, m.agentLimits = d.Cfg.MusicDir, d.Log, d.Jobs, d.Hub, d.Cfg.AgentLimits.WithDefaults()
+	m.root, m.log, m.jobs, m.hub = d.Cfg.MusicDir, d.Log, d.Jobs, d.Hub
 	m.store = store{db: d.DB, historyReader: m.historyReader, countsCache: &countsCache{}}
 	m.covers = coverStore{dir: filepath.Join(d.Cfg.DataDir, "library", "covers")}
 	m.thumbs = newThumbCache(filepath.Join(d.Cfg.DataDir, "library", "thumbs"))

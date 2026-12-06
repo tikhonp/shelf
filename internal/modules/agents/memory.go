@@ -254,9 +254,6 @@ func (m *Module) commitMemory(c *echo.Context) error {
 		if e := m.checkRun(ctx, tx, conn, b.Run); e != nil {
 			return e
 		}
-		if e := m.spend(ctx, tx, conn.ID, "memory", int64(len(b.Writes))); e != nil {
-			return e
-		}
 		seen := map[string]bool{}
 		for _, w := range b.Writes {
 			if seen[w.Key] {

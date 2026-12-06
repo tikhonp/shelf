@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -338,16 +339,23 @@ type limiter struct {
 	used    map[int64]time.Time
 }
 
-func newLimiter(perSecond, burst int) *limiter {
+func rateBurst(perSecond int) int {
+	if perSecond > math.MaxInt/3 {
+		return math.MaxInt
+	}
+	return perSecond * 3
+}
+
+func newLimiter(perSecond int) *limiter {
 	return &limiter{
 		rate:    rate.Limit(perSecond),
-		burst:   burst,
+		burst:   rateBurst(perSecond),
 		buckets: map[int64]*rate.Limiter{},
 		used:    map[int64]time.Time{},
 	}
 }
 
-func (l *limiter) allow(id int64) bool {
+func (l *limiter) allow(id int64, now time.Time) bool {
 	l.mu.Lock()
 	b := l.buckets[id]
 	if b == nil {
@@ -355,7 +363,7 @@ func (l *limiter) allow(id int64) bool {
 		l.buckets[id] = b
 	}
 	l.mu.Unlock()
-	return b.Allow()
+	return b.AllowN(now, 1)
 }
 
 // touch reports whether last_used_at is due a write, at most once a minute.
@@ -442,10 +450,11 @@ func (m *Module) agentAuth(next echo.HandlerFunc) echo.HandlerFunc {
 				return fail(http.StatusUnauthorized, "revoked", "the account that created this connection was deleted")
 			}
 		}
-		if !m.limiter.allow(conn.ID) {
+		now := m.Now()
+		if !m.limiter.allow(conn.ID, now) {
 			return fail(http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("over %d requests a second", m.limits.RateLimit), "retry_after", 1)
 		}
-		if now := m.Now(); m.limiter.touch(conn.ID, now) {
+		if m.limiter.touch(conn.ID, now) {
 			if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
 				_, err := tx.ExecContext(ctx, `UPDATE agents_connections SET last_used_at = ? WHERE id = ?`, db.At(now), conn.ID)
 				return err

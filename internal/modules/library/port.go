@@ -27,6 +27,7 @@ import (
 
 // Limits of the port's reads.
 const (
+	portPageAlbums  = 100
 	portPageHistory = 50
 	// historyFiles bounds the files of one change in a history page, since
 	// a run's album may have hundreds.
@@ -88,12 +89,11 @@ func (p port) Albums(ctx context.Context, q libraryport.AlbumQuery) (libraryport
 	bad := func(msg string) (libraryport.AlbumPage, error) {
 		return libraryport.AlbumPage{}, fmt.Errorf("%w: %s", libraryport.ErrRefused, msg)
 	}
-	maxPage := m.agentLimits.WithDefaults().MaxAlbumsPage
 	if lq.Limit == 0 {
-		lq.Limit = maxPage
+		lq.Limit = portPageAlbums
 	}
-	if lq.Limit < 1 || lq.Limit > maxPage || lq.Offset < 0 {
-		return bad("limit must be 1 to " + strconv.Itoa(maxPage) + " and offset at least 0")
+	if lq.Limit < 1 || lq.Limit > portPageAlbums || lq.Offset < 0 {
+		return bad("limit must be 1 to " + strconv.Itoa(portPageAlbums) + " and offset at least 0")
 	}
 	if !m.validSource(lq.Source) {
 		return bad("unknown source " + strconv.Quote(lq.Source))
@@ -680,8 +680,7 @@ func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *
 			n++
 		}
 	}
-	editLimit := max(maxEdits, m.agentLimits.WithDefaults().MaxEdits, r.MaxEdits)
-	if n > editLimit {
+	if n > maxEdits {
 		return false, nil
 	}
 	albumID := int64(0)
@@ -811,9 +810,8 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 			n++
 		}
 	}
-	editLimit := max(maxEdits, m.agentLimits.WithDefaults().MaxEdits, r.MaxEdits)
-	if n > editLimit {
-		return stop(0, ReasonRefused, "a plan holds up to "+strconv.Itoa(editLimit)+" edits", 0)
+	if n > maxEdits {
+		return stop(0, ReasonRefused, "a plan holds up to "+strconv.Itoa(maxEdits)+" edits", 0)
 	}
 	albumID := int64(0)
 	for _, id := range order {

@@ -47,16 +47,13 @@ const summary = computed(() => {
   return !canReview.value && inbox.declineCount ? 'The files already hold every pending field.' : inbox.shown.length ? 'Preview unavailable' : 'Switch on the fields to accept.'
 })
 
-const maxBody = computed(() => inbox.info?.max_body ?? 4000)
-const declineLen = computed(() => [...inbox.declineReason].length)
-const declineTooLong = computed(() => declineLen.value > maxBody.value)
 const snapshotDecline = (): DeclineSnapshot | null => (!d.value || !inbox.declineTargets.length ? null : { revision: d.value.head, ops: [...inbox.declineTargets], names: inbox.declineTargets.map((id) => opName(d.value!.current.ops, id)) })
 const openDecline = () => { const s = snapshotDecline(); if (s) { inbox.declineSnap = s; inbox.declining = true; void nextTick(() => declineInput.value?.focus()) } }
 const refreshDecline = () => (inbox.declineSnap = snapshotDecline())
 const cancelDecline = (restore = false) => { inbox.declineReason = ''; inbox.declining = false; inbox.declineSnap = null; if (restore) void nextTick(() => declineTrigger.value?.focus()) }
 watch(() => d.value?.id, (next, prev) => { if (prev !== undefined && next !== prev) cancelDecline() })
 async function declineRest() {
-  const snap = inbox.declineSnap; if (!snap || declineChanged.value || declineTooLong.value || inbox.busy || checking.value) return
+  const snap = inbox.declineSnap; if (!snap || declineChanged.value || inbox.busy || checking.value) return
   if (await inbox.declineRest(inbox.declineReason, { revision: snap.revision, ops: snap.ops })) cancelDecline()
 }
 const accept = async () => { if (await inbox.accept()) emit('files', inbox.lastAccepted?.acceptance.id) }
@@ -92,10 +89,9 @@ const droppedReason = (r: string) => (r === 'withdrawn' ? 'the proposal was with
         <p v-if="inbox.declineSnap" class="t2 sm">Declining: <strong>{{ (inbox.declineSnap.names ?? inbox.declineSnap.ops).join(', ') }}</strong> (revision {{ inbox.declineSnap.revision }})</p>
         <div v-if="declineChanged" class="line g8 wrap sm bad-text" role="alert"><span>{{ declineRevisionChanged ? `Revision ${d!.head} arrived while Decline was open.` : 'The fields to decline changed while this form was open.' }}</span><button v-if="inbox.declineTargets.length" type="button" class="link sm" @click="refreshDecline">Update to current {{ count(inbox.declineTargets.length, 'field') }}</button><span v-else>No pending fields are left to decline.</span></div>
         <div class="line g8 wrap ib-decline-row">
-          <label class="lbl-f grow">Why decline {{ inbox.declineSnap && inbox.declineSnap.ops.length === d!.summary.pending ? 'every pending field' : 'the rest' }}? Optional<input ref="declineInput" v-model="inbox.declineReason" class="lib-in" /></label>
-          <div class="line g8"><button type="button" class="key" @click="cancelDecline(true)">Cancel</button><button type="submit" class="key sun" :disabled="inbox.busy || checking || declineChanged || declineTooLong || !inbox.declineSnap || !inbox.declineTargets.length">Decline {{ count(inbox.declineSnap?.ops.length ?? 0, 'field') }}</button></div>
+          <label class="lbl-f grow">Why decline {{ inbox.declineSnap && inbox.declineSnap.ops.length === d!.summary.pending ? 'every pending field' : 'the rest' }}? Optional<input ref="declineInput" v-model="inbox.declineReason" class="lib-in" maxlength="4000" /></label>
+          <div class="line g8"><button type="button" class="key" @click="cancelDecline(true)">Cancel</button><button type="submit" class="key sun" :disabled="inbox.busy || checking || declineChanged || !inbox.declineSnap || !inbox.declineTargets.length">Decline {{ count(inbox.declineSnap?.ops.length ?? 0, 'field') }}</button></div>
         </div>
-        <p v-if="declineTooLong" class="bad-text sm" role="alert">Reason is {{ declineLen }} characters; maximum is {{ maxBody }}.</p>
       </form>
       <template v-else-if="mode === 'review'">
         <div v-if="justAccepted && !retries.length" class="ib-out"><InboxAcceptance :acceptance="justAccepted" :album-id="d?.album.current_id ?? 0" :phone="phone" /></div>

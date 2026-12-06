@@ -259,34 +259,10 @@ Tokens and passwords are `config.Secret`, which prints, logs and marshals as `[r
 | `SHELF_TIMEZONE` | `UTC` | Display time zone for `shelf.txt`, the UI and the backup schedule. |
 | `SHELF_PROXY_URL` | | Proxy for modules that opt in. |
 | `SHELF_AGENT_ENABLED` | `false` | Enables external agent connections and the review inbox. Accepts only `true` or `false`. |
-| `SHELF_AGENT_DAILY_LOOKUPS` | `300` | Daily external lookup budget per agent connection. |
-| `SHELF_AGENT_DAILY_RUNS` | `2000` | Daily `POST /runs` budget per agent connection. |
-| `SHELF_AGENT_DAILY_COMMENTS` | `1000` | Daily proposal comment budget per agent connection. |
-| `SHELF_AGENT_DAILY_OFFERS` | `100` | Daily cover offer materialization budget per agent connection. |
-| `SHELF_AGENT_DAILY_UPLOADS` | `100` | Daily cover upload count budget per agent connection. |
-| `SHELF_AGENT_DAILY_UPLOAD_BYTES` | `524288000` | Daily cover upload byte budget (500 MiB) per agent connection. |
 | `SHELF_AGENT_DAILY_PROPOSALS` | `200` | Daily new proposal budget per agent connection. |
-| `SHELF_AGENT_DAILY_REVISIONS` | `500` | Daily proposal revision budget per agent connection. |
-| `SHELF_AGENT_DAILY_MEMORY` | `1000` | Daily memory write budget per agent connection. |
-| `SHELF_AGENT_PENDING_PER_CONNECTION` | `200` | Concurrent pending proposals allowed per agent connection. |
-| `SHELF_AGENT_PENDING_TOTAL` | `1000` | Concurrent pending proposals allowed across the inbox. |
-| `SHELF_AGENT_MAX_OPS` | `100` | Maximum operations in one proposal revision. |
-| `SHELF_AGENT_MAX_EDITS` | `2000` | Maximum track edits in one proposal revision. |
-| `SHELF_AGENT_MAX_VALUES` | `200` | Maximum tag values per track in one operation. |
-| `SHELF_AGENT_MAX_VALUE_LEN` | `4096` | Maximum tag value length in bytes, except lyrics. |
-| `SHELF_AGENT_MAX_LYRICS_LEN` | `131072` | Maximum lyrics value length in bytes (128 KiB). |
-| `SHELF_AGENT_MAX_EVIDENCE` | `20` | Maximum evidence items in one proposal revision. |
-| `SHELF_AGENT_MAX_REQUIRES` | `100` | Maximum `requires` entries on one operation. |
-| `SHELF_AGENT_MAX_TITLE` | `200` | Maximum proposal title length in characters. |
-| `SHELF_AGENT_MAX_REASON` | `4000` | Maximum proposal reason length in characters. |
-| `SHELF_AGENT_MAX_UNCERTAINTIES` | `2000` | Maximum proposal uncertainties and follow-up reason length in characters. |
-| `SHELF_AGENT_MAX_BODY` | `4000` | Maximum comment, withdrawal reason, and review reason length in characters. |
-| `SHELF_AGENT_MAX_GROUP` | `100` | Maximum proposal group label length in characters. |
-| `SHELF_AGENT_MAX_CLIENT` | `200` | Maximum `POST /runs` client string length in bytes. |
-| `SHELF_AGENT_MAX_ALBUMS_PAGE` | `100` | Maximum and default page size for `GET /api/agent/v1/albums`. |
-| `SHELF_AGENT_RATE_LIMIT` | `10` | Per-connection agent API requests per second. |
-| `SHELF_AGENT_RATE_BURST` | `30` | Per-connection agent API burst size. |
-| `SHELF_AGENT_PROPOSAL_BODY_LIMIT` | `8388608` | Maximum proposal and revision JSON request body size in bytes (8 MiB). |
+| `SHELF_AGENT_DAILY_LOOKUPS` | `300` | Daily external lookup budget per agent connection, covering external suggestions and cover offer fetches. |
+| `SHELF_AGENT_MAX_PENDING` | `200` | Concurrent pending proposals allowed across the inbox. |
+| `SHELF_AGENT_RATE_LIMIT` | `10` | Per-connection agent API requests per second. Burst is three times this rate. |
 | `SHELF_DOWNLOADS_ENABLED` | `false` | Enables downloads, catalog search, the Qobuz, Apple Music, and fake sources, and the Telegram bot. Accepts only `true` or `false`. |
 | `SHELF_AUTH_SETUP_UI` | `true` | Allow the web UI to create the first account. Set false to use only `shelf manage users add`. |
 | `SHELF_AUTH_PROVIDER` | `none` | `simple` enables accounts and requires an HTTPS `SHELF_PUBLIC_URL` origin. Empty or unknown values fail startup. |
