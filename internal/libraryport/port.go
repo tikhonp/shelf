@@ -140,6 +140,9 @@ type PlanRequest struct {
 	// Confirm lists the warning kinds the reviewer saw. Plan reports
 	// Missing; Enqueue refuses when Missing is not empty.
 	Confirm []string
+	// MaxEdits optionally raises the edit ceiling for an already-validated or
+	// persisted revision when SHELF_AGENT_MAX_EDITS was lowered later.
+	MaxEdits int
 }
 type PlanFile struct {
 	TrackID int64

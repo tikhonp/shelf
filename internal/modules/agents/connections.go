@@ -332,19 +332,26 @@ func (m *Module) NewSecret(ctx context.Context, id int64) (Connection, string, e
 // stored.
 type limiter struct {
 	mu      sync.Mutex
+	rate    rate.Limit
+	burst   int
 	buckets map[int64]*rate.Limiter
 	used    map[int64]time.Time
 }
 
-func newLimiter() *limiter {
-	return &limiter{buckets: map[int64]*rate.Limiter{}, used: map[int64]time.Time{}}
+func newLimiter(perSecond, burst int) *limiter {
+	return &limiter{
+		rate:    rate.Limit(perSecond),
+		burst:   burst,
+		buckets: map[int64]*rate.Limiter{},
+		used:    map[int64]time.Time{},
+	}
 }
 
 func (l *limiter) allow(id int64) bool {
 	l.mu.Lock()
 	b := l.buckets[id]
 	if b == nil {
-		b = rate.NewLimiter(10, 30)
+		b = rate.NewLimiter(l.rate, l.burst)
 		l.buckets[id] = b
 	}
 	l.mu.Unlock()
@@ -436,7 +443,7 @@ func (m *Module) agentAuth(next echo.HandlerFunc) echo.HandlerFunc {
 			}
 		}
 		if !m.limiter.allow(conn.ID) {
-			return fail(http.StatusTooManyRequests, "rate_limited", "over 10 requests a second", "retry_after", 1)
+			return fail(http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("over %d requests a second", m.limits.RateLimit), "retry_after", 1)
 		}
 		if now := m.Now(); m.limiter.touch(conn.ID, now) {
 			if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {

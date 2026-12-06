@@ -9,37 +9,37 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-// Daily budgets per connection, by usage kind.
-var daily = map[string]int64{
-	"lookup":       300,
-	"run":          2000,
-	"comment":      1000,
-	"offer":        100,
-	"upload":       100,
-	"upload_bytes": 500 << 20,
-	"proposal":     200,
-	"revision":     500,
-	"memory":       1000,
+// dailyBudgets returns the configured per-connection daily budgets by usage kind.
+func (m *Module) dailyBudgets() map[string]int64 {
+	return map[string]int64{
+		"lookup":       m.limits.DailyLookups,
+		"run":          m.limits.DailyRuns,
+		"comment":      m.limits.DailyComments,
+		"offer":        m.limits.DailyOffers,
+		"upload":       m.limits.DailyUploads,
+		"upload_bytes": m.limits.DailyUploadBytes,
+		"proposal":     m.limits.DailyProposals,
+		"revision":     m.limits.DailyRevisions,
+		"memory":       m.limits.DailyMemory,
+	}
 }
-
-// Pending proposals allowed at once.
-const (
-	pendingPerConnection = 200
-	pendingInAll         = 1000
-)
 
 // spend counts n of kind against conn's budget for today, in tx. Over the
 // budget it counts nothing and answers 429.
 func (m *Module) spend(ctx context.Context, tx *sqlx.Tx, conn int64, kind string, n int64) error {
+	if n <= 0 {
+		return nil
+	}
 	now := m.Now().UTC()
 	d := day(now)
 	var used int64
 	if err := tx.GetContext(ctx, &used, `SELECT coalesce(max(n), 0) FROM agents_usage WHERE connection_id = ? AND day = ? AND kind = ?`, conn, d, kind); err != nil {
 		return err
 	}
-	if used+n > daily[kind] {
+	limit := m.dailyBudgets()[kind]
+	if n > limit-used {
 		reset := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
-		return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("the daily %s budget of %d is spent", kind, daily[kind]),
+		return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("the daily %s budget of %d is spent", kind, limit),
 			"kind", kind, "reset_at", reset.Format(time.RFC3339), "retry_after", int(reset.Sub(now).Seconds())+1)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO agents_usage (connection_id, day, kind, n) VALUES (?, ?, ?, ?)
@@ -60,7 +60,7 @@ func (m *Module) usage(ctx context.Context, conn int64) (map[string]int64, error
 		return nil, err
 	}
 	out := map[string]int64{}
-	for k := range daily {
+	for k := range m.dailyBudgets() {
 		out[k] = 0
 	}
 	for _, r := range rows {
@@ -70,7 +70,7 @@ func (m *Module) usage(ctx context.Context, conn int64) (map[string]int64, error
 }
 
 // checkPendingQuota refuses a new proposal over the pending limits.
-func checkPendingQuota(ctx context.Context, tx *sqlx.Tx, conn int64) error {
+func (m *Module) checkPendingQuota(ctx context.Context, tx *sqlx.Tx, conn int64) error {
 	var mine, all int64
 	if err := tx.GetContext(ctx, &all, `SELECT count(*) FROM agents_proposals WHERE pending > 0 AND withdrawn_at IS NULL`); err != nil {
 		return err
@@ -78,10 +78,10 @@ func checkPendingQuota(ctx context.Context, tx *sqlx.Tx, conn int64) error {
 	if err := tx.GetContext(ctx, &mine, `SELECT count(*) FROM agents_proposals WHERE pending > 0 AND withdrawn_at IS NULL AND connection_id = ?`, conn); err != nil {
 		return err
 	}
-	if mine >= pendingPerConnection {
+	if mine >= m.limits.PendingPerConnection {
 		return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("this connection has %d pending proposals; wait for reviews", mine), "kind", "pending_proposals")
 	}
-	if all >= pendingInAll {
+	if all >= m.limits.PendingTotal {
 		return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("the inbox has %d pending proposals; wait for reviews", all), "kind", "pending_proposals")
 	}
 	return nil

@@ -8,7 +8,7 @@ export type MemoryLayer = 'rule' | 'preference' | 'context'
 export type MemoryStatus = 'active' | 'proposed' | 'deleted'
 export type { KeyChange, SaveWarning as Warning }
 
-export interface InboxInfo { pending: number; changes_requested: number; connections: number; accounts: 'simple' | 'none'; can_create_connections: boolean }
+export interface InboxInfo { pending: number; changes_requested: number; connections: number; accounts: 'simple' | 'none'; can_create_connections: boolean; max_body?: number }
 export interface ProposalAlbum { id: number; folder: string; title: string; artist: string; current_id?: number; cover_v?: string }
 export interface DecisionCounts { pending: number; accepted: number; declined: number; superseded: number }
 export interface OpName { id: string; type: 'tag' | 'cover'; field?: string; tag_key?: string; action?: 'replace' | 'remove' }

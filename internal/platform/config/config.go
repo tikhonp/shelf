@@ -53,6 +53,8 @@ type Config struct {
 	// AgentEnabled turns on the library agent's API, the review inbox and
 	// the agents runner.
 	AgentEnabled bool
+	// AgentLimits holds rate, budget, and size limits for the agents module.
+	AgentLimits AgentLimits
 	// DownloadsEnabled turns on downloads, catalog search, sources and the
 	// Telegram bot.
 	DownloadsEnabled bool
@@ -110,6 +112,119 @@ type Telegram struct {
 // Enabled reports whether a token was given.
 func (t Telegram) Enabled() bool { return t.Token != "" }
 
+// AgentLimits holds the rate, budget, and size limits enforced by the agents
+// module.
+type AgentLimits struct {
+	DailyLookups     int64
+	DailyRuns        int64
+	DailyComments    int64
+	DailyOffers      int64
+	DailyUploads     int64
+	DailyUploadBytes int64
+	DailyProposals   int64
+	DailyRevisions   int64
+	DailyMemory      int64
+
+	PendingPerConnection int64
+	PendingTotal         int64
+
+	MaxOps           int
+	MaxEdits         int
+	MaxValues        int
+	MaxValueLen      int
+	MaxLyricsLen     int
+	MaxEvidence      int
+	MaxRequires      int
+	MaxTitle         int
+	MaxReason        int
+	MaxUncertainties int
+	MaxBody          int
+	MaxGroup         int
+	MaxClient        int
+	MaxAlbumsPage    int
+
+	RateLimit int
+	RateBurst int
+
+	ProposalBodyLimit int64
+}
+
+// DefaultAgentLimits returns the default limits for the agents module.
+func DefaultAgentLimits() AgentLimits {
+	return AgentLimits{
+		DailyLookups:         300,
+		DailyRuns:            2000,
+		DailyComments:        1000,
+		DailyOffers:          100,
+		DailyUploads:         100,
+		DailyUploadBytes:     500 << 20,
+		DailyProposals:       200,
+		DailyRevisions:       500,
+		DailyMemory:          1000,
+		PendingPerConnection: 200,
+		PendingTotal:         1000,
+		MaxOps:               100,
+		MaxEdits:             2000,
+		MaxValues:            200,
+		MaxValueLen:          4096,
+		MaxLyricsLen:         128 << 10,
+		MaxEvidence:          20,
+		MaxRequires:          100,
+		MaxTitle:             200,
+		MaxReason:            4000,
+		MaxUncertainties:     2000,
+		MaxBody:              4000,
+		MaxGroup:             100,
+		MaxClient:            200,
+		MaxAlbumsPage:        100,
+		RateLimit:            10,
+		RateBurst:            30,
+		ProposalBodyLimit:    8 << 20,
+	}
+}
+
+// WithDefaults replaces any non-positive field with its default.
+func (l AgentLimits) WithDefaults() AgentLimits {
+	d := DefaultAgentLimits()
+	return AgentLimits{
+		DailyLookups:         orDefault(l.DailyLookups, d.DailyLookups),
+		DailyRuns:            orDefault(l.DailyRuns, d.DailyRuns),
+		DailyComments:        orDefault(l.DailyComments, d.DailyComments),
+		DailyOffers:          orDefault(l.DailyOffers, d.DailyOffers),
+		DailyUploads:         orDefault(l.DailyUploads, d.DailyUploads),
+		DailyUploadBytes:     orDefault(l.DailyUploadBytes, d.DailyUploadBytes),
+		DailyProposals:       orDefault(l.DailyProposals, d.DailyProposals),
+		DailyRevisions:       orDefault(l.DailyRevisions, d.DailyRevisions),
+		DailyMemory:          orDefault(l.DailyMemory, d.DailyMemory),
+		PendingPerConnection: orDefault(l.PendingPerConnection, d.PendingPerConnection),
+		PendingTotal:         orDefault(l.PendingTotal, d.PendingTotal),
+		MaxOps:               orDefault(l.MaxOps, d.MaxOps),
+		MaxEdits:             orDefault(l.MaxEdits, d.MaxEdits),
+		MaxValues:            orDefault(l.MaxValues, d.MaxValues),
+		MaxValueLen:          orDefault(l.MaxValueLen, d.MaxValueLen),
+		MaxLyricsLen:         orDefault(l.MaxLyricsLen, d.MaxLyricsLen),
+		MaxEvidence:          orDefault(l.MaxEvidence, d.MaxEvidence),
+		MaxRequires:          orDefault(l.MaxRequires, d.MaxRequires),
+		MaxTitle:             orDefault(l.MaxTitle, d.MaxTitle),
+		MaxReason:            orDefault(l.MaxReason, d.MaxReason),
+		MaxUncertainties:     orDefault(l.MaxUncertainties, d.MaxUncertainties),
+		MaxBody:              orDefault(l.MaxBody, d.MaxBody),
+		MaxGroup:             orDefault(l.MaxGroup, d.MaxGroup),
+		MaxClient:            orDefault(l.MaxClient, d.MaxClient),
+		MaxAlbumsPage:        orDefault(l.MaxAlbumsPage, d.MaxAlbumsPage),
+		RateLimit:            orDefault(l.RateLimit, d.RateLimit),
+		RateBurst:            orDefault(l.RateBurst, d.RateBurst),
+		ProposalBodyLimit:    orDefault(l.ProposalBodyLimit, d.ProposalBodyLimit),
+	}
+}
+
+func orDefault[T ~int | ~int64](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
 // DatabasePath is the SQLite file inside the data directory.
 func (c *Config) DatabasePath() string { return filepath.Join(c.DataDir, "shelf.db") }
 
@@ -128,10 +243,45 @@ func LoadFromEnv() (*Config, error) { return Load(os.LookupEnv) }
 // defaults, and it is an error for a variable that needs a value. While
 // SHELF_DOWNLOADS_ENABLED is false, Load ignores proxy, Qobuz, Apple Music,
 // Telegram, and fake-source settings, but still reads valid SHELF_QOBUZ_DIR
-// and SHELF_APPLE_DIR values for library folder attribution.
+// and SHELF_APPLE_DIR values for library folder attribution. While
+// SHELF_AGENT_ENABLED is false, Load ignores agent limit variables.
 func Load(lookup func(string) (string, bool)) (*Config, error) {
 	p := &parser{lookup: lookup}
 	downloadsOn := p.strictBoolean("SHELF_DOWNLOADS_ENABLED", false)
+	agentOn := p.strictBoolean("SHELF_AGENT_ENABLED", false)
+	agentLimits := DefaultAgentLimits()
+	if agentOn {
+		agentLimits = AgentLimits{
+			DailyLookups:         p.positive64("SHELF_AGENT_DAILY_LOOKUPS", agentLimits.DailyLookups),
+			DailyRuns:            p.positive64("SHELF_AGENT_DAILY_RUNS", agentLimits.DailyRuns),
+			DailyComments:        p.positive64("SHELF_AGENT_DAILY_COMMENTS", agentLimits.DailyComments),
+			DailyOffers:          p.positive64("SHELF_AGENT_DAILY_OFFERS", agentLimits.DailyOffers),
+			DailyUploads:         p.positive64("SHELF_AGENT_DAILY_UPLOADS", agentLimits.DailyUploads),
+			DailyUploadBytes:     p.positive64("SHELF_AGENT_DAILY_UPLOAD_BYTES", agentLimits.DailyUploadBytes),
+			DailyProposals:       p.positive64("SHELF_AGENT_DAILY_PROPOSALS", agentLimits.DailyProposals),
+			DailyRevisions:       p.positive64("SHELF_AGENT_DAILY_REVISIONS", agentLimits.DailyRevisions),
+			DailyMemory:          p.positive64("SHELF_AGENT_DAILY_MEMORY", agentLimits.DailyMemory),
+			PendingPerConnection: p.positive64("SHELF_AGENT_PENDING_PER_CONNECTION", agentLimits.PendingPerConnection),
+			PendingTotal:         p.positive64("SHELF_AGENT_PENDING_TOTAL", agentLimits.PendingTotal),
+			MaxOps:               p.positive("SHELF_AGENT_MAX_OPS", agentLimits.MaxOps),
+			MaxEdits:             p.positive("SHELF_AGENT_MAX_EDITS", agentLimits.MaxEdits),
+			MaxValues:            p.positive("SHELF_AGENT_MAX_VALUES", agentLimits.MaxValues),
+			MaxValueLen:          p.positive("SHELF_AGENT_MAX_VALUE_LEN", agentLimits.MaxValueLen),
+			MaxLyricsLen:         p.positive("SHELF_AGENT_MAX_LYRICS_LEN", agentLimits.MaxLyricsLen),
+			MaxEvidence:          p.positive("SHELF_AGENT_MAX_EVIDENCE", agentLimits.MaxEvidence),
+			MaxRequires:          p.positive("SHELF_AGENT_MAX_REQUIRES", agentLimits.MaxRequires),
+			MaxTitle:             p.positive("SHELF_AGENT_MAX_TITLE", agentLimits.MaxTitle),
+			MaxReason:            p.positive("SHELF_AGENT_MAX_REASON", agentLimits.MaxReason),
+			MaxUncertainties:     p.positive("SHELF_AGENT_MAX_UNCERTAINTIES", agentLimits.MaxUncertainties),
+			MaxBody:              p.positive("SHELF_AGENT_MAX_BODY", agentLimits.MaxBody),
+			MaxGroup:             p.positive("SHELF_AGENT_MAX_GROUP", agentLimits.MaxGroup),
+			MaxClient:            p.positive("SHELF_AGENT_MAX_CLIENT", agentLimits.MaxClient),
+			MaxAlbumsPage:        p.positive("SHELF_AGENT_MAX_ALBUMS_PAGE", agentLimits.MaxAlbumsPage),
+			RateLimit:            p.positive("SHELF_AGENT_RATE_LIMIT", agentLimits.RateLimit),
+			RateBurst:            p.positive("SHELF_AGENT_RATE_BURST", agentLimits.RateBurst),
+			ProposalBodyLimit:    p.positive64("SHELF_AGENT_PROPOSAL_BODY_LIMIT", agentLimits.ProposalBodyLimit),
+		}
+	}
 	c := &Config{
 		AuthProvider: p.required("SHELF_AUTH_PROVIDER", "none"),
 		AuthSetupUI:  p.strictBoolean("SHELF_AUTH_SETUP_UI", true),
@@ -158,7 +308,8 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 			ScanDelay: p.duration("SHELF_NAVIDROME_SCAN_DELAY", 30*time.Second, false),
 		},
 		AcoustIDKey:      Secret(p.str("SHELF_ACOUSTID_KEY", "")),
-		AgentEnabled:     p.strictBoolean("SHELF_AGENT_ENABLED", false),
+		AgentEnabled:     agentOn,
+		AgentLimits:      agentLimits,
 		DownloadsEnabled: downloadsOn,
 		LogLevel:         p.level("SHELF_LOG_LEVEL", "info"),
 	}
@@ -272,6 +423,15 @@ func (p *parser) strictBoolean(name string, def bool) bool {
 func (p *parser) positive(name string, def int) int {
 	v := p.str(name, strconv.Itoa(def))
 	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		p.fail("%s: %q is not a whole number of 1 or more", name, v)
+	}
+	return n
+}
+
+func (p *parser) positive64(name string, def int64) int64 {
+	v := p.str(name, strconv.FormatInt(def, 10))
+	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil || n < 1 {
 		p.fail("%s: %q is not a whole number of 1 or more", name, v)
 	}

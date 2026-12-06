@@ -201,8 +201,12 @@ func rig(t *testing.T, on bool, ops []string) *testRig {
 }
 
 func rigWithLibrary(t *testing.T, on bool, ops []string, real *library.Module) *testRig {
+	return rigWithConfig(t, on, ops, real, config.DefaultAgentLimits())
+}
+
+func rigWithConfig(t *testing.T, on bool, ops []string, real *library.Module, limits config.AgentLimits) *testRig {
 	t.Helper()
-	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: t.TempDir(), AuthProvider: "none", AgentEnabled: on, TZ: time.UTC}
+	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: t.TempDir(), AuthProvider: "none", AgentEnabled: on, AgentLimits: limits, TZ: time.UTC}
 	m := New()
 	lib := newTestLibrary()
 	m.SetLibrary(lib)
@@ -502,7 +506,9 @@ func TestDeletedCreatorAndBudgets(t *testing.T) {
 	if reason != "account_deleted" {
 		t.Fatal("connection not revoked after account deletion")
 	}
-	if e = r.app.DB.Write(ctx, func(tx *sqlx.Tx) error { return r.m.spend(ctx, tx, 1, "proposal", daily["proposal"]) }); e != nil {
+	if e = r.app.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		return r.m.spend(ctx, tx, 1, "proposal", r.m.dailyBudgets()["proposal"])
+	}); e != nil {
 		t.Fatal(e)
 	}
 	if e = r.m.spendNow(ctx, 1, "proposal", 1); e == nil {
@@ -517,11 +523,12 @@ func TestRevisionRaceAndDependencies(t *testing.T) {
 	want(t, r.call(t, "POST", path, body, false), 200)
 	want(t, r.call(t, "POST", path, body, false), 409)
 	ops := []Op{{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"A"}}}, Requires: []string{"b"}}, {ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"B"}}}}}
-	if _, _, _, e := selectedOps(revisionRow{Ops: mustJSON(ops)}, map[string]opRow{"a": {Decision: "pending"}, "b": {Decision: "pending"}}, []string{"a"}, nil, nil, nil); e == nil {
+	def := config.DefaultAgentLimits()
+	if _, _, _, e := selectedOps(revisionRow{Ops: mustJSON(ops)}, map[string]opRow{"a": {Decision: "pending"}, "b": {Decision: "pending"}}, []string{"a"}, def.MaxOps, nil, nil, nil); e == nil {
 		t.Fatal("missing required op accepted")
 	}
 	ops[1].Requires = []string{"a"}
-	if e := checkRequires(ops); e == nil {
+	if e := checkRequires(ops, def.MaxRequires); e == nil {
 		t.Fatal("cyclic dependencies accepted")
 	}
 }
@@ -808,6 +815,7 @@ func TestRevisionKeepsAnOpTheFilesCameToHold(t *testing.T) {
 }
 
 func TestCheckOpsLimits(t *testing.T) {
+	def := config.DefaultAgentLimits()
 	tracks := map[int64]libraryport.Track{}
 	for id := int64(1); id <= 40; id++ {
 		tracks[id] = libraryport.Track{ID: id, Path: fmt.Sprintf("a/%02d.flac", id), Revision: "r1"}
@@ -819,44 +827,487 @@ func TestCheckOpsLimits(t *testing.T) {
 		}
 		return ops
 	}
-	if err := checkOps(makeOps(maxOps), tracks); err != nil {
-		t.Fatalf("at maxOps (%d): %v", maxOps, err)
+	if err := checkOps(makeOps(def.MaxOps), tracks, def); err != nil {
+		t.Fatalf("at MaxOps (%d): %v", def.MaxOps, err)
 	}
-	if err := checkOps(makeOps(maxOps+1), tracks); err == nil {
-		t.Fatalf("over maxOps (%d) should fail", maxOps+1)
+	if err := checkOps(makeOps(def.MaxOps+1), tracks, def); err == nil {
+		t.Fatalf("over MaxOps (%d) should fail", def.MaxOps+1)
 	}
 
-	// Build ops totalling exactly maxEdits (50 ops * 40 tracks = 2000) and maxEdits+1.
+	// Build ops totalling exactly MaxEdits (50 ops * 40 tracks = 2000) and MaxEdits+1.
 	allTracks := make([]OpTrack, 0, len(tracks))
 	for id := int64(1); id <= int64(len(tracks)); id++ {
 		allTracks = append(allTracks, OpTrack{TrackID: id, Values: []string{"v"}})
 	}
 	perOp := len(allTracks)
-	ops := make([]Op, maxEdits/perOp)
+	ops := make([]Op, def.MaxEdits/perOp)
 	for i := range ops {
 		ops[i] = Op{ID: fmt.Sprintf("e-%d", i), Type: "tag", TagKey: fmt.Sprintf("E%d", i), Tracks: allTracks}
 	}
-	if err := checkOps(ops, tracks); err != nil {
-		t.Fatalf("at maxEdits (%d): %v", maxEdits, err)
+	if err := checkOps(ops, tracks, def); err != nil {
+		t.Fatalf("at MaxEdits (%d): %v", def.MaxEdits, err)
 	}
 	ops = append(ops, Op{ID: "extra", Type: "tag", TagKey: "EXTRA", Tracks: []OpTrack{{TrackID: 1, Values: []string{"v"}}}})
-	if err := checkOps(ops, tracks); err == nil {
-		t.Fatalf("over maxEdits (%d) should fail", maxEdits+1)
+	if err := checkOps(ops, tracks, def); err == nil {
+		t.Fatalf("over MaxEdits (%d) should fail", def.MaxEdits+1)
 	}
 
 	val := func(field string, n int) Op {
 		return Op{ID: "v", Type: "tag", Field: field, Tracks: []OpTrack{{TrackID: 1, Values: []string{strings.Repeat("a", n)}}}}
 	}
-	if err := checkOps([]Op{val("comment", maxValueLen)}, tracks); err != nil {
-		t.Fatalf("at maxValueLen: %v", err)
+	if err := checkOps([]Op{val("comment", def.MaxValueLen)}, tracks, def); err != nil {
+		t.Fatalf("at MaxValueLen: %v", err)
 	}
-	if err := checkOps([]Op{val("comment", maxValueLen+1)}, tracks); err == nil {
-		t.Fatalf("over maxValueLen should fail")
+	if err := checkOps([]Op{val("comment", def.MaxValueLen+1)}, tracks, def); err == nil {
+		t.Fatalf("over MaxValueLen should fail")
 	}
-	if err := checkOps([]Op{val("lyrics", maxLyricsLen)}, tracks); err != nil {
-		t.Fatalf("at maxLyricsLen: %v", err)
+	if err := checkOps([]Op{val("lyrics", def.MaxLyricsLen)}, tracks, def); err != nil {
+		t.Fatalf("at MaxLyricsLen: %v", err)
 	}
-	if err := checkOps([]Op{val("lyrics", maxLyricsLen+1)}, tracks); err == nil {
-		t.Fatalf("over maxLyricsLen should fail")
+	if err := checkOps([]Op{val("lyrics", def.MaxLyricsLen+1)}, tracks, def); err == nil {
+		t.Fatalf("over MaxLyricsLen should fail")
 	}
+
+	// Custom limits are respected by checkOps.
+	custom := config.AgentLimits{
+		MaxOps:       2,
+		MaxEdits:     3,
+		MaxValues:    2,
+		MaxValueLen:  5,
+		MaxLyricsLen: 8,
+		MaxRequires:  1,
+	}
+	if err := checkOps(makeOps(2), tracks, custom); err != nil {
+		t.Fatalf("at custom MaxOps: %v", err)
+	}
+	if err := checkOps(makeOps(3), tracks, custom); err == nil {
+		t.Fatal("over custom MaxOps should fail")
+	}
+	threeEdits := []Op{{ID: "e1", Type: "tag", TagKey: "K1", Tracks: []OpTrack{{TrackID: 1, Values: []string{"v"}}, {TrackID: 2, Values: []string{"v"}}, {TrackID: 3, Values: []string{"v"}}}}}
+	if err := checkOps(threeEdits, tracks, custom); err != nil {
+		t.Fatalf("at custom MaxEdits: %v", err)
+	}
+	fourEdits := []Op{
+		{ID: "e1", Type: "tag", TagKey: "K1", Tracks: []OpTrack{{TrackID: 1, Values: []string{"v"}}, {TrackID: 2, Values: []string{"v"}}}},
+		{ID: "e2", Type: "tag", TagKey: "K2", Tracks: []OpTrack{{TrackID: 1, Values: []string{"v"}}, {TrackID: 2, Values: []string{"v"}}}},
+	}
+	if err := checkOps(fourEdits, tracks, custom); err == nil {
+		t.Fatal("over custom MaxEdits should fail")
+	}
+	if err := checkOps([]Op{{ID: "v", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"a", "b", "c"}}}}}, tracks, custom); err == nil {
+		t.Fatal("over custom MaxValues should fail")
+	}
+	if err := checkOps([]Op{val("comment", 6)}, tracks, custom); err == nil {
+		t.Fatal("over custom MaxValueLen should fail")
+	}
+	if err := checkOps([]Op{val("lyrics", 9)}, tracks, custom); err == nil {
+		t.Fatal("over custom MaxLyricsLen should fail")
+	}
+	reqOps := []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"x"}}}, Requires: []string{"b", "c"}},
+		{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"y"}}}},
+		{ID: "c", Type: "tag", Field: "comment", Tracks: []OpTrack{{TrackID: 1, Values: []string{"z"}}}},
+	}
+	if err := checkRequires(reqOps, custom.MaxRequires); err == nil {
+		t.Fatal("over custom MaxRequires should fail")
+	}
+}
+
+func TestConfiguredAgentLimits(t *testing.T) {
+	limits := config.AgentLimits{
+		DailyLookups:         2,
+		DailyRuns:            10,
+		DailyComments:        1,
+		DailyOffers:          1,
+		DailyUploads:         1,
+		DailyUploadBytes:     1024,
+		DailyProposals:       2,
+		DailyRevisions:       1,
+		DailyMemory:          1,
+		PendingPerConnection: 1,
+		PendingTotal:         2,
+		MaxOps:               2,
+		MaxEdits:             3,
+		MaxValues:            2,
+		MaxValueLen:          10,
+		MaxLyricsLen:         20,
+		MaxEvidence:          1,
+		MaxRequires:          1,
+		MaxTitle:             10,
+		MaxReason:            15,
+		MaxUncertainties:     8,
+		MaxBody:              12,
+		MaxGroup:             6,
+		MaxClient:            8,
+		MaxAlbumsPage:        5,
+		RateLimit:            100,
+		RateBurst:            100,
+		ProposalBodyLimit:    1024,
+	}
+	r := rigWithConfig(t, true, nil, nil, limits)
+
+	// POST /runs reports configured limits and enforces MaxClient.
+	res := r.call(t, "POST", "/api/agent/v1/runs", map[string]any{"client": "12345678"}, true)
+	want(t, res, 201)
+	var runResp struct {
+		Limits struct {
+			OpsPerProposal       int              `json:"ops_per_proposal"`
+			EditsPerProposal     int              `json:"edits_per_proposal"`
+			PendingPerConnection int64            `json:"pending_per_connection"`
+			Daily                map[string]int64 `json:"daily"`
+		} `json:"limits"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &runResp); err != nil {
+		t.Fatal(err)
+	}
+	if runResp.Limits.OpsPerProposal != 2 || runResp.Limits.EditsPerProposal != 3 || runResp.Limits.PendingPerConnection != 1 {
+		t.Fatalf("unexpected run limits: %+v", runResp.Limits)
+	}
+	if runResp.Limits.Daily["proposal"] != 2 || runResp.Limits.Daily["revision"] != 1 || runResp.Limits.Daily["lookup"] != 2 || runResp.Limits.Daily["upload_bytes"] != 1024 {
+		t.Fatalf("unexpected daily limits: %+v", runResp.Limits.Daily)
+	}
+	want(t, r.call(t, "POST", "/api/agent/v1/runs", map[string]any{"client": "123456789"}, true), 400)
+
+	// GET /api/agent/v1 reflects configured limits in its self-description.
+	desc := r.call(t, "GET", "/api/agent/v1", nil, true)
+	want(t, desc, 200)
+	var descBody struct {
+		Endpoints []struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+		} `json:"endpoints"`
+		Bodies map[string]map[string]string `json:"bodies"`
+	}
+	if err := json.Unmarshal(desc.Body.Bytes(), &descBody); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(descBody.Endpoints, func(e struct {
+		Method string `json:"method"`
+		Path   string `json:"path"`
+	}) bool {
+		return e.Method == "GET" && e.Path == "/albums?limit=5&offset=0&search=&filter="
+	}) {
+		t.Errorf("endpoints missing configured albums page limit: %+v", descBody.Endpoints)
+	}
+	for _, tc := range []struct{ route, field, want string }{
+		{"POST /runs", "client", "up to 8 bytes"},
+		{"POST /proposals", "title", "up to 10 characters"},
+		{"POST /proposals", "reason", "up to 15 characters"},
+		{"POST /proposals", "uncertainties", "up to 8 characters"},
+		{"POST /proposals", "evidence", "up to 1 proposal evidence items"},
+		{"POST /proposals", "ops", "1 to 2 ops"},
+		{"POST /proposals", "group", "up to 6 characters"},
+		{"POST /proposals/:id/comments", "body", "up to 12 characters"},
+	} {
+		if got := descBody.Bodies[tc.route][tc.field]; !strings.Contains(got, tc.want) {
+			t.Errorf("description %s.%s = %q, want %q", tc.route, tc.field, got, tc.want)
+		}
+	}
+
+	// GET /albums enforces MaxAlbumsPage.
+	want(t, r.call(t, "GET", "/api/agent/v1/albums?limit=5", nil, true), 200)
+	want(t, r.call(t, "GET", "/api/agent/v1/albums?limit=6", nil, true), 400)
+
+	// Text field limits, evidence, group, and ProposalBodyLimit.
+	base := []BaseTrack{{TrackID: 1, Revision: "r1"}}
+	op := []Op{{ID: "g", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Art Rock"}}}}}
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "12345678901", "reason": "ok", "base": base, "ops": op}, true), 400)
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": strings.Repeat("r", 16), "base": base, "ops": op}, true), 400)
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": "ok", "uncertainties": "123456789", "base": base, "ops": op}, true), 400)
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": "ok", "group": "1234567", "base": base, "ops": op}, true), 400)
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": "ok", "evidence": []Evidence{{Kind: "note", Text: "1"}, {Kind: "note", Text: "2"}}, "base": base, "ops": op}, true), 400)
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": strings.Repeat("x", 1100), "base": base, "ops": op}, true), 413)
+
+	// GET /api/inbox exposes configured max_body for UI forms.
+	infoRes := r.call(t, "GET", "/api/inbox", nil, false)
+	want(t, infoRes, 200)
+	var inboxInfo struct {
+		MaxBody int `json:"max_body"`
+	}
+	if err := json.Unmarshal(infoRes.Body.Bytes(), &inboxInfo); err != nil {
+		t.Fatal(err)
+	}
+	if inboxInfo.MaxBody != 12 {
+		t.Fatalf("inbox info max_body = %d, want 12", inboxInfo.MaxBody)
+	}
+
+	// BodyLimits reflects ProposalBodyLimit.
+	if got := r.m.BodyLimits()["/api/agent/v1/proposals"]; got != 1024 {
+		t.Fatalf("BodyLimits[/api/agent/v1/proposals] = %d, want 1024", got)
+	}
+
+	// Oversized chunked proposal body also returns 413 too_large (not 400).
+	chunkPayload, err := json.Marshal(map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": strings.Repeat("x", 1100), "base": base, "ops": op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkReq := httptest.NewRequest("POST", "/api/agent/v1/proposals", bytes.NewReader(chunkPayload))
+	chunkReq.ContentLength = -1
+	chunkReq.Header.Set("Content-Type", "application/json")
+	chunkReq.Header.Set("Authorization", "Bearer "+r.token)
+	chunkRec := httptest.NewRecorder()
+	r.handler.ServeHTTP(chunkRec, chunkReq)
+	want(t, chunkRec, 413)
+
+	// Create 1 proposal; 2nd is refused by PendingPerConnection=1.
+	created := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok", "reason": "ok", "base": base, "ops": op}, true)
+	want(t, created, 201)
+	var prop struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(created.Body.Bytes(), &prop)
+	op2 := []Op{{ID: "m", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Calm"}}}}}
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok2", "reason": "ok2", "base": base, "ops": op2}, true), 429)
+
+	// Comment respects MaxBody=12 and DailyComments=1.
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/comments", prop.ID), map[string]any{"run_id": r.run, "body": "1234567890123"}, true), 400)
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/comments", prop.ID), map[string]any{"run_id": r.run, "body": "123456789012"}, true), 201)
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/comments", prop.ID), map[string]any{"run_id": r.run, "body": "second"}, true), 429)
+
+	// Reviewer comment stores trimmed text, so padded text cannot exceed MaxBody.
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/comments", prop.ID), map[string]any{"body": "  123456789012  "}, false), 201)
+	var storedBody string
+	if err := r.app.DB.R.Get(&storedBody, `SELECT body FROM agents_events WHERE proposal_id = ? AND actor_kind = 'user' AND kind = 'comment' ORDER BY id DESC LIMIT 1`, prop.ID); err != nil {
+		t.Fatal(err)
+	}
+	if storedBody != "123456789012" {
+		t.Fatalf("stored reviewer comment = %q, want trimmed %q", storedBody, "123456789012")
+	}
+
+	// Learning-only memory commit (writes: []) still succeeds even after DailyMemory is spent or lowered below used.
+	want(t, r.call(t, "POST", "/api/agent/v1/memory/commit", map[string]any{"run_id": r.run, "writes": []map[string]any{{"op": "put", "key": "k1", "expected_version": 0, "layer": "context", "title": "t", "body": "b"}}}, true), 200)
+	want(t, r.call(t, "POST", "/api/agent/v1/memory/commit", map[string]any{"run_id": r.run, "writes": []map[string]any{{"op": "put", "key": "k2", "expected_version": 0, "layer": "context", "title": "t", "body": "b"}}}, true), 429)
+	if _, err := r.app.DB.W.Exec(`UPDATE agents_usage SET n = 5 WHERE kind = 'memory'`); err != nil {
+		t.Fatal(err)
+	}
+	want(t, r.call(t, "POST", "/api/agent/v1/memory/commit", map[string]any{"run_id": r.run, "writes": []any{}, "learning": map[string]any{"expected_version": 0, "events_cursor": 0, "history_cursor": 0}}, true), 200)
+
+	// Withdraw frees PendingPerConnection, allowing a 2nd proposal, then DailyProposals=2 blocks the 3rd.
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/withdraw", prop.ID), map[string]any{"run_id": r.run, "revision": 1, "reason": "done"}, true), 200)
+	created2 := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok2", "reason": "ok2", "base": base, "ops": op2}, true)
+	want(t, created2, 201)
+	var prop2 struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(created2.Body.Bytes(), &prop2)
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/withdraw", prop2.ID), map[string]any{"run_id": r.run, "revision": 1, "reason": "done"}, true), 200)
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "ok3", "reason": "ok3", "base": base, "ops": op}, true), 429)
+
+	// selectedOps still allows selecting all ops of an existing revision even when MaxOps is lowered below len(rows).
+	twoOps := []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"A"}}}},
+		{ID: "b", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: 1, Values: []string{"B"}}}},
+	}
+	rows := map[string]opRow{"a": {Decision: "pending"}, "b": {Decision: "pending"}}
+	if _, _, _, err := selectedOps(revisionRow{Ops: mustJSON(twoOps)}, rows, []string{"a", "b"}, 1, nil, nil, nil); err != nil {
+		t.Fatalf("selectedOps rejected existing revision after lowering MaxOps: %v", err)
+	}
+}
+
+func TestConfiguredRateLimit(t *testing.T) {
+	limits := config.DefaultAgentLimits()
+	limits.RateLimit = 1
+	limits.RateBurst = 2
+	// rigWithConfig consumes 1 request for POST /runs; use 2 more to exceed burst of 2.
+	r := rigWithConfig(t, true, nil, nil, limits)
+	want(t, r.call(t, "GET", "/api/agent/v1", nil, true), 200)
+	res := r.call(t, "GET", "/api/agent/v1", nil, true)
+	want(t, res, 429)
+	if !strings.Contains(res.Body.String(), "over 1 requests a second") {
+		t.Fatalf("unexpected rate limit message: %s", res.Body.String())
+	}
+}
+
+func TestConfiguredPendingTotalLimit(t *testing.T) {
+	limits := config.DefaultAgentLimits()
+	limits.PendingPerConnection = 5
+	limits.PendingTotal = 1
+	r := rigWithConfig(t, true, nil, nil, limits)
+
+	base := []BaseTrack{{TrackID: 1, Revision: "r1"}}
+	op1 := []Op{{ID: "g", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Art Rock"}}}}}
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": r.run, "album_id": 1, "title": "first", "reason": "first", "base": base, "ops": op1}, true), 201)
+
+	// A second connection hits PendingTotal=1 even though its own pending count is 0.
+	_, token2, err := r.m.AddConnection(context.Background(), "Second agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.token = token2
+	runRes := r.call(t, "POST", "/api/agent/v1/runs", map[string]any{"client": "second"}, true)
+	want(t, runRes, 201)
+	var run2 struct {
+		Run int64 `json:"run_id"`
+	}
+	_ = json.Unmarshal(runRes.Body.Bytes(), &run2)
+	op2 := []Op{{ID: "m", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Calm"}}}}}
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{"run_id": run2.Run, "album_id": 1, "title": "second", "reason": "second", "base": base, "ops": op2}, true)
+	want(t, res, 429)
+	if !strings.Contains(res.Body.String(), "the inbox has 1 pending proposals") {
+		t.Fatalf("unexpected pending total error: %s", res.Body.String())
+	}
+}
+
+func TestRaisedTextAndBodyLimitsPersist(t *testing.T) {
+	limits := config.DefaultAgentLimits()
+	limits.MaxClient = 300
+	limits.MaxTitle = 300
+	limits.MaxReason = 4500
+	limits.MaxUncertainties = 2500
+	limits.MaxBody = 4500
+	limits.ProposalBodyLimit = 2 << 20
+	r := rigWithConfig(t, true, nil, nil, limits)
+
+	// Client above the old 200-char SQLite CHECK.
+	longClient := strings.Repeat("c", 250)
+	runRes := r.call(t, "POST", "/api/agent/v1/runs", map[string]any{"client": longClient}, true)
+	want(t, runRes, 201)
+	var runBody struct {
+		Run int64 `json:"run_id"`
+	}
+	_ = json.Unmarshal(runRes.Body.Bytes(), &runBody)
+
+	// Title (>200), reason (>4000), and uncertainties (>2000) persist cleanly.
+	longTitle := strings.Repeat("t", 250)
+	longReason := strings.Repeat("r", 4200)
+	longUnc := strings.Repeat("u", 2200)
+	base := []BaseTrack{{TrackID: 1, Revision: "r1"}}
+	op := []Op{{ID: "g", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Art Rock"}}}}}
+	propRes := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": runBody.Run, "album_id": 1,
+		"title": longTitle, "reason": longReason, "uncertainties": longUnc,
+		"base": base, "ops": op,
+	}, true)
+	want(t, propRes, 201)
+	var prop struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(propRes.Body.Bytes(), &prop)
+
+	// Event body above the old 4000-char SQLite CHECK persists cleanly.
+	longComment := strings.Repeat("b", 4200)
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/comments", prop.ID), map[string]any{"run_id": runBody.Run, "body": longComment}, true), 201)
+
+	// Verify stored values round-trip from SQLite.
+	var storedClient, storedTitle, storedReason, storedUnc, storedBody string
+	if err := r.app.DB.R.Get(&storedClient, `SELECT client FROM agents_runs WHERE id = ?`, runBody.Run); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.app.DB.R.QueryRow(`SELECT title, reason, uncertainties FROM agents_revisions WHERE proposal_id = ? AND revision = 1`, prop.ID).Scan(&storedTitle, &storedReason, &storedUnc); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.app.DB.R.Get(&storedBody, `SELECT body FROM agents_events WHERE proposal_id = ? AND kind = 'comment'`, prop.ID); err != nil {
+		t.Fatal(err)
+	}
+	if storedClient != longClient || storedTitle != longTitle || storedReason != longReason || storedUnc != longUnc || storedBody != longComment {
+		t.Fatal("stored values did not match raised text inputs")
+	}
+
+	// ProposalBodyLimit raised above httpx.BodyLimit (1 MiB) passes Echo middleware.
+	limits.MaxValueLen = 1500 << 10
+	r.m.limits = limits
+	bigVal := strings.Repeat("l", 1200<<10) // > 1 MiB, < 2 MiB
+	opBig := []Op{{ID: "big", Type: "tag", TagKey: "BIGTAG", Tracks: []OpTrack{{TrackID: 1, Values: []string{bigVal}}}}}
+	want(t, r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": runBody.Run, "album_id": 1, "title": "big", "reason": "big", "base": base, "ops": opBig,
+	}, true), 201)
+}
+
+func TestLoweredLimitsDoNotStrandExistingProposals(t *testing.T) {
+	r := rig(t, true, nil)
+	base := []BaseTrack{{TrackID: 1, Revision: "r1"}}
+	longVal := strings.Repeat("v", 20)
+	ops := []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{longVal}}}},
+		{ID: "b", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Calm"}}}},
+	}
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "two", "reason": "two", "base": base, "ops": ops,
+	}, true)
+	want(t, res, 201)
+	var prop struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &prop)
+
+	// Decline op "a" so it becomes decided and must stay verbatim in future revisions.
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/decline", prop.ID), map[string]any{"revision": 1, "ops": []string{"a"}, "reason": "no"}, false), 201)
+
+	// Lower MaxOps, MaxEdits, and MaxValueLen below the existing proposal's counts and decided op length.
+	r.m.limits.MaxOps = 1
+	r.m.limits.MaxEdits = 1
+	r.m.limits.MaxValueLen = 8
+
+	// Agent revision changing pending op "b" within the new MaxValueLen succeeds even though decided op "a" exceeds MaxValueLen.
+	revOps := []Op{
+		ops[0],
+		{ID: "b", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Bright"}}}},
+	}
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/revisions", prop.ID), map[string]any{
+		"run_id": r.run, "parent_revision": 1, "title": "two", "reason": "updated", "base": base, "ops": revOps,
+	}, true), 201)
+
+	// A modified op still obeys the lowered MaxValueLen.
+	badRevOps := []Op{
+		ops[0],
+		{ID: "b", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: 1, Values: []string{"123456789"}}}},
+	}
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/revisions", prop.ID), map[string]any{
+		"run_id": r.run, "parent_revision": 2, "title": "two", "reason": "too long", "base": base, "ops": badRevOps,
+	}, true), 400)
+
+	// Reviewer edit on pending op "b" also succeeds under lowered MaxOps/MaxEdits/MaxValueLen.
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/revisions", prop.ID), map[string]any{
+		"parent_revision": 2,
+		"ops":             []map[string]any{{"id": "b", "tracks": []OpTrack{{TrackID: 1, Values: []string{"Warm"}}}}},
+	}, false), 200)
+
+	// Reviewer edit repeating an unchanged pending op verbatim (even when it exceeds lowered MaxValueLen)
+	// while changing another pending op still preserves grandfathering.
+	r.m.limits.MaxOps = 10
+	r.m.limits.MaxEdits = 10
+	r.m.limits.MaxValueLen = 50
+	res2 := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "two-pending", "reason": "two-pending", "base": base,
+		"ops": []Op{
+			{ID: "p1", Type: "tag", TagKey: "LONGKEY", Tracks: []OpTrack{{TrackID: 1, Values: []string{strings.Repeat("x", 20)}}}},
+			{ID: "p2", Type: "tag", TagKey: "SHORTKEY", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Old"}}}},
+		},
+	}, true)
+	want(t, res2, 201)
+	var prop2 struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(res2.Body.Bytes(), &prop2)
+	r.m.limits.MaxValueLen = 8
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/revisions", prop2.ID), map[string]any{
+		"parent_revision": 1,
+		"ops": []map[string]any{
+			{"id": "p1", "tracks": []OpTrack{{TrackID: 1, Values: []string{strings.Repeat("x", 20)}}}},
+			{"id": "p2", "tracks": []OpTrack{{TrackID: 1, Values: []string{"New"}}}},
+		},
+	}, false), 200)
+
+	// Replacing every pending op with brand-new ops cannot inherit the previous
+	// revision's higher MaxOps or MaxEdits once limits are lowered.
+	r.m.limits.MaxOps = 1
+	r.m.limits.MaxEdits = 2
+	r.m.limits.MaxValueLen = 50
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/revisions", prop2.ID), map[string]any{
+		"run_id": r.run, "parent_revision": 2, "title": "replaced", "reason": "replaced", "base": base,
+		"ops": []Op{
+			{ID: "n1", Type: "tag", TagKey: "NEW1", Tracks: []OpTrack{{TrackID: 1, Values: []string{"A"}}}},
+			{ID: "n2", Type: "tag", TagKey: "NEW2", Tracks: []OpTrack{{TrackID: 1, Values: []string{"B"}}}},
+		},
+	}, true), 400)
+	// Same when MaxOps allows 2 ops but MaxEdits is lowered to 1 and both ops are replaced.
+	r.m.limits.MaxOps = 2
+	r.m.limits.MaxEdits = 1
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/revisions", prop2.ID), map[string]any{
+		"run_id": r.run, "parent_revision": 2, "title": "replaced", "reason": "replaced", "base": base,
+		"ops": []Op{
+			{ID: "n1", Type: "tag", TagKey: "NEW1", Tracks: []OpTrack{{TrackID: 1, Values: []string{"A"}}}},
+			{ID: "n2", Type: "tag", TagKey: "NEW2", Tracks: []OpTrack{{TrackID: 1, Values: []string{"B"}}}},
+		},
+	}, true), 400)
 }

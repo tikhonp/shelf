@@ -21,6 +21,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/shelf/internal/libraryport"
+	"github.com/tikhonp/shelf/internal/platform/config"
 	"github.com/tikhonp/shelf/internal/platform/db"
 	"github.com/tikhonp/shelf/internal/platform/hub"
 	"github.com/tikhonp/shelf/internal/platform/jobs"
@@ -59,6 +60,7 @@ type Module struct {
 	ReconcileDebounce time.Duration
 
 	enabled  bool
+	limits   config.AgentLimits
 	public   *url.URL
 	log      *slog.Logger
 	db       *db.DB
@@ -77,12 +79,14 @@ type Module struct {
 
 // New returns the module.
 func New() *Module {
+	limits := config.DefaultAgentLimits()
 	return &Module{
 		Now:               time.Now,
 		LookupWait:        30 * time.Second,
 		ReconcileEvery:    5 * time.Minute,
 		ReconcileDebounce: 2 * time.Second,
-		limiter:           newLimiter(),
+		limits:            limits,
+		limiter:           newLimiter(limits.RateLimit, limits.RateBurst),
 		gate:              make(chan struct{}, 1),
 		reconcileGate:     make(chan struct{}, 1),
 	}
@@ -110,11 +114,12 @@ func (m *Module) library() libraryport.Port {
 
 // Init keeps the platform services. It reaches no network.
 func (m *Module) Init(d module.Deps) error {
-	return m.init(deps{enabled: d.Cfg.AgentEnabled, public: d.Cfg.PublicURL, log: d.Log, db: d.DB, hub: d.Hub, accounts: d.Accounts})
+	return m.init(deps{enabled: d.Cfg.AgentEnabled, limits: d.Cfg.AgentLimits, public: d.Cfg.PublicURL, log: d.Log, db: d.DB, hub: d.Hub, accounts: d.Accounts})
 }
 
 type deps struct {
 	enabled  bool
+	limits   config.AgentLimits
 	public   *url.URL
 	log      *slog.Logger
 	db       *db.DB
@@ -126,7 +131,8 @@ func (m *Module) init(d deps) error {
 	if d.db == nil {
 		return errors.New("agents: no database")
 	}
-	m.enabled, m.public, m.log, m.db, m.hub, m.accounts = d.enabled, d.public, d.log, d.db, d.hub, d.accounts
+	m.enabled, m.limits, m.public, m.log, m.db, m.hub, m.accounts = d.enabled, d.limits.WithDefaults(), d.public, d.log, d.db, d.hub, d.accounts
+	m.limiter = newLimiter(m.limits.RateLimit, m.limits.RateBurst)
 	if m.log == nil {
 		m.log = slog.Default()
 	}
@@ -147,12 +153,12 @@ func (m *Module) Routes(api *echo.Group) {
 }
 
 // BodyLimits lets cover uploads and proposals past the platform's 1 MiB.
-func (*Module) BodyLimits() map[string]int64 {
+func (m *Module) BodyLimits() map[string]int64 {
 	return map[string]int64{
 		"/api/agent/v1/covers":                  uploadLimit + 1<<20,
-		"/api/agent/v1/proposals":               proposalBodyLimit,
-		"/api/agent/v1/proposals/:id/revisions": proposalBodyLimit,
-		"/api/inbox/proposals/:id/revisions":    proposalBodyLimit,
+		"/api/agent/v1/proposals":               m.limits.ProposalBodyLimit,
+		"/api/agent/v1/proposals/:id/revisions": m.limits.ProposalBodyLimit,
+		"/api/inbox/proposals/:id/revisions":    m.limits.ProposalBodyLimit,
 	}
 }
 

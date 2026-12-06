@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -102,8 +103,15 @@ func codeFor(status int) string {
 // decode reads a JSON body of at most limit bytes into v. Unknown fields
 // are refused, so a misspelt field never silently does nothing.
 func decode(c *echo.Context, limit int64, v any) error {
-	b, err := io.ReadAll(io.LimitReader(c.Request().Body, limit+1))
+	readLimit := limit
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	b, err := io.ReadAll(io.LimitReader(c.Request().Body, readLimit))
 	if err != nil {
+		if errors.Is(err, echo.ErrStatusRequestEntityTooLarge) {
+			return fail(http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("body over %d bytes", limit))
+		}
 		return invalid("unreadable body")
 	}
 	if int64(len(b)) > limit {

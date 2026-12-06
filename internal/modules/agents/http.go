@@ -74,7 +74,7 @@ func (m *Module) info(c *echo.Context) error {
 	if m.accounts != nil && m.accounts.AuthenticationEnabled() {
 		mode = "simple"
 	}
-	return c.JSON(200, map[string]any{"pending": pending, "changes_requested": changes, "connections": connections, "accounts": mode, "can_create_connections": mode == "simple"})
+	return c.JSON(200, map[string]any{"pending": pending, "changes_requested": changes, "connections": connections, "accounts": mode, "can_create_connections": mode == "simple", "max_body": m.limits.MaxBody})
 }
 func (m *Module) listConnections(c *echo.Context) error {
 	cs, e := m.ListConnections(c.Request().Context())
@@ -158,7 +158,7 @@ func (m *Module) description(c *echo.Context) error {
 	endpoints := []map[string]string{}
 	for _, r := range []struct{ method, path, op, summary string }{
 		{"POST", "/runs", "", "Start a fresh run; returns run_id, shared memory without context bodies, learning progress, this connection's outstanding work, limits and usage"},
-		{"GET", "/albums?limit=100&offset=0&search=&filter=", "library.read", "Search current albums; filter=issues lists albums with check issues"},
+		{"GET", fmt.Sprintf("/albums?limit=%d&offset=0&search=&filter=", m.limits.MaxAlbumsPage), "library.read", "Search current albums; filter=issues lists albums with check issues"},
 		{"GET", "/albums/:id", "library.read", "Read track IDs, base revisions, tags and check issues"},
 		{"GET", "/albums/:id/suggestions?external=false", "library.read", "Local suggestions; external=true also requires library.lookup"},
 		{"GET", "/history?after=0&limit=50", "history.read", "Existing tagging history with authors, undo state and coverage gaps"},
@@ -184,12 +184,12 @@ func (m *Module) description(c *echo.Context) error {
 	}
 	return c.JSON(200, map[string]any{"protocol": 1, "endpoints": endpoints, "fields": fields,
 		"bodies": map[string]map[string]string{
-			"POST /runs": {"client": "your name and model, up to 200 bytes"},
+			"POST /runs": {"client": fmt.Sprintf("your name and model, up to %d bytes", m.limits.MaxClient)},
 			"POST /proposals": {
-				"run_id": "from POST /runs", "album_id": "the album", "title": "required, up to 200 characters", "reason": "required, up to 4000 characters, saying what changes and why",
-				"uncertainties": "what you could not confirm, up to 2000 characters", "confidence": "0 to 100, or omit", "evidence": "up to 20 proposal evidence items",
-				"base": "[{track_id, revision}] for every track an op touches, every album track for a cover op", "ops": fmt.Sprintf("1 to %d ops", maxOps),
-				"group":        "optional label shared by the proposals of one pass, up to 100 characters",
+				"run_id": "from POST /runs", "album_id": "the album", "title": fmt.Sprintf("required, up to %d characters", m.limits.MaxTitle), "reason": fmt.Sprintf("required, up to %d characters, saying what changes and why", m.limits.MaxReason),
+				"uncertainties": fmt.Sprintf("what you could not confirm, up to %d characters", m.limits.MaxUncertainties), "confidence": "0 to 100, or omit", "evidence": fmt.Sprintf("up to %d proposal evidence items", m.limits.MaxEvidence),
+				"base": "[{track_id, revision}] for every track an op touches, every album track for a cover op", "ops": fmt.Sprintf("1 to %d ops", m.limits.MaxOps),
+				"group":        fmt.Sprintf("optional label shared by the proposals of one pass, up to %d characters", m.limits.MaxGroup),
 				"follow_up_of": "optional ID of the proposal whose declined op this repeats", "follow_up_reason": "required with follow_up_of: the new evidence",
 			},
 			"POST /proposals/:id/revisions": {
@@ -197,7 +197,7 @@ func (m *Module) description(c *echo.Context) error {
 				"confidence": "optional", "evidence": "optional", "base": "required, as in POST /proposals",
 				"ops": "the full op list; decided ops unchanged, a dropped op's ID never reused",
 			},
-			"POST /proposals/:id/comments": {"run_id": "from POST /runs", "body": "the comment, up to 4000 characters"},
+			"POST /proposals/:id/comments": {"run_id": "from POST /runs", "body": fmt.Sprintf("the comment, up to %d characters", m.limits.MaxBody)},
 			"POST /proposals/:id/withdraw": {"run_id": "from POST /runs", "revision": "the proposal's head", "reason": "why"},
 			"POST /memory/commit":          {"run_id": "from POST /runs", "writes": "up to 100 memory writes", "learning": "optional learning write"},
 			"op": {
@@ -253,7 +253,7 @@ func (m *Module) bootstrap(c *echo.Context) error {
 	if e := decode(c, 1<<20, &b); e != nil {
 		return e
 	}
-	if len(b.Client) > maxClient {
+	if len(b.Client) > m.limits.MaxClient {
 		return invalid("client too long")
 	}
 	ctx := c.Request().Context()
@@ -302,14 +302,15 @@ func (m *Module) bootstrap(c *echo.Context) error {
 	if e != nil {
 		return e
 	}
-	return c.JSON(201, map[string]any{"protocol": 1, "run_id": run, "connection": conn, "library": map[string]any{"name": "Music Shelf", "review_base": m.reviewBase(c)}, "memory": memory, "learning": lj, "outstanding": out, "feedback_after": l.Events, "limits": map[string]any{"ops_per_proposal": maxOps, "edits_per_proposal": maxEdits, "pending_per_connection": pendingPerConnection, "daily": daily}, "usage": u})
+	return c.JSON(201, map[string]any{"protocol": 1, "run_id": run, "connection": conn, "library": map[string]any{"name": "Music Shelf", "review_base": m.reviewBase(c)}, "memory": memory, "learning": lj, "outstanding": out, "feedback_after": l.Events, "limits": map[string]any{"ops_per_proposal": m.limits.MaxOps, "edits_per_proposal": m.limits.MaxEdits, "pending_per_connection": m.limits.PendingPerConnection, "daily": m.dailyBudgets()}, "usage": u})
 }
 func (m *Module) albums(c *echo.Context) error {
 	lib, e := m.lib()
 	if e != nil {
 		return e
 	}
-	limit, e := intQuery(c, "limit", 100, 1, 100)
+	maxPage := int64(m.limits.MaxAlbumsPage)
+	limit, e := intQuery(c, "limit", maxPage, 1, maxPage)
 	if e != nil {
 		return e
 	}

@@ -55,6 +55,9 @@ func TestConfigDefaults(t *testing.T) {
 	if c.AgentEnabled {
 		t.Error("AgentEnabled is on by default")
 	}
+	if c.AgentLimits != DefaultAgentLimits() {
+		t.Errorf("AgentLimits = %+v, want %+v", c.AgentLimits, DefaultAgentLimits())
+	}
 	if c.DownloadsEnabled {
 		t.Error("DownloadsEnabled is on by default")
 	}
@@ -414,5 +417,113 @@ func TestIPHeader(t *testing.T) {
 		if err != nil || c.IPHeader != strings.ToLower(strings.TrimSpace(v)) {
 			t.Fatalf("%q: IPHeader=%q err=%v", v, c.IPHeader, err)
 		}
+	}
+}
+
+func TestAgentLimits(t *testing.T) {
+	allVars := map[string]string{
+		"SHELF_AGENT_ENABLED":                "true",
+		"SHELF_AGENT_DAILY_LOOKUPS":          "11",
+		"SHELF_AGENT_DAILY_RUNS":             "12",
+		"SHELF_AGENT_DAILY_COMMENTS":         "13",
+		"SHELF_AGENT_DAILY_OFFERS":           "14",
+		"SHELF_AGENT_DAILY_UPLOADS":          "15",
+		"SHELF_AGENT_DAILY_UPLOAD_BYTES":     "16",
+		"SHELF_AGENT_DAILY_PROPOSALS":        "17",
+		"SHELF_AGENT_DAILY_REVISIONS":        "18",
+		"SHELF_AGENT_DAILY_MEMORY":           "19",
+		"SHELF_AGENT_PENDING_PER_CONNECTION": "20",
+		"SHELF_AGENT_PENDING_TOTAL":          "21",
+		"SHELF_AGENT_MAX_OPS":                "22",
+		"SHELF_AGENT_MAX_EDITS":              "23",
+		"SHELF_AGENT_MAX_VALUES":             "24",
+		"SHELF_AGENT_MAX_VALUE_LEN":          "25",
+		"SHELF_AGENT_MAX_LYRICS_LEN":         "26",
+		"SHELF_AGENT_MAX_EVIDENCE":           "27",
+		"SHELF_AGENT_MAX_REQUIRES":           "28",
+		"SHELF_AGENT_MAX_TITLE":              "29",
+		"SHELF_AGENT_MAX_REASON":             "30",
+		"SHELF_AGENT_MAX_UNCERTAINTIES":      "31",
+		"SHELF_AGENT_MAX_BODY":               "32",
+		"SHELF_AGENT_MAX_GROUP":              "33",
+		"SHELF_AGENT_MAX_CLIENT":             "34",
+		"SHELF_AGENT_MAX_ALBUMS_PAGE":        "35",
+		"SHELF_AGENT_RATE_LIMIT":             "36",
+		"SHELF_AGENT_RATE_BURST":             "37",
+		"SHELF_AGENT_PROPOSAL_BODY_LIMIT":    "38",
+	}
+	c, err := Load(env(allVars))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := AgentLimits{
+		DailyLookups:         11,
+		DailyRuns:            12,
+		DailyComments:        13,
+		DailyOffers:          14,
+		DailyUploads:         15,
+		DailyUploadBytes:     16,
+		DailyProposals:       17,
+		DailyRevisions:       18,
+		DailyMemory:          19,
+		PendingPerConnection: 20,
+		PendingTotal:         21,
+		MaxOps:               22,
+		MaxEdits:             23,
+		MaxValues:            24,
+		MaxValueLen:          25,
+		MaxLyricsLen:         26,
+		MaxEvidence:          27,
+		MaxRequires:          28,
+		MaxTitle:             29,
+		MaxReason:            30,
+		MaxUncertainties:     31,
+		MaxBody:              32,
+		MaxGroup:             33,
+		MaxClient:            34,
+		MaxAlbumsPage:        35,
+		RateLimit:            36,
+		RateBurst:            37,
+		ProposalBodyLimit:    38,
+	}
+	if c.AgentLimits != want {
+		t.Fatalf("AgentLimits = %+v, want %+v", c.AgentLimits, want)
+	}
+
+	// Invalid values are ignored while SHELF_AGENT_ENABLED is false.
+	badWhileOff := map[string]string{}
+	for k := range allVars {
+		if k != "SHELF_AGENT_ENABLED" {
+			badWhileOff[k] = "0"
+		}
+	}
+	off, err := Load(env(badWhileOff))
+	if err != nil {
+		t.Fatalf("Load with agents off failed: %v", err)
+	}
+	if off.AgentLimits != DefaultAgentLimits() {
+		t.Fatalf("AgentLimits with agents off = %+v, want defaults", off.AgentLimits)
+	}
+
+	// Every limit variable fails validation on 0, negative, empty, non-integer,
+	// or int64-overflow values when SHELF_AGENT_ENABLED is true.
+	for k := range allVars {
+		if k == "SHELF_AGENT_ENABLED" {
+			continue
+		}
+		for _, bad := range []string{"0", "-1", "", "abc", "9223372036854775808"} {
+			_, err := Load(env(map[string]string{"SHELF_AGENT_ENABLED": "true", k: bad}))
+			if err == nil || !strings.Contains(err.Error(), k) {
+				t.Fatalf("%s=%q: err = %v", k, bad, err)
+			}
+		}
+	}
+
+	// WithDefaults preserves positive overrides and fills zero/negative fields.
+	partial := AgentLimits{DailyProposals: 5, RateBurst: -2}.WithDefaults()
+	def := DefaultAgentLimits()
+	def.DailyProposals = 5
+	if partial != def {
+		t.Fatalf("WithDefaults = %+v, want %+v", partial, def)
 	}
 }

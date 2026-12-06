@@ -13,24 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tikhonp/shelf/internal/libraryport"
-)
-
-// Limits of one revision.
-const (
-	maxOps        = 100
-	maxEdits      = 2000
-	maxValues     = 200
-	maxValueLen   = 4096
-	maxLyricsLen  = 128 << 10
-	maxEvidence   = 20
-	maxRequires   = 100
-	maxTitle      = 200
-	maxReason     = 4000
-	maxUncertain  = 2000
-	maxBody       = 4000
-	maxGroup      = 100
-	maxClient     = 200
-	maxAlbumsPage = 100
+	"github.com/tikhonp/shelf/internal/platform/config"
 )
 
 // Op is one allowlisted operation of a proposal: a tag edit over some
@@ -102,7 +85,7 @@ func normalize(ops []Op) {
 	}
 }
 
-func checkEvidence(ev []Evidence) error {
+func checkEvidence(ev []Evidence, maxEvidence int) error {
 	if len(ev) > maxEvidence {
 		return invalid("at most %d evidence items", maxEvidence)
 	}
@@ -121,10 +104,34 @@ func checkEvidence(ev []Evidence) error {
 	return nil
 }
 
+// opCheckScope relaxes revision limits for operations carried over unchanged
+// from the previous revision when limits were lowered after creation.
+type opCheckScope struct {
+	unchanged  map[string]bool
+	priorOps   int
+	priorEdits int
+}
+
+func countOpEdits(ops []Op) int {
+	n := 0
+	for _, o := range ops {
+		if o.Type == "tag" {
+			n += len(o.Tracks)
+		}
+	}
+	return n
+}
+
 // checkOps checks the shape of a revision's ops against the album: IDs,
-// targets, limits, the one-op-per-slot rule and requires. decided are op
-// IDs that stay in the list unchanged; they count toward the slots.
-func checkOps(ops []Op, tracks map[int64]libraryport.Track) error {
+// targets, limits, the one-op-per-slot rule and requires.
+func checkOps(ops []Op, tracks map[int64]libraryport.Track, limits config.AgentLimits) error {
+	return checkOpsWithScope(ops, tracks, limits, opCheckScope{})
+}
+
+func checkOpsWithScope(ops []Op, tracks map[int64]libraryport.Track, limits config.AgentLimits, scope opCheckScope) error {
+	limits = limits.WithDefaults()
+	maxOps := max(limits.MaxOps, scope.priorOps)
+	maxEdits := max(limits.MaxEdits, scope.priorEdits)
 	if len(ops) == 0 {
 		return invalid("a proposal needs at least one op")
 	}
@@ -133,8 +140,11 @@ func checkOps(ops []Op, tracks map[int64]libraryport.Track) error {
 	}
 	ids := map[string]bool{}
 	slots := map[string]string{}
-	edits, covers := 0, 0
+	edits, freshOps, freshEdits, covers := 0, 0, 0, 0
 	for _, o := range ops {
+		if !scope.unchanged[o.ID] {
+			freshOps++
+		}
 		if !opIDPattern.MatchString(o.ID) {
 			return invalid("op id %q must match %s", o.ID, opIDPattern)
 		}
@@ -162,9 +172,10 @@ func checkOps(ops []Op, tracks map[int64]libraryport.Track) error {
 			if len(o.Tracks) == 0 {
 				return invalid("op %q needs at least one track", o.ID)
 			}
-			limit := maxValueLen
+			exempt := scope.unchanged[o.ID]
+			limit := limits.MaxValueLen
 			if isLyrics(o) {
-				limit = maxLyricsLen
+				limit = limits.MaxLyricsLen
 			}
 			for _, t := range o.Tracks {
 				if _, ok := tracks[t.TrackID]; !ok {
@@ -175,15 +186,18 @@ func checkOps(ops []Op, tracks map[int64]libraryport.Track) error {
 					return invalid("ops %q and %q both change %s of track %d", other, o.ID, strings.TrimPrefix(strings.TrimPrefix(o.slot(), "field:"), "key:"), t.TrackID)
 				}
 				slots[slot] = o.ID
-				if len(t.Values) > maxValues {
-					return invalid("op %q: at most %d values per track", o.ID, maxValues)
+				if !exempt && len(t.Values) > limits.MaxValues {
+					return invalid("op %q: at most %d values per track", o.ID, limits.MaxValues)
 				}
 				for _, v := range t.Values {
-					if len(v) > limit || !utf8.ValidString(v) {
+					if !utf8.ValidString(v) || (!exempt && len(v) > limit) {
 						return invalid("op %q: a value over %d bytes or not UTF-8", o.ID, limit)
 					}
 				}
 				edits++
+				if !exempt {
+					freshEdits++
+				}
 			}
 		case "cover":
 			covers++
@@ -209,21 +223,31 @@ func checkOps(ops []Op, tracks map[int64]libraryport.Track) error {
 			return invalid("op %q: type is tag or cover", o.ID)
 		}
 	}
+	if freshOps > limits.MaxOps {
+		return invalid("at most %d ops in a revision", limits.MaxOps)
+	}
 	if edits > maxEdits {
 		return invalid("at most %d track edits in a revision", maxEdits)
 	}
-	return checkRequires(ops)
+	if freshEdits > limits.MaxEdits {
+		return invalid("at most %d track edits in a revision", limits.MaxEdits)
+	}
+	return checkRequiresWithScope(ops, limits.MaxRequires, scope.unchanged)
 }
 
 // checkRequires refuses an unknown or self reference and a cycle. A
 // requirement points one way: selecting the op selects what it requires.
-func checkRequires(ops []Op) error {
+func checkRequires(ops []Op, maxRequires int) error {
+	return checkRequiresWithScope(ops, maxRequires, nil)
+}
+
+func checkRequiresWithScope(ops []Op, maxRequires int, unchanged map[string]bool) error {
 	byID := map[string]Op{}
 	for _, o := range ops {
 		byID[o.ID] = o
 	}
 	for _, o := range ops {
-		if len(o.Requires) > maxRequires {
+		if !unchanged[o.ID] && len(o.Requires) > maxRequires {
 			return invalid("op %q: too many requires", o.ID)
 		}
 		seen := map[string]bool{}
@@ -303,7 +327,7 @@ func closure(ops []Op, ids []string) []string {
 // planRequest turns ops into the library's Save request. Tracks keep the
 // order they first appear in.
 func planRequest(ops []Op, confirm []string) libraryport.PlanRequest {
-	r := libraryport.PlanRequest{Confirm: append([]string{}, confirm...)}
+	r := libraryport.PlanRequest{Confirm: append([]string{}, confirm...), MaxEdits: countOpEdits(ops)}
 	idx := map[int64]int{}
 	for _, o := range ops {
 		switch o.Type {
