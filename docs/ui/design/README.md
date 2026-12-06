@@ -288,7 +288,7 @@ Help never shows on a screen at rest, and the design adds no helper text beside 
 - The screens end long lists with Load more. The app reads the next page as the end of a list scrolls into view and says "Loading more..." meanwhile. Load more shows only when the browser has no `IntersectionObserver` or a page adds no rows, as a failed read does, so the owner can try again.
 - The screens' rockers have no I and O marks and no peach light when on.
 - A tag struck through for deletion uses `.lib-in.struck`, not the canvas's `.gone`, which `components.css` already uses to hide things.
-- The rotary labels, the rocker and the menu moved from one component's scoped style into `parts.css`, because the Library uses them too.
+- The app consolidates all shared styles from the design's `components.css`, `library.css`, `slide.css`, `gear.css`, and `tips.css`, along with shell, layout, rotary, rocker, menu, and Inbox rules, into `web/src/styles/parts.css`, beside `tokens.css` and `fonts.css`.
 - Below 1100 pixels each stacked panel stops at the window's height and scrolls by itself, so the Save bar stays in view.
 - A lossy file shows its codec, such as MP3, because the index has no bitrate. A lossless one that is neither CD nor Hi-Res says Lossless.
 - The list has no version beside the album's name, because the list API has none.

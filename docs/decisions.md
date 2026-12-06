@@ -88,7 +88,7 @@ The design's own decisions are in [ui/design/README.md](ui/design/README.md): th
 
 | Decision | Why |
 | --- | --- |
-| Shared parts live in one `parts.css` generated from the design's `components.css`. Parts one component owns are scoped. | A scoped copy of `.key` or `.row` would repeat in most components. |
+| Shared styles live in one `parts.css`, consolidating the design's separate stylesheets alongside `tokens.css` and `fonts.css`. Parts one component owns are scoped. | A scoped copy of `.key`, `.row`, or layout rules would repeat across components. |
 | An open panel is `?open=`, the sign-in `?signin=1`, and the result type `?type=`. | A phone's back button closes them, and a link keeps its state. |
 | Any `http` or `https` link goes to `/api/resolve`. | shelf knows its sources, and the UI shouldn't repeat that list. |
 | Notices and table density are per-browser settings on Status. Notices default to Failures. | A failure needs a person, and phone and desktop may want different levels. |
