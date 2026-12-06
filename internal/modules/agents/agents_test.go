@@ -1088,3 +1088,58 @@ func TestConfiguredRateLimit(t *testing.T) {
 		t.Fatalf("unexpected rate limit message: %s", res.Body.String())
 	}
 }
+
+func TestInboxPendingCountsProposals(t *testing.T) {
+	r := rig(t, true, nil)
+	base := []BaseTrack{{TrackID: 1, Revision: "r1"}}
+	checkPending := func(wantPending int) {
+		t.Helper()
+		res := r.call(t, "GET", "/api/inbox", nil, false)
+		want(t, res, 200)
+		var info struct {
+			Pending int `json:"pending"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &info); err != nil {
+			t.Fatal(err)
+		}
+		if info.Pending != wantPending {
+			t.Fatalf("GET /api/inbox pending = %d, want %d", info.Pending, wantPending)
+		}
+	}
+
+	// One proposal with two pending operations counts as 1 pending proposal, not 2.
+	p1Res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "Two ops", "reason": "Test", "base": base,
+		"ops": []Op{
+			{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Jazz"}}}},
+			{ID: "mood", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Warm"}}}},
+		},
+	}, true)
+	want(t, p1Res, 201)
+	var p1 struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(p1Res.Body.Bytes(), &p1)
+	checkPending(1)
+
+	// A second proposal raises the count to 2; withdrawing it drops back to 1.
+	p2Res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": 1, "title": "One op", "reason": "Test", "base": base,
+		"ops": []Op{
+			{ID: "label", Type: "tag", TagKey: "LABEL", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Blue Note"}}}},
+		},
+	}, true)
+	want(t, p2Res, 201)
+	var p2 struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(p2Res.Body.Bytes(), &p2)
+	checkPending(2)
+
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/withdraw", p2.ID), map[string]any{"run_id": r.run, "revision": 1, "reason": "done"}, true), 200)
+	checkPending(1)
+
+	// Declining all pending ops on the first proposal drops the count to 0.
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/decline", p1.ID), map[string]any{"revision": 1, "remaining": true}, false), 201)
+	checkPending(0)
+}

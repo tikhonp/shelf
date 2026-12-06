@@ -68,7 +68,7 @@ func (m *Module) info(c *echo.Context) error {
 	for _, q := range []struct {
 		sql string
 		out *int
-	}{{`SELECT coalesce(sum(pending),0) FROM agents_proposals WHERE withdrawn_at IS NULL`, &pending}, {`SELECT count(*) FROM agents_proposals WHERE changes_requested_at IS NOT NULL AND pending>0 AND withdrawn_at IS NULL`, &changes}, {`SELECT count(*) FROM agents_connections WHERE revoked_at IS NULL`, &connections}} {
+	}{{`SELECT count(*) FROM agents_proposals WHERE pending>0 AND withdrawn_at IS NULL`, &pending}, {`SELECT count(*) FROM agents_proposals WHERE changes_requested_at IS NOT NULL AND pending>0 AND withdrawn_at IS NULL`, &changes}, {`SELECT count(*) FROM agents_connections WHERE revoked_at IS NULL`, &connections}} {
 		if e := m.db.R.GetContext(ctx, q.out, q.sql); e != nil {
 			return e
 		}
