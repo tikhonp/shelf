@@ -50,6 +50,10 @@ services:
       # SHELF_ACOUSTID_KEY: ${SHELF_ACOUSTID_KEY:-}
       # Optional: enable external library agents and the review inbox.
       # SHELF_AGENT_ENABLED: "true"
+      # SHELF_AGENT_DAILY_PROPOSALS: "200"
+      # SHELF_AGENT_DAILY_LOOKUPS: "300"
+      # SHELF_AGENT_MAX_PENDING: "200"
+      # SHELF_AGENT_RATE_LIMIT: "10"
       # Optional: enable Qobuz, Apple Music, catalog search, and Telegram bot.
       # SHELF_DOWNLOADS_ENABLED: "true"
       # SHELF_QOBUZ_TOKEN: ${SHELF_QOBUZ_TOKEN:-}

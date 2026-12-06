@@ -31,7 +31,9 @@ jobs:
           if [ -n "$out" ]; then echo "::error::unformatted files:"; echo "$out"; exit 1; fi
 
       - name: Vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags contract ./internal/modules/library
 
       - name: Test
         run: make test GOTESTFLAGS=-timeout=30m
