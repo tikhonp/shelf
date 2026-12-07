@@ -1,6 +1,5 @@
-// Package db opens shelf's SQLite database: one file in WAL
-// mode, opened by one process. Writes go through a single connection, reads
-// through a small read-only pool.
+// Package db opens shelf's SQLite database in WAL mode with a single writer,
+// a read-only pool, fixed-width UTC times, and per-module Goose migrations.
 package db
 
 import (
@@ -8,54 +7,36 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"net/url"
 	"runtime"
 	"time"
 
 	"github.com/jmoiron/sqlx"
-	_ "modernc.org/sqlite" // registers the "sqlite" driver
+	"github.com/pressly/goose/v3"
+	_ "modernc.org/sqlite"
 )
 
-// ReadPoolSize is the minimum number of read-only connections. Open scales
-// the pool up to the machine's CPU count (capped at 16) so concurrent API
-// and cover requests do not queue behind a tiny pool.
-const ReadPoolSize = 4
+const (
+	ReadPoolSize = 4
+	TimeLayout   = "2006-01-02T15:04:05.000Z"
+	pragmas      = "&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
+)
 
-func readPoolSize() int {
-	return max(ReadPoolSize, min(16, runtime.NumCPU()))
-}
-
-// DB is the database. W is the only connection that writes: use it through
-// Write. R is a read-only pool for everything that doesn't write.
-//
-// W has exactly one connection, so a Write callback must use its tx, never
-// W itself, or it waits for itself forever.
 type DB struct {
-	W *sqlx.DB
-	R *sqlx.DB
-
+	W, R *sqlx.DB
 	path string
 }
 
-// Pragmas set on every connection. cache_size(-16000) gives each connection a
-// 16 MiB page cache (8x SQLite's default) and temp_store(MEMORY) keeps sort
-// and index build scratch space off disk.
-const pragmas = "&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
-
-// DSN builds the data source name for the write connection: WAL, and
-// transactions that take the write lock at BEGIN, so two writers never
-// deadlock upgrading a read lock.
 func DSN(path string) string {
-	return "file:" + (&url.URL{Path: path}).EscapedPath() +
-		"?_pragma=journal_mode(WAL)" + pragmas + "&_txlock=immediate"
+	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=journal_mode(WAL)" + pragmas + "&_txlock=immediate"
 }
 
 func readDSN(path string) string {
-	return "file:" + (&url.URL{Path: path}).EscapedPath() +
-		"?_pragma=query_only(1)" + pragmas
+	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=query_only(1)" + pragmas
 }
 
-// Open opens (creating if needed) the database file at path.
 func Open(path string) (*DB, error) {
 	w, err := sqlx.Open("sqlite", DSN(path))
 	if err != nil {
@@ -65,8 +46,6 @@ func Open(path string) (*DB, error) {
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxLifetime(0)
 	w.SetConnMaxIdleTime(0)
-	// The write connection runs first so the file exists and is in WAL mode
-	// before any reader opens it.
 	if err := w.Ping(); err != nil {
 		_ = w.Close()
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
@@ -76,7 +55,7 @@ func Open(path string) (*DB, error) {
 		_ = w.Close()
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
-	pool := readPoolSize()
+	pool := max(ReadPoolSize, min(16, runtime.NumCPU()))
 	r.SetMaxOpenConns(pool)
 	r.SetMaxIdleConns(pool)
 	r.SetConnMaxLifetime(0)
@@ -89,11 +68,6 @@ func Open(path string) (*DB, error) {
 	return &DB{W: w, R: r, path: path}, nil
 }
 
-// VacuumInto writes a consistent copy of the database to dest, which must not
-// exist. It runs on a connection of its own: W would hold up every write for
-// the duration, and a reader in WAL mode sees one snapshot while writers go on.
-// The connection is opened read-only (mode=ro), not with query_only, which
-// refuses VACUUM INTO.
 func (d *DB) VacuumInto(ctx context.Context, dest string) error {
 	c, err := sqlx.Open("sqlite", "file:"+(&url.URL{Path: d.path}).EscapedPath()+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
@@ -105,12 +79,8 @@ func (d *DB) VacuumInto(ctx context.Context, dest string) error {
 	return err
 }
 
-// Close closes both pools.
-func (d *DB) Close() error {
-	return errors.Join(d.R.Close(), d.W.Close())
-}
+func (d *DB) Close() error { return errors.Join(d.R.Close(), d.W.Close()) }
 
-// Ping checks that both pools answer.
 func (d *DB) Ping(ctx context.Context) error {
 	if err := d.W.PingContext(ctx); err != nil {
 		return err
@@ -118,9 +88,6 @@ func (d *DB) Ping(ctx context.Context) error {
 	return d.R.PingContext(ctx)
 }
 
-// Write runs fn in a write transaction, committing when fn returns nil and
-// rolling back otherwise. Nothing slow or remote may happen inside fn: the
-// write connection is shared by the whole process.
 func (d *DB) Write(ctx context.Context, fn func(tx *sqlx.Tx) error) (err error) {
 	tx, err := d.W.BeginTxx(ctx, nil)
 	if err != nil {
@@ -144,22 +111,11 @@ func (d *DB) Write(ctx context.Context, fn func(tx *sqlx.Tx) error) (err error) 
 	return nil
 }
 
-// Time is a UTC instant stored as fixed-width text,
-// "2006-01-02T15:04:05.000Z", so stored times sort and compare as strings
-// and read well in the sqlite3 shell. SQL can produce the same format with
-// strftime('%Y-%m-%dT%H:%M:%fZ', 'now').
 type Time struct{ time.Time }
 
-// TimeLayout is the stored format.
-const TimeLayout = "2006-01-02T15:04:05.000Z"
-
-// Now is the current time truncated to what is stored.
-func Now() Time { return At(time.Now()) }
-
-// At converts t for storage.
+func Now() Time           { return At(time.Now()) }
 func At(t time.Time) Time { return Time{t.UTC().Truncate(time.Millisecond)} }
 
-// Value implements driver.Valuer.
 func (t Time) Value() (driver.Value, error) {
 	if t.IsZero() {
 		return nil, nil
@@ -167,7 +123,6 @@ func (t Time) Value() (driver.Value, error) {
 	return t.UTC().Format(TimeLayout), nil
 }
 
-// Scan implements sql.Scanner.
 func (t *Time) Scan(src any) error {
 	switch v := src.(type) {
 	case nil:
@@ -191,4 +146,102 @@ func (t *Time) parse(s string) error {
 	}
 	t.Time = p
 	return nil
+}
+
+type MigrationSource interface {
+	Name() string
+	Migrations() fs.FS
+}
+
+func VersionTable(module string) string { return module + "_goose_db_version" }
+
+type MigrationStatus struct {
+	Module  string
+	Version int64
+	Path    string
+	Applied bool
+}
+
+func provider(d *DB, src MigrationSource) (*goose.Provider, error) {
+	fsys := src.Migrations()
+	if fsys == nil {
+		return nil, nil
+	}
+	p, err := goose.NewProvider(goose.DialectSQLite3, d.W.DB, fsys,
+		goose.WithTableName(VersionTable(src.Name())),
+		goose.WithDisableGlobalRegistry(true),
+	)
+	if errors.Is(err, goose.ErrNoMigrations) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("migrations of %s: %w", src.Name(), err)
+	}
+	return p, nil
+}
+
+func MigrateUp(ctx context.Context, d *DB, log *slog.Logger, sources ...MigrationSource) error {
+	for _, src := range sources {
+		p, err := provider(d, src)
+		if err != nil {
+			return err
+		}
+		if p == nil {
+			continue
+		}
+		results, err := p.Up(ctx)
+		for _, r := range results {
+			if r.Error == nil {
+				log.Info("migration applied", "module", src.Name(), "version", r.Source.Version,
+					"path", r.Source.Path, "duration_ms", r.Duration.Milliseconds())
+			}
+		}
+		if err != nil {
+			var pe *goose.PartialError
+			if errors.As(err, &pe) {
+				return fmt.Errorf("migrate %s: %s failed: %w", src.Name(), pe.Failed.Source.Path, pe.Err)
+			}
+			return fmt.Errorf("migrate %s: %w", src.Name(), err)
+		}
+	}
+	return nil
+}
+
+func MigrateDown(ctx context.Context, d *DB, log *slog.Logger, src MigrationSource) error {
+	p, err := provider(d, src)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return fmt.Errorf("module %s has no migrations", src.Name())
+	}
+	r, err := p.Down(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate down %s: %w", src.Name(), err)
+	}
+	log.Info("migration rolled back", "module", src.Name(), "version", r.Source.Version, "path", r.Source.Path)
+	return nil
+}
+
+func Status(ctx context.Context, d *DB, sources ...MigrationSource) ([]MigrationStatus, error) {
+	var out []MigrationStatus
+	for _, src := range sources {
+		p, err := provider(d, src)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		st, err := p.Status(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("status of %s: %w", src.Name(), err)
+		}
+		for _, s := range st {
+			out = append(out, MigrationStatus{
+				Module: src.Name(), Version: s.Source.Version, Path: s.Source.Path, Applied: s.State == goose.StateApplied,
+			})
+		}
+	}
+	return out, nil
 }

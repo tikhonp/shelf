@@ -1,11 +1,9 @@
-// Package telegram is the bot: the phone entry point to Music Shelf. A link
-// queues a download and gets one status message that the bot edits while
-// the download moves; plain text searches albums; /queue lists what runs.
-// The module is the downloads module's notifier, which gives each status
-// message its final text. docs/telegram.md describes the flow.
+// Package telegram is the bot: links queue downloads with live-edited status
+// messages, plain text searches albums, and /queue lists active items.
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io/fs"
@@ -25,13 +23,29 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/hub"
 	"github.com/tikhonp/shelf/internal/platform/module"
 	"github.com/tikhonp/shelf/internal/source"
+	"golang.org/x/time/rate"
 )
 
-// Name is the module's name.
-const Name = "telegram"
+const (
+	Name           = "telegram"
+	EditEvery      = 5 * time.Second
+	lookupWait     = 10 * time.Second
+	SearchWait     = 10 * time.Second
+	notifyWait     = time.Minute
+	searchLimit    = 5
+	connectWait    = 5 * time.Second
+	connectWaitMax = 5 * time.Minute
+	pollTimeout    = time.Minute
+	pollGrace      = 2 * time.Minute
+	maxText        = 4096
+	maxCaption     = 1024
+)
 
-// Downloads is the port to the downloads module. *downloads.Service
-// implements it.
+var (
+	allowedUpdates  = tgbot.AllowedUpdates{models.AllowedUpdateMessage, models.AllowedUpdateCallbackQuery}
+	errNotConnected = errors.New("telegram: the bot is not connected")
+)
+
 type Downloads interface {
 	Queue(ctx context.Context, r downloads.QueueRequest) (downloads.Download, error)
 	Get(ctx context.Context, id int64) (downloads.Detail, error)
@@ -44,47 +58,31 @@ type Downloads interface {
 
 var _ Downloads = (*downloads.Service)(nil)
 
-// Timings of the bot.
-const (
-	// EditEvery is the least time between two progress edits of one status
-	// message. A state change edits at once.
-	EditEvery = 5 * time.Second
-	// lookupWait bounds the item lookup before a status message is sent.
-	lookupWait = 10 * time.Second
-	// SearchWait bounds a text search. A source that answers later is left
-	// out.
-	SearchWait = 10 * time.Second
-	// notifyWait bounds the last edit, with its waits after a 429.
-	notifyWait = time.Minute
-	// searchLimit is how many albums each source adds to a search answer.
-	searchLimit = 5
-	// connectWait is the first pause after Telegram could not be reached. It
-	// doubles up to connectWaitMax.
-	connectWait    = 5 * time.Second
-	connectWaitMax = 5 * time.Minute
-)
+type TG interface {
+	SendMessage(ctx context.Context, params *tgbot.SendMessageParams) (*models.Message, error)
+	SendPhoto(ctx context.Context, params *tgbot.SendPhotoParams) (*models.Message, error)
+	EditMessageText(ctx context.Context, params *tgbot.EditMessageTextParams) (*models.Message, error)
+	EditMessageCaption(ctx context.Context, params *tgbot.EditMessageCaptionParams) (*models.Message, error)
+	AnswerCallbackQuery(ctx context.Context, params *tgbot.AnswerCallbackQueryParams) (bool, error)
+	SetMyCommands(ctx context.Context, params *tgbot.SetMyCommandsParams) (bool, error)
+}
 
-// Module is the bot. It stays off when SHELF_DOWNLOADS_ENABLED is false or
-// SHELF_TELEGRAM_TOKEN is empty.
+var _ TG = (*tgbot.Bot)(nil)
+
 type Module struct {
-	// Limits, EditEvery and SearchWait are the defaults unless a test
-	// changes them before Init.
 	Limits     Limits
 	EditEvery  time.Duration
 	SearchWait time.Duration
 
-	dl  Downloads
-	cfg *config.Config
-	hub *hub.Hub
-	log *slog.Logger
-	b   *bot
-
-	handlers sync.WaitGroup
-	// pollFailed is when long polling last failed, in Unix nanoseconds.
+	dl         Downloads
+	cfg        *config.Config
+	hub        *hub.Hub
+	log        *slog.Logger
+	b          *bot
+	handlers   sync.WaitGroup
 	pollFailed atomic.Int64
 }
 
-// New returns the module. dl is the downloads module's service.
 func New(dl Downloads) *Module {
 	return &Module{Limits: DefaultLimits(), EditEvery: EditEvery, SearchWait: SearchWait, dl: dl}
 }
@@ -92,38 +90,30 @@ func New(dl Downloads) *Module {
 func (*Module) Name() string      { return Name }
 func (*Module) Migrations() fs.FS { return nil }
 
-// Init builds the bot. It reaches no network: manage runs Init too.
 func (m *Module) Init(d module.Deps) error {
 	m.cfg, m.hub, m.log = d.Cfg, d.Hub, d.Log
-	users := map[int64]bool{}
+	users := make(map[int64]bool, len(d.Cfg.Telegram.Users))
 	for _, id := range d.Cfg.Telegram.Users {
 		users[id] = true
 	}
 	m.b = &bot{
 		dl: m.dl, sources: d.Sources, queue: NewQueue(m.Limits, d.Log), users: users,
-		public: d.Cfg.PublicURL, tz: d.Cfg.TZ, log: d.Log, lookupWait: lookupWait, searchWait: m.SearchWait,
+		public: d.Cfg.PublicURL, tz: cmp.Or(d.Cfg.TZ, time.UTC), log: d.Log,
+		lookupWait: lookupWait, searchWait: m.SearchWait,
 		confirms: map[msgKey]confirmation{}, claimed: map[msgKey]bool{},
-	}
-	if m.b.tz == nil {
-		m.b.tz = time.UTC
 	}
 	m.b.ed = newEditor(m.b, m.EditEvery)
 	return nil
 }
 
-// Enabled reports whether downloads are on and a token was given.
 func (m *Module) Enabled() bool { return m.cfg.DownloadsEnabled && m.cfg.Telegram.Enabled() }
 
-// Run connects to Telegram and long-polls until ctx ends. Telegram that
-// can't be reached is tried again with a growing pause; a token Telegram
-// refuses stops the bot.
 func (m *Module) Run(ctx context.Context) error {
 	if !m.Enabled() {
 		return nil
 	}
 	client, me, err := m.connect(ctx)
 	if err != nil {
-		// The platform ignores the error of a stop.
 		return err
 	}
 	m.log.Info("telegram: connected", "bot", me.Username, "users", len(m.cfg.Telegram.Users))
@@ -167,10 +157,7 @@ func (m *Module) onPollError(err error) {
 	logError(m.log, "polling", err)
 }
 
-// serve starts the bot on tg: the client for its calls and the editor on
-// the hub's download events. The returned wait blocks until both have
-// stopped after ctx ends.
-func (m *Module) serve(ctx context.Context, tg TG, me *models.BotFullInfo) (wait func()) {
+func (m *Module) serve(ctx context.Context, tg TG, me *models.BotFullInfo) func() {
 	m.b.setClient(tg, me)
 	events, stop := m.hub.Subscribe(downloads.Topic)
 	done := make(chan struct{})
@@ -186,37 +173,24 @@ func (m *Module) serve(ctx context.Context, tg TG, me *models.BotFullInfo) (wait
 	}
 }
 
-// dispatch is the client's handler. Each update gets its own goroutine, so
-// a slow search or lookup doesn't delay other updates.
 func (m *Module) dispatch(ctx context.Context, _ *tgbot.Bot, u *models.Update) {
 	m.handlers.Go(func() { m.b.handle(ctx, u) })
 }
 
-// Notify is the downloads module's notifier: it gives a download's status
-// message its final text.
 func (m *Module) Notify(ctx context.Context, d downloads.Download) error { return m.b.notify(ctx, d) }
 
-// Routes serves /api/telegram for the Status page when downloads are on.
 func (m *Module) Routes(api *echo.Group) {
-	if !m.cfg.DownloadsEnabled {
-		return
+	if m.cfg.DownloadsEnabled {
+		api.GET("/telegram", m.status)
 	}
-	api.GET("/telegram", m.status)
 }
 
-// StatusJSON is the answer of GET /api/telegram.
 type StatusJSON struct {
-	Enabled bool `json:"enabled"`
-	// Connected is false until Telegram took the token, and for pollGrace
-	// after long polling failed.
+	Enabled   bool   `json:"enabled"`
 	Connected bool   `json:"connected"`
 	Username  string `json:"username"`
 	Users     int    `json:"users"`
 }
-
-// pollGrace is how long a failed long poll keeps the bot shown as not
-// connected.
-const pollGrace = 2 * time.Minute
 
 func (m *Module) status(c *echo.Context) error {
 	out := StatusJSON{Enabled: m.Enabled(), Users: len(m.cfg.Telegram.Users)}
@@ -228,31 +202,162 @@ func (m *Module) status(c *echo.Context) error {
 	return c.JSON(http.StatusOK, out)
 }
 
-// bot is the bot's logic, apart from the connection.
+func httpClient(cfg *config.Config) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	if cfg.Telegram.UseProxy && cfg.Proxy != nil {
+		t.Proxy = http.ProxyURL(cfg.Proxy)
+	}
+	return &http.Client{Timeout: pollTimeout, Transport: t}
+}
+
+func newClient(cfg *config.Config, handle tgbot.HandlerFunc, onPollError func(error), opts ...tgbot.Option) (*tgbot.Bot, error) {
+	return tgbot.New(cfg.Telegram.Token.Reveal(), append([]tgbot.Option{
+		tgbot.WithSkipGetMe(),
+		tgbot.WithDefaultHandler(handle),
+		tgbot.WithErrorsHandler(onPollError),
+		tgbot.WithAllowedUpdates(allowedUpdates),
+		tgbot.WithWorkers(1),
+		tgbot.WithNotAsyncHandlers(),
+		tgbot.WithHTTPClient(pollTimeout, httpClient(cfg)),
+	}, opts...)...)
+}
+
+func retryAfter(err error) (time.Duration, bool) {
+	var tooMany *tgbot.TooManyRequestsError
+	if !errors.As(err, &tooMany) {
+		return 0, false
+	}
+	return time.Duration(max(tooMany.RetryAfter, 1)) * time.Second, true
+}
+
+func isNotModified(err error) bool {
+	return errors.Is(err, tgbot.ErrorBadRequest) && strings.Contains(err.Error(), "message is not modified")
+}
+
+func logError(log *slog.Logger, what string, err error, args ...any) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	log.Warn("telegram: "+what, append(args, "error", err)...)
+}
+
+// Limits configures the send queue's token buckets.
+type Limits struct {
+	PerChat      rate.Limit
+	PerChatBurst int
+	Global       rate.Limit
+	GlobalBurst  int
+	MaxAttempts  int
+}
+
+func DefaultLimits() Limits {
+	return Limits{PerChat: rate.Every(3 * time.Second), PerChatBurst: 3, Global: 30, GlobalBurst: 30, MaxAttempts: 5}
+}
+
+// Queue serializes Bot API calls per chat under per-chat and global token buckets with 429 retry.
+type Queue struct {
+	limits Limits
+	global *rate.Limiter
+	log    *slog.Logger
+	mu     sync.Mutex
+	chats  map[int64]*chatQueue
+}
+
+type chatQueue struct {
+	limiter *rate.Limiter
+	jobs    []*job
+	running bool
+}
+
+type job struct {
+	ctx  context.Context
+	fn   func(ctx context.Context) error
+	done chan error
+}
+
+func NewQueue(limits Limits, log *slog.Logger) *Queue {
+	return &Queue{limits: limits, global: rate.NewLimiter(limits.Global, limits.GlobalBurst), log: log, chats: map[int64]*chatQueue{}}
+}
+
+func (q *Queue) Do(ctx context.Context, chatID int64, fn func(ctx context.Context) error) error {
+	j := &job{ctx: ctx, fn: fn, done: make(chan error, 1)}
+	q.mu.Lock()
+	cq := q.chats[chatID]
+	if cq == nil {
+		cq = &chatQueue{limiter: rate.NewLimiter(q.limits.PerChat, q.limits.PerChatBurst)}
+		q.chats[chatID] = cq
+	}
+	cq.jobs = append(cq.jobs, j)
+	if !cq.running {
+		cq.running = true
+		go q.work(chatID, cq)
+	}
+	q.mu.Unlock()
+
+	select {
+	case err := <-j.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (q *Queue) work(chatID int64, cq *chatQueue) {
+	for {
+		q.mu.Lock()
+		if len(cq.jobs) == 0 {
+			cq.running = false
+			q.mu.Unlock()
+			return
+		}
+		j := cq.jobs[0]
+		cq.jobs[0] = nil
+		cq.jobs = cq.jobs[1:]
+		q.mu.Unlock()
+		j.done <- q.run(chatID, cq, j)
+	}
+}
+
+func (q *Queue) run(chatID int64, cq *chatQueue, j *job) error {
+	for attempt := 1; ; attempt++ {
+		if err := cq.limiter.Wait(j.ctx); err != nil {
+			return err
+		}
+		if err := q.global.Wait(j.ctx); err != nil {
+			return err
+		}
+		err := j.fn(j.ctx)
+		wait, limited := retryAfter(err)
+		if !limited || attempt >= q.limits.MaxAttempts {
+			return err
+		}
+		q.log.Warn("telegram rate limited", "chat_id", chatID, "retry_after", wait.String(), "attempt", attempt)
+		select {
+		case <-time.After(wait):
+		case <-j.ctx.Done():
+			return j.ctx.Err()
+		}
+	}
+}
+
 type bot struct {
-	dl         Downloads
-	sources    *source.Registry
-	queue      *Queue
-	ed         *editor
-	users      map[int64]bool
-	public     *url.URL
-	tz         *time.Location
-	log        *slog.Logger
-	lookupWait time.Duration
-	searchWait time.Duration
+	dl                     Downloads
+	sources                *source.Registry
+	queue                  *Queue
+	ed                     *editor
+	users                  map[int64]bool
+	public                 *url.URL
+	tz                     *time.Location
+	log                    *slog.Logger
+	lookupWait, searchWait time.Duration
 
 	mu       sync.Mutex
 	tg       TG
 	me       *models.BotFullInfo
 	confirms map[msgKey]confirmation
-	// claimed holds the messages that became a status message after a tap,
-	// so a second tap on the same button queues nothing.
-	claimed map[msgKey]bool
+	claimed  map[msgKey]bool
 }
-
-// errNotConnected is Notify's answer while the bot is off or not yet
-// connected.
-var errNotConnected = errors.New("telegram: the bot is not connected")
 
 func (b *bot) setClient(tg TG, me *models.BotFullInfo) {
 	b.mu.Lock()
@@ -273,11 +378,8 @@ func (b *bot) identity() *models.BotFullInfo {
 }
 
 func (b *bot) allowed(userID int64) bool { return b.users[userID] }
+func actor(u models.User) string         { return downloads.OriginTelegram + ":" + itoa(u.ID) }
 
-// actor is the "by" of a cancel or retry from Telegram.
-func actor(u models.User) string { return downloads.OriginTelegram + ":" + itoa(u.ID) }
-
-// handle answers one update.
 func (b *bot) handle(ctx context.Context, u *models.Update) {
 	if b.client() == nil {
 		return
@@ -298,15 +400,11 @@ func (b *bot) handleMessage(ctx context.Context, msg *models.Message) {
 		b.reply(ctx, msg, textPrivate, nil)
 		return
 	}
-	text := strings.TrimSpace(msg.Text)
-	if text == "" {
-		text = strings.TrimSpace(msg.Caption)
-	}
+	text := cmp.Or(strings.TrimSpace(msg.Text), strings.TrimSpace(msg.Caption))
 	if cmd, ok := command(text); ok {
-		switch cmd {
-		case "queue":
+		if cmd == "queue" {
 			b.listQueue(ctx, msg)
-		default:
+		} else {
 			b.reply(ctx, msg, textHelp, nil)
 		}
 		return
@@ -322,7 +420,6 @@ func (b *bot) handleMessage(ctx context.Context, msg *models.Message) {
 	b.search(ctx, msg, text)
 }
 
-// command reads "/queue" or "/queue@shelf_bot args" as "queue".
 func command(text string) (string, bool) {
 	if !strings.HasPrefix(text, "/") {
 		return "", false
@@ -331,7 +428,6 @@ func command(text string) (string, bool) {
 	return strings.ToLower(name), true
 }
 
-// send sends a text message into chat, after the calls queued before it.
 func (b *bot) send(ctx context.Context, chatID int64, replyTo int, text string, kb *models.InlineKeyboardMarkup) (*models.Message, error) {
 	p := &tgbot.SendMessageParams{ChatID: chatID, Text: cut(text, maxText), LinkPreviewOptions: noPreview()}
 	if kb != nil {
@@ -348,20 +444,16 @@ func (b *bot) send(ctx context.Context, chatID int64, replyTo int, text string, 
 	return sent, err
 }
 
-// reply answers msg with text, and logs a failure.
 func (b *bot) reply(ctx context.Context, msg *models.Message, text string, kb *models.InlineKeyboardMarkup) {
 	_, err := b.send(ctx, msg.Chat.ID, msg.ID, text, kb)
 	logError(b.log, "reply", err, "chat_id", msg.Chat.ID)
 }
 
-// answer answers a button tap. Telegram shows text briefly, or only stops
-// the button's spinner when text is empty.
 func (b *bot) answer(ctx context.Context, q *models.CallbackQuery, text string) {
 	_, err := b.client().AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{CallbackQueryID: q.ID, Text: text})
 	logError(b.log, "answer a button", err)
 }
 
-// listQueue answers /queue: what runs, then what waits, one line each.
 func (b *bot) listQueue(ctx context.Context, msg *models.Message) {
 	list, err := b.dl.List(ctx, downloads.Filter{Statuses: []downloads.Status{downloads.Running, downloads.Queued}, Limit: 50})
 	if err != nil {
@@ -374,21 +466,17 @@ func (b *bot) listQueue(ctx context.Context, msg *models.Message) {
 		return
 	}
 	var running, queued []string
-	for i := len(list) - 1; i >= 0; i-- { // oldest first
+	for i := len(list) - 1; i >= 0; i-- {
 		d := list[i]
-		line := b.name(d) + ": "
 		if d.Status == downloads.Running {
-			line += progressLine(d.TracksDone, d.TracksTotal, "track")
-			running = append(running, line)
-			continue
+			running = append(running, b.name(d)+": "+progressLine(d.TracksDone, d.TracksTotal, "track"))
+		} else {
+			queued = append(queued, b.name(d)+": "+textQueued)
 		}
-		queued = append(queued, line+textQueued)
 	}
 	b.reply(ctx, msg, strings.Join(append(running, queued...), "\n"), nil)
 }
 
-// name is a download's title and artist, or its link before the title is
-// known.
 func (b *bot) name(d downloads.Download) string {
 	switch {
 	case d.Title != "" && d.Artist != "" && d.Artist != d.Title:
@@ -408,14 +496,6 @@ func (b *bot) sourceName(id string) string {
 	return id
 }
 
-// Telegram's limits on text and captions, in characters.
-const (
-	maxText    = 4096
-	maxCaption = 1024
-)
-
-// cut shortens s to n characters, ending with an ellipsis when it cuts.
-// Telegram counts UTF-16 units; runes are close enough below the limit.
 func cut(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {

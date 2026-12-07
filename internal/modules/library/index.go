@@ -1,6 +1,8 @@
 package library
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -14,53 +16,40 @@ import (
 	"sync"
 	"time"
 
+	ignore "github.com/sabhiram/go-gitignore"
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
 	"github.com/tikhonp/shelf/internal/source"
 )
 
-// Timings of the index.
 const (
-	// IndexEvery is how often the index walks the music folder when nothing
-	// asks sooner. A walk reads only files whose size or mtime changed.
-	IndexEvery = 15 * time.Minute
-	// saveEvery is how many read files a walk writes at once, so a long
-	// first walk keeps its progress over a restart.
-	saveEvery = 200
-	// configTimeout bounds the read of Navidrome's settings.
+	IndexEvery    = 15 * time.Minute
+	saveEvery     = 200
 	configTimeout = 10 * time.Second
-)
+	Topic         = "library"
 
-// Topic is the hub topic of index events.
-const Topic = "library"
+	byDownload = "download"
+	byImport   = "import"
+	byFile     = "file"
+	byFolder   = "folder"
+)
 
 // Status is the index's state, for the Status page and the event stream.
 type Status struct {
-	// Indexing is true while a walk runs.
-	Indexing bool `json:"indexing"`
-	// Ready is true once a walk has finished, here or before a restart.
-	Ready  bool `json:"ready"`
-	Albums int  `json:"albums"`
-	Tracks int  `json:"tracks"`
-	// NavidromeAlbums counts distinct Navidrome album IDs, the number to
-	// hold against Navidrome's own album count.
-	NavidromeAlbums int `json:"navidrome_albums"`
-	Unreadable      int `json:"unreadable"`
-	// Read counts the files the running or last walk read.
-	Read      int        `json:"read"`
-	LastIndex *time.Time `json:"last_index"`
-	// Rules says where the Navidrome settings came from: "navidrome",
-	// "cached" or "default".
-	Rules string `json:"rules"`
-	Error string `json:"error"`
-	// Locked counts the files shelf can't write because another user owns
-	// them or their group isn't one of shelf's.
-	Locked int `json:"locked"`
-	// Folders are the music folder's top folders.
-	Folders []FolderState `json:"folders"`
+	Indexing        bool          `json:"indexing"`
+	Ready           bool          `json:"ready"`
+	Albums          int           `json:"albums"`
+	Tracks          int           `json:"tracks"`
+	NavidromeAlbums int           `json:"navidrome_albums"`
+	Unreadable      int           `json:"unreadable"`
+	Read            int           `json:"read"`
+	LastIndex       *time.Time    `json:"last_index"`
+	Rules           string        `json:"rules"`
+	Error           string        `json:"error"`
+	Locked          int           `json:"locked"`
+	Folders         []FolderState `json:"folders"`
 }
 
-// FolderState is one top folder, with whether the probe at start could
-// write in it and how many of its files are locked.
+// FolderState is one top folder, with whether the probe at start could write in it.
 type FolderState struct {
 	Name     string `json:"name"`
 	Writable bool   `json:"writable"`
@@ -68,25 +57,64 @@ type FolderState struct {
 	Locked   int    `json:"locked"`
 }
 
-// ConfigReader reads Navidrome's tag settings. The navidrome module is it.
+// ConfigReader reads Navidrome's tag settings.
 type ConfigReader func(ctx context.Context) (tagio.NavidromeConfig, error)
+
+// Record is the downloads module's record of an item and the release folder it went to.
+type Record struct {
+	Source, Kind, ItemID string
+	Folder               string
+	DownloadID           int64
+	Quality              string
+	Imported             bool
+	At                   time.Time
+}
+
+// RecordsReader lists download records.
+type RecordsReader func(ctx context.Context) ([]Record, error)
+
+// AlbumSource is where an album came from.
+type AlbumSource struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	By         string `json:"by,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	ItemID     string `json:"item_id,omitempty"`
+	DownloadID int64  `json:"download_id,omitempty"`
+	Quality    string `json:"quality,omitempty"`
+	At         string `json:"at,omitempty"`
+	Link       string `json:"link,omitempty"`
+	Recorded   string `json:"recorded,omitempty"`
+}
+
+type sourceInfo struct{ id, name, folder string }
+
+func sourcesOf(reg *source.Registry) []sourceInfo {
+	if reg == nil {
+		return nil
+	}
+	var out []sourceInfo
+	for _, s := range reg.All() {
+		si := sourceInfo{id: s.ID(), name: s.Name()}
+		if f, ok := s.(source.Folderer); ok {
+			si.folder = strings.Trim(f.Folder(), "/")
+		}
+		out = append(out, si)
+	}
+	return out
+}
 
 // index walks the music folder into the store.
 type index struct {
-	root string
-	// uid is the owner a file needs before shelf writes it.
-	uid    int
-	store  store
-	config ConfigReader
-	// recs reads the downloads' records, and sources is the registry the
-	// walk names sources from. Either may be nil.
-	recs    RecordsReader
-	sources *source.Registry
-	// lastRecs are the records last read, for a walk whose read fails.
+	root     string
+	uid      int
+	store    store
+	config   ConfigReader
+	recs     RecordsReader
+	sources  *source.Registry
 	lastRecs []Record
-	// publish sends a status to the hub.
-	publish func(Status)
-	log     interface {
+	publish  func(Status)
+	log      interface {
 		Info(string, ...any)
 		Warn(string, ...any)
 	}
@@ -95,12 +123,9 @@ type index struct {
 	state Status
 	cur   *tagio.Rules
 	files map[string]*file
-	// saved sums the albums last written, so a walk that finds the same
-	// albums writes nothing.
 	saved [32]byte
 }
 
-// current are the rules the last walk read under.
 func (ix *index) current() *tagio.Rules {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
@@ -114,7 +139,6 @@ func (ix *index) status() Status {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	st := ix.state
-	// Walks update the folders in place.
 	st.Folders = append([]FolderState{}, st.Folders...)
 	return st
 }
@@ -126,7 +150,6 @@ func (ix *index) set(fn func(*Status)) {
 	ix.publish(ix.status())
 }
 
-// load reads the index the last run left.
 func (ix *index) load(ctx context.Context) error {
 	files, err := ix.store.files(ctx)
 	if err != nil {
@@ -158,8 +181,6 @@ func (ix *index) load(ctx context.Context) error {
 	return nil
 }
 
-// rules reads Navidrome's settings, or falls back to the ones last read,
-// or to Navidrome's defaults.
 func (ix *index) rules(ctx context.Context) (*tagio.Rules, string) {
 	if ix.config != nil {
 		cctx, cancel := context.WithTimeout(ctx, configTimeout)
@@ -182,8 +203,6 @@ func (ix *index) rules(ctx context.Context) (*tagio.Rules, string) {
 	return tagio.DefaultRules(), "default"
 }
 
-// records reads the downloads' records, or keeps the ones last read, so one
-// failed read changes no album's source.
 func (ix *index) records(ctx context.Context) []Record {
 	if ix.recs == nil {
 		return nil
@@ -199,15 +218,11 @@ func (ix *index) records(ctx context.Context) []Record {
 	return recs
 }
 
-// entry is an audio file the walk found.
 type entry struct {
 	rel  string
 	info fs.FileInfo
 }
 
-// walk brings the index up to date with the music folder. It reads only
-// files whose size, mtime, rules or facts version changed, and touches no
-// file.
 func (ix *index) walk(ctx context.Context) error {
 	ix.set(func(s *Status) { s.Indexing, s.Read, s.Error = true, 0, "" })
 	err := ix.run(ctx)
@@ -306,8 +321,7 @@ func (ix *index) run(ctx context.Context) error {
 	}
 	ix.set(func(s *Status) {
 		s.Read, s.Albums, s.NavidromeAlbums = read, len(albums), len(nd)
-		s.Tracks, s.Unreadable = len(all)-unreadable, unreadable
-		s.Locked = 0
+		s.Tracks, s.Unreadable, s.Locked = len(all)-unreadable, unreadable, 0
 		for i := range s.Folders {
 			s.Folders[i].Locked = locked[s.Folders[i].Name]
 		}
@@ -318,9 +332,6 @@ func (ix *index) run(ctx context.Context) error {
 	return nil
 }
 
-// probe writes and removes a temp file in each top folder of the music
-// folder, so the Status page can name a folder shelf can't write. It runs
-// once at start, because each probe moves the folder's mtime.
 func (ix *index) probe() {
 	entries, err := os.ReadDir(ix.root)
 	if err != nil {
@@ -343,7 +354,6 @@ func (ix *index) probe() {
 	ix.set(func(s *Status) { s.Folders = out })
 }
 
-// albumsSum sums everything saveAlbums writes.
 func albumsSum(albums []*album) [32]byte {
 	h := sha256.New()
 	enc := json.NewEncoder(h)
@@ -360,13 +370,11 @@ func albumsSum(albums []*album) [32]byte {
 	return out
 }
 
-// readFile reads one file into the index, or records why it can't be read.
 func readFile(rules *tagio.Rules, abs, rel string, info fs.FileInfo) *file {
 	f := &file{Path: rel, Size: info.Size(), ModNS: info.ModTime().UnixNano(), Rules: rules.ID(),
 		Version: factsVersion, FirstSeen: info.ModTime().UTC()}
 	tf, err := tagio.Read(abs)
 	if err != nil {
-		// The error names the absolute path, which the row already holds.
 		f.Error = strings.ReplaceAll(err.Error(), abs+": ", "")
 		return f
 	}
@@ -375,10 +383,8 @@ func readFile(rules *tagio.Rules, abs, rel string, info fs.FileInfo) *file {
 	return f
 }
 
-// imageExts are the extensions Navidrome counts as images for covers.
 var imageExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true, ".avif": true}
 
-// imageEntry records one folder image's name and stat identity for cover_v.
 type imageEntry struct {
 	name     string
 	lower    string
@@ -391,9 +397,6 @@ func setCoverVersions(albums []*album, imageMeta map[string][]imageEntry, r *tag
 	}
 }
 
-// computeAlbumCoverV fingerprints an album's shown folder cover from live walk
-// stat metadata. Embedded-only covers leave cover_v empty so they revalidate
-// via ETag and 304 without depending on cached file facts for immutable URLs.
 func computeAlbumCoverV(a *album, imageMeta map[string][]imageEntry, r *tagio.Rules) string {
 	dirs := a.folders()
 	for _, p := range r.CoverNames() {
@@ -408,11 +411,6 @@ func computeAlbumCoverV(a *album, imageMeta map[string][]imageEntry, r *tagio.Ru
 	return ""
 }
 
-// scan lists the audio files under root as Navidrome sees them, and the
-// image files of each folder, and the folders that hold a shelf.txt. It skips
-// what Navidrome skips: names with one leading dot, its list of system
-// folders, and entries matched by .ndignore files. shelf also skips symlinks,
-// and the census found none.
 func scan(root string, log interface{ Warn(string, ...any) }) ([]entry, map[string][]string, map[string]bool, error) {
 	entries, images, _, notes, err := scanDetailed(root, log)
 	return entries, images, notes, err
@@ -426,9 +424,7 @@ func scanDetailed(root string, log interface{ Warn(string, ...any) }) ([]entry, 
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	images := map[string][]string{}
-	imageMeta := map[string][]imageEntry{}
-	notes := map[string]bool{}
+	images, imageMeta, notes := map[string][]string{}, map[string][]imageEntry{}, map[string]bool{}
 	if info.Mode()&fs.ModeSymlink != 0 {
 		return nil, images, imageMeta, notes, nil
 	}
@@ -462,8 +458,7 @@ func scanDetailed(root string, log interface{ Warn(string, ...any) }) ([]entry, 
 				continue
 			}
 			rel := path.Join(relDir, name)
-			// shelf.txt is shelf's own provenance file, so filename rules such
-			// as *.txt in .ndignore don't hide it in non-ignored folders.
+			// shelf.txt is shelf's own provenance file, so *.txt in .ndignore doesn't hide it.
 			if !isDir && name == "shelf.txt" {
 				if d.Type().IsRegular() {
 					notes[path.Dir(rel)] = true
@@ -482,17 +477,11 @@ func scanDetailed(root string, log interface{ Warn(string, ...any) }) ([]entry, 
 			if !d.Type().IsRegular() {
 				continue
 			}
-			ext := strings.ToLower(path.Ext(name))
-			if imageExts[ext] {
-				dir := path.Dir(rel)
-				lower := strings.ToLower(name)
+			if imageExts[strings.ToLower(path.Ext(name))] {
+				dir, lower := path.Dir(rel), strings.ToLower(name)
 				images[dir] = append(images[dir], lower)
 				if info, err := d.Info(); err == nil {
-					imageMeta[dir] = append(imageMeta[dir], imageEntry{
-						name:     name,
-						lower:    lower,
-						identity: tagio.FileIdentity(info),
-					})
+					imageMeta[dir] = append(imageMeta[dir], imageEntry{name: name, lower: lower, identity: tagio.FileIdentity(info)})
 				}
 				continue
 			}
@@ -519,11 +508,198 @@ func scanDetailed(root string, log interface{ Warn(string, ...any) }) ([]entry, 
 	return entries, images, imageMeta, notes, nil
 }
 
-// systemDirs are the folders Navidrome never scans.
 var systemDirs = []string{"$RECYCLE.BIN", "#snapshot", "@Recycle", "@eaDir", "@Recently-Snapshot", ".git", ".streams", "lost+found"}
 
-// dotEntry is a name with exactly one leading dot. Album folders may start
-// with an ellipsis, and Navidrome scans those.
+// dotEntry is a name with exactly one leading dot. Ellipsis-prefixed folders are scanned.
 func dotEntry(name string) bool {
 	return strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "..")
+}
+
+// ignoreChecker applies .ndignore files the way Navidrome's scanner does.
+type ignoreChecker struct {
+	frames []ignoreFrame
+}
+
+type ignoreFrame struct {
+	patterns []string
+	matcher  *ignore.GitIgnore
+}
+
+func (c *ignoreChecker) push(dir string, log interface{ Warn(string, ...any) }) (pushed, skipAll bool) {
+	patterns, skipAll := loadIgnorePatterns(dir, log)
+	if skipAll || len(patterns) == 0 {
+		return false, skipAll
+	}
+	var prev []string
+	if n := len(c.frames); n > 0 {
+		prev = c.frames[n-1].patterns
+	}
+	all := append(slices.Clone(prev), patterns...)
+	c.frames = append(c.frames, ignoreFrame{patterns: all, matcher: ignore.CompileIgnoreLines(all...)})
+	return true, false
+}
+
+func (c *ignoreChecker) pop(pushed bool) {
+	if pushed && len(c.frames) > 0 {
+		c.frames = c.frames[:len(c.frames)-1]
+	}
+}
+
+func (c *ignoreChecker) ignored(rel string) bool {
+	if rel == "" || rel == "." || len(c.frames) == 0 {
+		return false
+	}
+	return c.frames[len(c.frames)-1].matcher.MatchesPath(rel)
+}
+
+func ignoreForDir(root, relDir string) (*ignoreChecker, bool) {
+	relDir = path.Clean(relDir)
+	if relDir == ".." || strings.HasPrefix(relDir, "../") || path.IsAbs(relDir) {
+		return nil, true
+	}
+	var c ignoreChecker
+	if _, skipAll := c.push(root, nil); skipAll {
+		return nil, true
+	}
+	if relDir == "." || relDir == "" {
+		return &c, false
+	}
+	cur := ""
+	for part := range strings.SplitSeq(relDir, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = path.Join(cur, part)
+		if c.ignored(cur) {
+			return nil, true
+		}
+		if _, skipAll := c.push(filepath.Join(root, filepath.FromSlash(cur)), nil); skipAll {
+			return nil, true
+		}
+	}
+	return &c, false
+}
+
+func loadIgnorePatterns(dir string, log interface{ Warn(string, ...any) }) (patterns []string, skipAll bool) {
+	p := filepath.Join(dir, ".ndignore")
+	f, err := os.Open(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false
+	}
+	if err != nil {
+		if log != nil {
+			log.Warn("library: skip an unreadable .ndignore", "path", p, "error", err)
+		}
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if line := strings.TrimSpace(sc.Text()); line != "" && !strings.HasPrefix(line, "#") {
+			patterns = append(patterns, line)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		if log != nil {
+			log.Warn("library: skip an unreadable .ndignore", "path", p, "error", err)
+		}
+		return patterns, false
+	}
+	return patterns, len(patterns) == 0
+}
+
+// tellSources sets each album's source from download records, shelf.txt, or source folder.
+func tellSources(albums []*album, recs []Record, blocks map[string][]provenance, sources []sourceInfo) {
+	names, ids := map[string]sourceInfo{}, map[string]sourceInfo{}
+	for _, s := range sources {
+		names[strings.ToLower(s.name)], ids[s.id] = s, s
+	}
+	inFolder := map[string][]Record{}
+	for _, r := range recs {
+		inFolder[r.Folder] = append(inFolder[r.Folder], r)
+	}
+	albumNames, held := map[string]int{}, map[string]bool{}
+	for _, a := range albums {
+		albumNames[path.Base(a.Folder)]++
+		held[a.Folder] = true
+	}
+	byName := map[string][]string{}
+	for f := range inFolder {
+		if !held[f] {
+			byName[path.Base(f)] = append(byName[path.Base(f)], f)
+		}
+	}
+	for _, a := range albums {
+		a.Source = AlbumSource{}
+		if rs := inFolder[a.Folder]; rs != nil {
+			a.Source = fromRecord(pickRecord(rs), ids)
+		} else if fs := byName[path.Base(a.Folder)]; len(fs) == 1 && albumNames[path.Base(a.Folder)] == 1 {
+			a.Source = fromRecord(pickRecord(inFolder[fs[0]]), ids)
+			a.Source.Recorded = fs[0]
+		}
+		if b := pickProvenance(blocks[a.Folder]); b != nil {
+			if s, ok := names[strings.ToLower(b.Source)]; ok {
+				switch {
+				case a.Source.ID == "":
+					a.Source = fromBlock(b, s)
+				case a.Source.ID == s.id && a.Source.ItemID == b.SourceID:
+					a.Source.Link = b.Link
+				}
+			}
+		}
+		if a.Source.ID == "" {
+			for _, s := range sources {
+				if s.folder != "" && s.folder != "." && strings.HasPrefix(a.Folder, s.folder+"/") {
+					a.Source = AlbumSource{ID: s.id, Name: s.name, By: byFolder}
+					break
+				}
+			}
+		}
+	}
+}
+
+func pickRecord(rs []Record) Record {
+	return slices.MaxFunc(rs, func(a, b Record) int {
+		whole := func(r Record) int {
+			if r.Kind == string(source.KindTrack) {
+				return 0
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(whole(a), whole(b)), a.At.Compare(b.At), cmp.Compare(a.DownloadID, b.DownloadID))
+	})
+}
+
+func fromRecord(r Record, ids map[string]sourceInfo) AlbumSource {
+	out := AlbumSource{ID: r.Source, Name: r.Source, By: byDownload, Kind: r.Kind, ItemID: r.ItemID,
+		DownloadID: r.DownloadID, Quality: r.Quality}
+	if s, ok := ids[r.Source]; ok {
+		out.Name = s.name
+	}
+	if r.Imported {
+		out.By = byImport
+	} else if !r.At.IsZero() {
+		out.At = r.At.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func fromBlock(b *provenance, s sourceInfo) AlbumSource {
+	out := AlbumSource{ID: s.id, Name: s.name, By: byFile, Kind: b.Kind, ItemID: b.SourceID,
+		DownloadID: b.DownloadID, Quality: b.Delivered, Link: b.Link}
+	if t, err := time.Parse(time.RFC3339, b.Finished); err == nil {
+		out.At = t.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func readBlocks(root string, folders map[string]bool) map[string][]provenance {
+	out := map[string][]provenance{}
+	for f := range folders {
+		if b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f), "shelf.txt")); err == nil {
+			out[f] = parseProvenance(b)
+		}
+	}
+	return out
 }

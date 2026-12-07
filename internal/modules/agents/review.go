@@ -18,6 +18,7 @@ type selectionBody struct {
 	Revision int      `json:"revision"`
 	Ops      []string `json:"ops"`
 }
+
 type acceptBody struct {
 	selectionBody
 	Digest    string   `json:"digest"`
@@ -64,11 +65,7 @@ func selectedOps(r revisionRow, rows map[string]opRow, ids []string, retry, sati
 	if len(ops) != len(ids) {
 		return nil, nil, nil, invalid("selection is not in this revision")
 	}
-	// checkDeps maps a required op from a partial or zero-write failed
-	// acceptance to the first selected op that depends on it, so selection can
-	// verify whether its files already hold the accepted values.
-	checkDeps := map[string]string{}
-	satisfiedDeps := map[string]string{}
+	checkDeps, satisfiedDeps := map[string]string{}, map[string]string{}
 	for _, o := range ops {
 		for _, dep := range closure(r.ops(), o.Requires) {
 			if seen[dep] {
@@ -92,11 +89,12 @@ func selectedOps(r revisionRow, rows map[string]opRow, ids []string, retry, sati
 	}
 	return ops, checkDeps, satisfiedDeps, nil
 }
+
 func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allowRetry bool) (selectedPlan, error) {
 	var out selectedPlan
-	p, e := getProposal(ctx, m.db.R, id)
-	if e != nil {
-		return out, e
+	p, err := getProposal(ctx, m.db.R, id)
+	if err != nil {
+		return out, err
 	}
 	out.prop = p
 	if p.Head != b.Revision {
@@ -105,68 +103,56 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 	if p.withdrawn() {
 		return out, conflict("decided_op", "proposal withdrawn")
 	}
-	r, e := getRevision(ctx, m.db.R, id, p.Head)
-	if e != nil {
-		return out, e
+	r, err := getRevision(ctx, m.db.R, id, p.Head)
+	if err != nil {
+		return out, err
 	}
-	out.rev = r
-	rows, e := getOps(ctx, m.db.R, id)
-	if e != nil {
-		return out, e
+	rows, err := getOps(ctx, m.db.R, id)
+	if err != nil {
+		return out, err
 	}
-	out.rows = rows
-	retry := map[int64]bool{}
-	checkLive := map[int64]bool{}
-	satisfied := map[int64]bool{}
-	accByID := map[int64]acceptanceRow{}
-	var firstRev map[string]int
-	var opChanges map[string][]int64
-	lib, e := m.lib()
-	if e != nil {
-		return out, e
+	out.rev, out.rows = r, rows
+	lib, err := m.lib()
+	if err != nil {
+		return out, err
 	}
-	{
-		as, e := getAcceptances(ctx, m.db.R, id)
-		if e != nil {
-			return out, e
+	as, err := getAcceptances(ctx, m.db.R, id)
+	if err != nil {
+		return out, err
+	}
+	firstRev, opChanges := firstAcceptedRev(as), opChangeIDs(as)
+	accByID := make(map[int64]acceptanceRow, len(as))
+	cids := make([]int64, len(as))
+	for i, a := range as {
+		accByID[a.ID], cids[i] = a, a.ChangeID
+	}
+	status, err := lib.Changes(ctx, cids)
+	if err != nil {
+		return out, err
+	}
+	retry, checkLive, satisfied := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
+	for _, a := range as {
+		o, undoing := a.outcome(), false
+		if s, ok := status[a.ChangeID]; ok {
+			o, undoing = outcomeOf(s), s.Undoing
+			retry[a.ID] = allowRetry && !a.ViaSave && !undoing && o.retryable()
 		}
-		firstRev = firstAcceptedRev(as)
-		opChanges = opChangeIDs(as)
-		ids := []int64{}
-		for _, a := range as {
-			accByID[a.ID] = a
-			ids = append(ids, a.ChangeID)
-		}
-		status, e := lib.Changes(ctx, ids)
-		if e != nil {
-			return out, e
-		}
-		for _, a := range as {
-			// A change trimmed from the history can no longer be undone, so its
-			// last recorded outcome stands; without it a done dependency would
-			// block its dependents for good.
-			o := a.outcome()
-			undoing := false
-			if s, ok := status[a.ChangeID]; ok {
-				o = outcomeOf(s)
-				undoing = s.Undoing
-				retry[a.ID] = allowRetry && !a.ViaSave && !undoing && o.retryable()
-			}
-			checkLive[a.ID] = !a.ViaSave && !o.Undone && !undoing && (o.State == "partial" || o.State == "failed" && o.Written == 0)
-			satisfied[a.ID] = !o.Undone && !undoing && (slices.Contains([]string{"queued", "writing", "done"}, o.State) || a.ViaSave && o.State == "partial")
-		}
+		checkLive[a.ID] = !a.ViaSave && !o.Undone && !undoing && (o.State == "partial" || o.State == "failed" && o.Written == 0)
+		satisfied[a.ID] = !o.Undone && !undoing && (slices.Contains([]string{"queued", "writing", "done"}, o.State) || a.ViaSave && o.State == "partial")
 	}
-	ops, checkDeps, satisfiedDeps, e := selectedOps(r, rows, b.Ops, retry, satisfied, checkLive)
-	if e != nil {
-		return out, e
+	ops, checkDeps, satisfiedDeps, err := selectedOps(r, rows, b.Ops, retry, satisfied, checkLive)
+	if err != nil {
+		return out, err
 	}
-	out.ops = ops
-	out.opChanges = opChanges
-	out.retrySources = map[string]acceptanceRow{}
-	out.depSources = map[string]depSource{}
+	out.ops, out.opChanges = ops, opChanges
+	out.retrySources, out.depSources = map[string]acceptanceRow{}, map[string]depSource{}
 
 	revBases := map[int][]BaseTrack{r.Revision: r.base()}
-	baseFor := func(rev int) ([]BaseTrack, error) {
+	acceptedBase := func(opID string, acc acceptanceRow) ([]BaseTrack, error) {
+		rev := firstRev[opID]
+		if rev == 0 {
+			rev = acc.Revision
+		}
 		if base, ok := revBases[rev]; ok {
 			return base, nil
 		}
@@ -174,20 +160,11 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 		if err != nil {
 			return nil, err
 		}
-		base := ar.base()
-		revBases[rev] = base
-		return base, nil
+		revBases[rev] = ar.base()
+		return revBases[rev], nil
 	}
-	acceptedBase := func(opID string, acc acceptanceRow) ([]BaseTrack, error) {
-		rev := firstRev[opID]
-		if rev == 0 {
-			rev = acc.Revision
-		}
-		return baseFor(rev)
-	}
-
-	opBases := map[string][]BaseTrack{}
-	retryIDs := []string{}
+	opBases := make(map[string][]BaseTrack, len(ops))
+	var retryIDs []string
 	for _, o := range ops {
 		if rows[o.ID].Decision == "accepted" {
 			acc := accByID[rows[o.ID].AcceptanceID.Int64]
@@ -195,31 +172,24 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 			if err != nil {
 				return out, err
 			}
-			opBases[o.ID] = base
-			out.retrySources[o.ID] = acc
+			opBases[o.ID], out.retrySources[o.ID] = base, acc
 			retryIDs = append(retryIDs, o.ID)
 		} else {
 			opBases[o.ID] = r.base()
 		}
 	}
 	slices.Sort(retryIDs)
-
-	planBase, e := validateSelectedTargets(ctx, lib, ops, opBases)
-	if e != nil {
-		return out, e
+	if out.planBase, err = validateSelectedTargets(ctx, lib, ops, opBases); err != nil {
+		return out, err
 	}
-	out.planBase = planBase
-
 	depIDs := make([]string, 0, len(checkDeps))
 	for dep := range checkDeps {
 		depIDs = append(depIDs, dep)
 	}
 	slices.Sort(depIDs)
-
 	for dep, by := range satisfiedDeps {
-		out.depSources[dep] = depSource{by: by, acceptance: accByID[rows[dep].AcceptanceID.Int64], live: false}
+		out.depSources[dep] = depSource{by: by, acceptance: accByID[rows[dep].AcceptanceID.Int64]}
 	}
-
 	matchReqs := make([]libraryport.PlanRequest, 0, len(depIDs)+len(retryIDs))
 	for _, dep := range depIDs {
 		depOp, ok := opByID(r.ops(), dep)
@@ -255,7 +225,7 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 				return out, fail(422, "refused", "operation "+checkDeps[dep]+" requires "+dep)
 			}
 		}
-		alreadyWritten := []string{}
+		var alreadyWritten []string
 		for j, rid := range retryIDs {
 			if matched[len(depIDs)+j] {
 				alreadyWritten = append(alreadyWritten, rid)
@@ -267,85 +237,84 @@ func (m *Module) selection(ctx context.Context, id int64, b selectionBody, allow
 	}
 	return out, nil
 }
+
 func (m *Module) previewSelection(c *echo.Context) error {
-	id, e := idParam(c, "id")
-	if e != nil {
-		return e
+	id, err := idParam(c, "id")
+	if err != nil {
+		return err
 	}
 	var b selectionBody
-	if e = decode(c, 1<<20, &b); e != nil {
-		return e
+	if err := decode(c, 1<<20, &b); err != nil {
+		return err
 	}
 	ctx := c.Request().Context()
-	sel, e := m.selection(ctx, id, b, true)
-	if e != nil {
-		return e
+	sel, err := m.selection(ctx, id, b, true)
+	if err != nil {
+		return err
 	}
-	lib, e := m.lib()
-	if e != nil {
-		return e
+	lib, err := m.lib()
+	if err != nil {
+		return err
 	}
-	p, e := lib.Plan(ctx, withCoverHistory(requestWithBase(sel.ops, nil, sel.planBase), sel.ops, sel.opChanges))
-	if e != nil {
-		return e
+	p, err := lib.Plan(ctx, withCoverHistory(requestWithBase(sel.ops, nil, sel.planBase), sel.ops, sel.opChanges))
+	if err != nil {
+		return err
 	}
 	return c.JSON(200, map[string]any{"preview": p.Preview, "refusal": p.Refusal, "missing": p.Missing})
 }
+
 func sameAcceptance(a acceptanceRow, id int64, b acceptBody) bool {
-	ops := slices.Clone(b.Ops)
-	confirm := slices.Clone(b.Confirm)
+	ops, confirm := slices.Clone(b.Ops), slices.Clone(b.Confirm)
+	old, cs := a.ops(), a.confirm()
 	slices.Sort(ops)
 	slices.Sort(confirm)
-	old := a.ops()
-	cs := a.confirm()
 	slices.Sort(old)
 	slices.Sort(cs)
 	return a.ProposalID == id && a.Revision == b.Revision && a.Digest == b.Digest && slices.Equal(ops, old) && slices.Equal(confirm, cs)
 }
+
 func (m *Module) replay(ctx context.Context, key string, id int64, b acceptBody) (*acceptanceRow, error) {
 	var a acceptanceRow
-	e := m.db.R.GetContext(ctx, &a, `SELECT `+acceptanceCols+` FROM agents_acceptances WHERE idem_key=?`, key)
-	if errors.Is(e, sql.ErrNoRows) {
+	if err := m.db.R.GetContext(ctx, &a, `SELECT `+acceptanceCols+` FROM agents_acceptances WHERE idem_key=?`, key); errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
-	}
-	if e != nil {
-		return nil, e
+	} else if err != nil {
+		return nil, err
 	}
 	if !sameAcceptance(a, id, b) {
 		return nil, conflict("invalid", "request_id was already used for a different acceptance")
 	}
 	return &a, nil
 }
+
 func (m *Module) postAccept(c *echo.Context) error {
-	id, e := idParam(c, "id")
-	if e != nil {
-		return e
+	id, err := idParam(c, "id")
+	if err != nil {
+		return err
 	}
 	var b acceptBody
-	if e = decode(c, 1<<20, &b); e != nil {
-		return e
+	if err := decode(c, 1<<20, &b); err != nil {
+		return err
 	}
 	if !opIDPattern.MatchString(b.RequestID) || len(b.Digest) != 64 {
 		return invalid("request_id must be a new lowercase identifier up to 48 characters, and digest must be the reviewed preview hash")
 	}
-	ctx := c.Request().Context()
-	key := "proposal:" + itoa(id) + ":" + b.RequestID
-	if a, e := m.replay(ctx, key, id, b); e != nil {
-		return e
+	ctx, key := c.Request().Context(), "proposal:"+itoa(id)+":"+b.RequestID
+	if a, err := m.replay(ctx, key, id, b); err != nil {
+		return err
 	} else if a != nil {
 		return c.JSON(200, map[string]any{"acceptance": acceptanceJSON(*a), "change": map[string]any{"id": a.ChangeID}})
 	}
-	sel, e := m.selection(ctx, id, b.selectionBody, true)
-	if e != nil {
-		return e
+	sel, err := m.selection(ctx, id, b.selectionBody, true)
+	if err != nil {
+		return err
 	}
-	lib, e := m.lib()
-	if e != nil {
-		return e
+	lib, err := m.lib()
+	if err != nil {
+		return err
 	}
-	plan, e := lib.Plan(ctx, withCoverHistory(requestWithBase(sel.ops, b.Confirm, sel.planBase), sel.ops, sel.opChanges))
-	if e != nil {
-		return e
+	plan, err := lib.Plan(ctx, withCoverHistory(requestWithBase(sel.ops, b.Confirm, sel.planBase), sel.ops, sel.opChanges))
+	if err != nil {
+		return err
 	}
 	if plan.Refusal != nil {
 		return refused(plan.Refusal)
@@ -356,21 +325,18 @@ func (m *Module) postAccept(c *echo.Context) error {
 	if len(plan.Missing) > 0 {
 		return conflict("confirm", "confirm each warning before accepting", "confirm", plan.Preview.Warnings)
 	}
-	a := userActor(ctx)
-	s := snap(sel.prop, sel.rows)
+	a, s := userActor(ctx), snap(sel.prop, sel.rows)
 	var accepted acceptanceRow
 	var after func()
 	replayed := false
-	e = m.db.Write(ctx, func(tx *sqlx.Tx) error {
-		err := tx.GetContext(ctx, &accepted, `SELECT `+acceptanceCols+` FROM agents_acceptances WHERE idem_key=?`, key)
-		if err == nil {
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
+		if err := tx.GetContext(ctx, &accepted, `SELECT `+acceptanceCols+` FROM agents_acceptances WHERE idem_key=?`, key); err == nil {
 			if !sameAcceptance(accepted, id, b) {
 				return conflict("invalid", "request_id reused for another payload")
 			}
 			replayed = true
 			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		cur, err := recheck(ctx, tx, id, s)
@@ -383,12 +349,12 @@ func (m *Module) postAccept(c *echo.Context) error {
 		if err := revalidateChangesTx(ctx, tx, lib, sel); err != nil {
 			return err
 		}
-		ids := slices.Clone(b.Ops)
+		ids, confirm := slices.Clone(b.Ops), slices.Clone(b.Confirm)
 		slices.Sort(ids)
-		confirm := slices.Clone(b.Confirm)
 		slices.Sort(confirm)
 		now := m.now()
-		res, err := tx.ExecContext(ctx, `INSERT INTO agents_acceptances(proposal_id,revision,op_ids,idem_key,digest,preview,confirm,change_id,author_id,author,created_at) VALUES(?,?,?,?,?,?,?,0,?,?,?)`, id, b.Revision, mustJSON(ids), key, b.Digest, mustJSON(plan.Preview), mustJSON(confirm), a.ID, a.Name, now)
+		res, err := tx.ExecContext(ctx, `INSERT INTO agents_acceptances(proposal_id,revision,op_ids,idem_key,digest,preview,confirm,change_id,author_id,author,created_at) VALUES(?,?,?,?,?,?,?,0,?,?,?)`,
+			id, b.Revision, mustJSON(ids), key, b.Digest, mustJSON(plan.Preview), mustJSON(confirm), a.ID, a.Name, now)
 		if err != nil {
 			return err
 		}
@@ -401,32 +367,30 @@ func (m *Module) postAccept(c *echo.Context) error {
 			return err
 		}
 		after = kick
-		if _, err = tx.ExecContext(ctx, `UPDATE agents_acceptances SET change_id=? WHERE id=?`, cid, aid); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE agents_acceptances SET change_id=? WHERE id=?`, cid, aid); err != nil {
 			return err
 		}
 		for _, op := range ids {
-			if _, err = tx.ExecContext(ctx, `UPDATE agents_ops SET decision='accepted',decided_rev=?,acceptance_id=?,decided_at=?,decided_by_id=?,decided_by=? WHERE proposal_id=? AND op_id=?`, b.Revision, aid, now, a.ID, a.Name, id, op); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE agents_ops SET decision='accepted',decided_rev=?,acceptance_id=?,decided_at=?,decided_by_id=?,decided_by=? WHERE proposal_id=? AND op_id=?`,
+				b.Revision, aid, now, a.ID, a.Name, id, op); err != nil {
 				return err
 			}
 		}
-		if err = setPending(ctx, tx, id, now); err != nil {
+		if err := setPending(ctx, tx, id, now); err != nil {
 			return err
 		}
 		ev := userEvent(a, "accepted")
-		ev.Proposal = id
-		ev.Revision = b.Revision
-		ev.Acceptance = aid
+		ev.Proposal, ev.Revision, ev.Acceptance = id, b.Revision, aid
 		ev.Data = map[string]any{"acceptance_id": aid, "change_id": cid, "ops": ids, "revision": b.Revision, "values": sel.ops}
-		if _, err = m.insertEvent(ctx, tx, ev); err != nil {
+		if _, err := m.insertEvent(ctx, tx, ev); err != nil {
 			return err
 		}
-		if err = m.pin(ctx, tx, lib, id, previewImages(plan.Preview)); err != nil {
+		if err := m.pin(ctx, tx, lib, id, previewImages(plan.Preview)); err != nil {
 			return err
 		}
 		return tx.GetContext(ctx, &accepted, `SELECT `+acceptanceCols+` FROM agents_acceptances WHERE id=?`, aid)
-	})
-	if e != nil {
-		return e
+	}); err != nil {
+		return err
 	}
 	if after != nil && !replayed {
 		after()
@@ -436,12 +400,14 @@ func (m *Module) postAccept(c *echo.Context) error {
 	if replayed {
 		status = 200
 	}
-	return c.JSON(status, map[string]any{"acceptance": acceptanceJSON(accepted), "change": map[string]any{"id": accepted.ChangeID, "state": "queued", "origin": "proposal:" + itoa(id) + "/acceptance:" + itoa(accepted.ID)}})
+	return c.JSON(status, map[string]any{"acceptance": acceptanceJSON(accepted),
+		"change": map[string]any{"id": accepted.ChangeID, "state": "queued", "origin": "proposal:" + itoa(id) + "/acceptance:" + itoa(accepted.ID)}})
 }
+
 func (m *Module) postDecision(c *echo.Context, kind string) error {
-	id, e := idParam(c, "id")
-	if e != nil {
-		return e
+	id, err := idParam(c, "id")
+	if err != nil {
+		return err
 	}
 	var b struct {
 		Revision  int      `json:"revision"`
@@ -451,96 +417,90 @@ func (m *Module) postDecision(c *echo.Context, kind string) error {
 		Comment   string   `json:"comment"`
 		Body      string   `json:"body"`
 	}
-	if e = decode(c, 1<<20, &b); e != nil {
-		return e
+	if err := decode(c, 1<<20, &b); err != nil {
+		return err
 	}
 	if utf8.RuneCountInString(b.Reason) > maxBody {
 		return invalid("reason too long")
 	}
 	text := b.Reason
-	if kind == "changes_requested" {
+	switch kind {
+	case "changes_requested":
 		text = strings.TrimSpace(b.Comment)
-		if e = checkComment(text); e != nil {
-			return e
+		if err := checkComment(text); err != nil {
+			return err
 		}
-	}
-	if kind == "comment" {
+	case "comment":
 		text = strings.TrimSpace(b.Body)
-		if e = checkComment(text); e != nil {
-			return e
+		if err := checkComment(text); err != nil {
+			return err
 		}
 	}
-	ctx := c.Request().Context()
-	a := userActor(ctx)
+	ctx, a := c.Request().Context(), userActor(c.Request().Context())
 	var eid int64
-	e = m.db.Write(ctx, func(tx *sqlx.Tx) error {
-		p, e := getProposal(ctx, tx, id)
-		if e != nil {
-			return e
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
+		p, err := getProposal(ctx, tx, id)
+		if err != nil {
+			return err
 		}
-		if kind != "comment" && p.Head != b.Revision {
-			return staleRevision(p.Head)
+		if kind != "comment" {
+			if p.Head != b.Revision {
+				return staleRevision(p.Head)
+			}
+			if p.withdrawn() {
+				return conflict("decided_op", "proposal withdrawn")
+			}
 		}
-		if kind != "comment" && p.withdrawn() {
-			return conflict("decided_op", "proposal withdrawn")
-		}
-		if kind == "declined" {
-			rows, e := getOps(ctx, tx, id)
-			if e != nil {
-				return e
+		switch kind {
+		case "declined":
+			rows, err := getOps(ctx, tx, id)
+			if err != nil {
+				return err
 			}
 			if b.Remaining {
 				b.Ops = []string{}
-				for id, o := range rows {
+				for opID, o := range rows {
 					if o.Decision == "pending" {
-						b.Ops = append(b.Ops, id)
+						b.Ops = append(b.Ops, opID)
 					}
 				}
 			}
 			if len(b.Ops) == 0 {
 				return invalid("select pending operations")
 			}
-			for _, id := range b.Ops {
-				if rows[id].Decision != "pending" {
+			for _, opID := range b.Ops {
+				if rows[opID].Decision != "pending" {
 					return conflict("decided_op", "operation already decided")
 				}
 			}
 			for _, op := range b.Ops {
-				if _, e = tx.ExecContext(ctx, `UPDATE agents_ops SET decision='declined',decided_rev=?,decided_at=?,decided_by_id=?,decided_by=? WHERE proposal_id=? AND op_id=?`, p.Head, m.now(), a.ID, a.Name, id, op); e != nil {
-					return e
+				if _, err := tx.ExecContext(ctx, `UPDATE agents_ops SET decision='declined',decided_rev=?,decided_at=?,decided_by_id=?,decided_by=? WHERE proposal_id=? AND op_id=?`,
+					p.Head, m.now(), a.ID, a.Name, id, op); err != nil {
+					return err
 				}
 			}
-		}
-		if kind == "changes_requested" {
+		case "changes_requested":
 			if p.Pending == 0 {
 				return conflict("decided_op", "no pending operations")
 			}
-			if _, e = tx.ExecContext(ctx, `UPDATE agents_proposals SET changes_requested_at=? WHERE id=?`, m.now(), id); e != nil {
-				return e
+			if _, err := tx.ExecContext(ctx, `UPDATE agents_proposals SET changes_requested_at=? WHERE id=?`, m.now(), id); err != nil {
+				return err
 			}
 		}
-		if e = setPending(ctx, tx, id, m.now()); e != nil {
-			return e
+		if err := setPending(ctx, tx, id, m.now()); err != nil {
+			return err
 		}
 		ev := userEvent(a, kind)
-		ev.Proposal = id
-		ev.Revision = p.Head
-		ev.Body = text
-		ev.Data = map[string]any{"ops": b.Ops, "revision": p.Head}
-		eid, e = m.insertEvent(ctx, tx, ev)
-		return e
-	})
-	if e != nil {
-		return e
+		ev.Proposal, ev.Revision, ev.Body, ev.Data = id, p.Head, text, map[string]any{"ops": b.Ops, "revision": p.Head}
+		eid, err = m.insertEvent(ctx, tx, ev)
+		return err
+	}); err != nil {
+		return err
 	}
 	m.publish(id)
 	return m.answerEvent(c, eid)
 }
 
-// firstAcceptedRev maps each accepted op ID to the revision of its earliest
-// acceptance. Decided ops are immutable across revisions, so that revision's
-// base always records the full set of target paths bound when the op was first
-// accepted even if later revisions omit them.
 func firstAcceptedRev(as []acceptanceRow) map[string]int {
 	out := map[string]int{}
 	for _, a := range as {
@@ -553,9 +513,6 @@ func firstAcceptedRev(as []acceptanceRow) map[string]int {
 	return out
 }
 
-// opChangeIDs maps each accepted op ID to the change IDs of its non-ViaSave
-// acceptances, so retrying or checking a cover removal does not remove a
-// second embedded picture from a file an earlier attempt already wrote.
 func opChangeIDs(as []acceptanceRow) map[string][]int64 {
 	out := map[string][]int64{}
 	for _, a := range as {
@@ -586,25 +543,22 @@ func withCoverHistory(req libraryport.PlanRequest, ops []Op, changeIDs map[strin
 	return req
 }
 
-// revalidateChangesTx checks source change eligibility inside the enqueue
-// transaction so an undo or history trim cannot race a retry or dependency.
 func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port, sel selectedPlan) error {
 	if len(sel.retrySources) == 0 && len(sel.depSources) == 0 {
 		return nil
 	}
-	seen := map[int64]bool{}
-	changeIDs := []int64{}
-	for _, acc := range sel.retrySources {
-		if !seen[acc.ChangeID] {
-			seen[acc.ChangeID] = true
-			changeIDs = append(changeIDs, acc.ChangeID)
+	seen, changeIDs := map[int64]bool{}, []int64{}
+	addID := func(id int64) {
+		if !seen[id] {
+			seen[id] = true
+			changeIDs = append(changeIDs, id)
 		}
 	}
+	for _, acc := range sel.retrySources {
+		addID(acc.ChangeID)
+	}
 	for _, src := range sel.depSources {
-		if !seen[src.acceptance.ChangeID] {
-			seen[src.acceptance.ChangeID] = true
-			changeIDs = append(changeIDs, src.acceptance.ChangeID)
-		}
+		addID(src.acceptance.ChangeID)
 	}
 	status, err := lib.ChangesTx(ctx, tx, changeIDs)
 	if err != nil {
@@ -616,8 +570,7 @@ func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port,
 	}
 	slices.Sort(retryIDs)
 	for _, opID := range retryIDs {
-		acc := sel.retrySources[opID]
-		st, ok := status[acc.ChangeID]
+		st, ok := status[sel.retrySources[opID].ChangeID]
 		if !ok || st.Undoing || !outcomeOf(st).retryable() {
 			return conflict("decided_op", "op "+opID+" can no longer be retried; reload the proposal", "op", opID)
 		}
@@ -645,8 +598,6 @@ func revalidateChangesTx(ctx context.Context, tx *sqlx.Tx, lib libraryport.Port,
 	return nil
 }
 
-// File IDs alone are not enough after an index rebuild. The recorded paths
-// bind the reviewed operations to the files the agent originally read.
 func validateTargets(ctx context.Context, lib libraryport.Port, ops []Op, base []BaseTrack) error {
 	opBases := make(map[string][]BaseTrack, len(ops))
 	for _, o := range ops {
@@ -657,8 +608,7 @@ func validateTargets(ctx context.Context, lib libraryport.Port, ops []Op, base [
 }
 
 func validateSelectedTargets(ctx context.Context, lib libraryport.Port, ops []Op, opBases map[string][]BaseTrack) ([]BaseTrack, error) {
-	expected := map[int64]string{}
-	needed := map[int64]bool{}
+	expected, needed := map[int64]string{}, map[int64]bool{}
 	addExpected := func(trackID int64, p string) error {
 		if p == "" {
 			return conflict("stale_base", "a target has no recorded path")
@@ -666,8 +616,7 @@ func validateSelectedTargets(ctx context.Context, lib libraryport.Port, ops []Op
 		if prev, ok := expected[trackID]; ok && prev != p {
 			return conflict("stale_base", "selected operations disagree on a target path")
 		}
-		expected[trackID] = p
-		needed[trackID] = true
+		expected[trackID], needed[trackID] = p, true
 		return nil
 	}
 	for _, o := range ops {
@@ -692,27 +641,24 @@ func validateSelectedTargets(ctx context.Context, lib libraryport.Port, ops []Op
 			}
 		}
 	}
-	paths := []string{}
+	paths := make([]string, 0, len(needed))
 	for id := range needed {
 		paths = append(paths, expected[id])
 	}
-	of, e := lib.AlbumsOf(ctx, paths)
-	if e != nil {
-		return nil, e
+	of, err := lib.AlbumsOf(ctx, paths)
+	if err != nil {
+		return nil, err
 	}
-	var aid int64
-	for _, p := range paths {
-		if of[p] == 0 || aid != 0 && aid != of[p] {
-			return nil, conflict("stale_base", "selected files are no longer on one album")
-		}
-		aid = of[p]
-	}
+	aid := resolveAlbumFromMap(paths, of)
 	if aid == 0 {
-		return nil, conflict("stale_base", "the target album is gone")
+		if len(paths) == 0 {
+			return nil, conflict("stale_base", "the target album is gone")
+		}
+		return nil, conflict("stale_base", "selected files are no longer on one album")
 	}
-	actual, e := lib.AlbumTrackPaths(ctx, aid)
-	if e != nil {
-		return nil, e
+	actual, err := lib.AlbumTrackPaths(ctx, aid)
+	if err != nil {
+		return nil, err
 	}
 	for id := range needed {
 		if actual[id] != expected[id] {

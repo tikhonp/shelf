@@ -117,7 +117,7 @@ func extractRealIP(r *http.Request) string {
 func pathGuard(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		u := c.Request().URL
-		if !underAPI(u.Path) && !underAPI(u.RawPath) {
+		if !web.IsAPI(u.Path) && !web.IsAPI(u.RawPath) {
 			return next(c)
 		}
 		if !CleanPath(u.Path) || u.RawPath != "" && u.RawPath != (&url.URL{Path: u.Path}).EscapedPath() {
@@ -126,8 +126,6 @@ func pathGuard(next echo.HandlerFunc) echo.HandlerFunc {
 		return next(c)
 	}
 }
-
-func underAPI(p string) bool { return p == "/api" || strings.HasPrefix(p, "/api/") }
 
 // skipGzip leaves SSE streams and already-compressed binary media untouched so
 // streams flush immediately and CPU is not spent re-compressing images, audio,

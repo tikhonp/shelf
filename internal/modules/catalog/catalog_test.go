@@ -33,7 +33,7 @@ type app struct {
 	src *fakesource.Module
 }
 
-func newApp(t *testing.T) *app {
+func newApp(t *testing.T, enabled bool) *app {
 	t.Helper()
 	dir := t.TempDir()
 	cfg, err := config.Load(func(k string) (string, bool) {
@@ -43,7 +43,9 @@ func newApp(t *testing.T) *app {
 		case "SHELF_MUSIC_DIR":
 			return filepath.Join(dir, "music"), true
 		case "SHELF_DOWNLOADS_ENABLED":
-			return "true", true
+			if enabled {
+				return "true", true
+			}
 		}
 		return "", false
 	})
@@ -94,7 +96,7 @@ func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 }
 
 func TestSourcesCapabilities(t *testing.T) {
-	x := newApp(t)
+	x := newApp(t, true)
 	rec := x.do(http.MethodGet, "/api/sources", nil)
 	list := decode[[]catalog.SourceJSON](t, rec)
 	if rec.Code != http.StatusOK || len(list) != 2 {
@@ -115,7 +117,7 @@ func TestSourcesCapabilities(t *testing.T) {
 }
 
 func TestSourceErrors(t *testing.T) {
-	x := newApp(t)
+	x := newApp(t, true)
 	search := "/api/search?source=fake&type=album&q=northern"
 	// A reason people may read reaches them. Anything else stays in the log.
 	x.src.Source().Fail = &source.Unavailable{Reason: "token expired"}
@@ -136,7 +138,7 @@ func TestSourceErrors(t *testing.T) {
 }
 
 func TestSearchBadType(t *testing.T) {
-	x := newApp(t)
+	x := newApp(t, true)
 	for path, want := range map[string]int{
 		"/api/search?source=fake&type=album&q=northern":    http.StatusOK,
 		"/api/search?source=fake&type=albums&q=northern":   http.StatusBadRequest,
@@ -163,7 +165,7 @@ func TestSearchBadType(t *testing.T) {
 }
 
 func TestItemsCarryStatus(t *testing.T) {
-	x := newApp(t)
+	x := newApp(t, true)
 	svc := x.dl.Service()
 	q, err := svc.Queue(bg, downloads.QueueRequest{Ref: source.Ref{Source: "fake", Kind: source.KindAlbum, ID: "album-2"}, Origin: "web"})
 	if err != nil {
@@ -217,38 +219,14 @@ func TestItemsCarryStatus(t *testing.T) {
 }
 
 func TestCatalogDisabled(t *testing.T) {
-	dir := t.TempDir()
-	cfg, err := config.Load(func(k string) (string, bool) {
-		switch k {
-		case "SHELF_DATA_DIR":
-			return filepath.Join(dir, "data"), true
-		case "SHELF_MUSIC_DIR":
-			return filepath.Join(dir, "music"), true
-		}
-		return "", false
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dl, src := downloads.New(), fakesource.New()
-	a, err := platform.Open(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), dl, catalog.New(dl), src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = a.Close() })
-	if err := a.Migrate(bg); err != nil {
-		t.Fatal(err)
-	}
-	h := a.HTTP()
+	x := newApp(t, false)
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/api/sources"},
 		{http.MethodGet, "/api/search?source=fake&type=album&q=a"},
 		{http.MethodPost, "/api/resolve"},
 		{http.MethodGet, "/api/items/fake/album/album-1"},
 	} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
-		if rec.Code != http.StatusNotFound {
+		if rec := x.do(tc.method, tc.path, nil); rec.Code != http.StatusNotFound {
 			t.Errorf("%s %s: %d %s", tc.method, tc.path, rec.Code, rec.Body)
 		}
 	}

@@ -1,9 +1,5 @@
-// Package applemusic is the Apple Music source. Its catalog client searches
-// and reads Apple's web catalog API, its amdl runner downloads with the
-// upstream amdl binary, and its wrapper client follows and signs in the
-// shelf-wrapper container that amdl decrypts through. It serves
-// /api/applemusic/wrapper for the Status page. docs/sources/apple-music.md
-// has the details.
+// Package applemusic is the Apple Music source: catalog API client, amdl
+// download runner, wrapper-lite status/sign-in integration, and /api/applemusic/wrapper.
 package applemusic
 
 import (
@@ -13,7 +9,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,34 +27,26 @@ import (
 	"github.com/tikhonp/shelf/internal/wrapperapi"
 )
 
-// ID is the source's ID, and Name the module's.
 const (
-	ID   = "applemusic"
-	Name = "applemusic"
-)
-
-// SourceTopic is the hub topic of source events.
-const SourceTopic = "source"
-
-// Timings of the wrapper's state.
-const (
-	// PollEvery is how often Run reads the wrapper's state.
-	PollEvery = 15 * time.Second
-	// PollBusy is how often while the wrapper starts or signs in.
-	PollBusy = 2 * time.Second
-	// wrapperTimeout bounds one call to the wrapper.
+	ID             = "applemusic"
+	Name           = "applemusic"
+	SourceTopic    = "source"
+	PollEvery      = 15 * time.Second
+	PollBusy       = 2 * time.Second
 	wrapperTimeout = 10 * time.Second
-	// killAfter is how long amdl's group has after SIGTERM.
-	killAfter = 5 * time.Second
+	killAfter      = 5 * time.Second
+
+	textOff       = "Apple Music is not set up in Shelf"
+	textWaiting   = "Waiting for the wrapper"
+	textNoAnswer  = "The wrapper does not answer"
+	textBadToken  = "The wrapper refused Shelf's token. Check SHELF_WRAPPER_TOKEN."
+	textSignedOut = "The wrapper is signed out"
+	textStarting  = "The wrapper is starting"
+	textSigningIn = "Signing in"
+	textAwaiting  = "Waiting for the code"
 )
 
-// Module is the Apple Music module. It registers its source switched off
-// when SHELF_DOWNLOADS_ENABLED is false, or when SHELF_AMDL_CONFIG is empty
-// or unusable.
 type Module struct {
-	// AMDL is the amdl binary, from PATH by default. HTTP is the catalog's
-	// client. PollEvery and PollBusy default to the constants. Tests change
-	// them before Init.
 	AMDL      string
 	HTTP      *http.Client
 	PollEvery time.Duration
@@ -70,7 +60,6 @@ type Module struct {
 	kick    chan struct{}
 }
 
-// New returns the module.
 func New() *Module {
 	return &Module{
 		AMDL: "amdl", HTTP: &http.Client{}, PollEvery: PollEvery, PollBusy: PollBusy,
@@ -81,15 +70,10 @@ func New() *Module {
 func (*Module) Name() string               { return Name }
 func (*Module) Migrations() fs.FS          { return nil }
 func (m *Module) Sources() []source.Source { return []source.Source{m.src} }
+func (m *Module) Source() *Source          { return m.src }
 
-// Source is the module's source, for tests.
-func (m *Module) Source() *Source { return m.src }
-
-// Init reads the base amdl config and builds the clients. It reaches no
-// network: manage runs Init too.
 func (m *Module) Init(d module.Deps) error {
-	m.enabled = d.Cfg.DownloadsEnabled
-	m.log, m.hub = d.Log, d.Hub
+	m.enabled, m.log, m.hub = d.Cfg.DownloadsEnabled, d.Log, d.Hub
 	cfg := d.Cfg.Apple
 	m.src.folder = filepath.ToSlash(cfg.Dir)
 	if !m.enabled || !cfg.Enabled() {
@@ -116,12 +100,9 @@ func (m *Module) Init(d module.Deps) error {
 	return nil
 }
 
-// Source is the Apple Music source.
 type Source struct {
-	off bool
-	// dir is the folder amdl writes in, relative to the music root.
-	dir string
-	// folder is dir, set while switched off too.
+	off     bool
+	dir     string
 	folder  string
 	catalog *Catalog
 	runner  *amdl.Runner
@@ -148,31 +129,18 @@ func (s *Source) baseNow() amdl.Base {
 	return amdl.Base{}
 }
 
-// Health is the wrapper's state as Run last read it.
 func (s *Source) Health(context.Context) source.Health {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.healthLocked()
 }
 
-// Texts of the source's health.
-const (
-	textWaiting   = "Waiting for the wrapper"
-	textNoAnswer  = "The wrapper does not answer"
-	textBadToken  = "The wrapper refused Shelf's token. Check SHELF_WRAPPER_TOKEN."
-	textSignedOut = "The wrapper is signed out"
-	textStarting  = "The wrapper is starting"
-	textSigningIn = "Signing in"
-	textAwaiting  = "Waiting for the code"
-)
-
 func (s *Source) healthLocked() source.Health {
 	switch {
 	case !s.known:
 		return source.Health{Message: textWaiting}
 	case s.wrapErr != nil:
-		var ae *wrapper.APIError
-		if errors.As(s.wrapErr, &ae) && ae.Status == http.StatusUnauthorized {
+		if isAuth(s.wrapErr) {
 			return source.Health{Message: textBadToken}
 		}
 		return source.Health{Message: textNoAnswer}
@@ -196,7 +164,6 @@ func (s *Source) healthLocked() source.Health {
 	return h
 }
 
-// SourceEvent is the hub's source event.
 type SourceEvent struct {
 	ID      string             `json:"id"`
 	OK      bool               `json:"ok"`
@@ -204,8 +171,6 @@ type SourceEvent struct {
 	Wrapper *wrapperapi.Status `json:"wrapper"`
 }
 
-// seen records a read of the wrapper's state and returns the event to
-// publish when the health changed.
 func (s *Source) seen(st wrapperapi.Status, err error) *SourceEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -238,8 +203,6 @@ func sameEvent(a, b SourceEvent) bool {
 		(x.CodeDeadline == nil) == (y.CodeDeadline == nil)
 }
 
-// Run follows the wrapper's state, faster while it starts or signs in, and
-// publishes a source event when it changes.
 func (m *Module) Run(ctx context.Context) error {
 	if m.wrapper == nil {
 		return nil
@@ -253,7 +216,9 @@ func (m *Module) Run(ctx context.Context) error {
 		case <-t.C:
 		case <-m.kick:
 		}
-		st, err := m.readState(ctx)
+		rctx, cancel := context.WithTimeout(ctx, wrapperTimeout)
+		st, err := m.wrapper.State(rctx)
+		cancel()
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -272,12 +237,6 @@ func (m *Module) Run(ctx context.Context) error {
 	}
 }
 
-func (m *Module) readState(ctx context.Context) (wrapperapi.Status, error) {
-	ctx, cancel := context.WithTimeout(ctx, wrapperTimeout)
-	defer cancel()
-	return m.wrapper.State(ctx)
-}
-
 func (m *Module) record(st wrapperapi.Status, err error) {
 	if e := m.src.seen(st, err); e != nil {
 		if err != nil {
@@ -287,7 +246,6 @@ func (m *Module) record(st wrapperapi.Status, err error) {
 	}
 }
 
-// Routes serves /api/applemusic/wrapper when downloads are on.
 func (m *Module) Routes(api *echo.Group) {
 	if !m.enabled {
 		return
@@ -300,8 +258,6 @@ func (m *Module) Routes(api *echo.Group) {
 	g.GET("/log", m.getLog)
 }
 
-const textOff = "Apple Music is not set up in Shelf"
-
 func (m *Module) client() (*wrapper.Client, error) {
 	if m.wrapper == nil {
 		return nil, echo.NewHTTPError(http.StatusUnprocessableEntity, textOff)
@@ -309,9 +265,14 @@ func (m *Module) client() (*wrapper.Client, error) {
 	return m.wrapper, nil
 }
 
-// answer records a state the wrapper gave and sends it, or turns the
-// wrapper's error into the client's.
-func (m *Module) answer(c *echo.Context, status int, st wrapperapi.Status, err error) error {
+func (m *Module) callWrapper(c *echo.Context, status int, fn func(context.Context, *wrapper.Client) (wrapperapi.Status, error)) error {
+	w, err := m.client()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(c.Request().Context(), wrapperTimeout)
+	defer cancel()
+	st, err := fn(ctx, w)
 	if err != nil {
 		if errors.Is(err, wrapper.ErrUnreachable) || isAuth(err) {
 			m.record(st, err)
@@ -350,70 +311,48 @@ func (m *Module) wrapperError(ctx context.Context, err error) error {
 }
 
 func (m *Module) getState(c *echo.Context) error {
-	w, err := m.client()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), wrapperTimeout)
-	defer cancel()
-	st, err := w.State(ctx)
-	return m.answer(c, http.StatusOK, st, err)
+	return m.callWrapper(c, http.StatusOK, func(ctx context.Context, w *wrapper.Client) (wrapperapi.Status, error) {
+		return w.State(ctx)
+	})
 }
 
-type loginBody struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
-
-// postLogin passes the Apple ID and password to the supervisor. Neither is
-// logged or kept.
 func (m *Module) postLogin(c *echo.Context) error {
-	w, err := m.client()
-	if err != nil {
+	if _, err := m.client(); err != nil {
 		return err
 	}
-	var b loginBody
+	var b struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
 	if err := json.NewDecoder(c.Request().Body).Decode(&b); err != nil || strings.TrimSpace(b.Username) == "" || b.Password == "" {
 		return echo.NewHTTPError(http.StatusBadRequest, `send {"username", "password"}`)
 	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), wrapperTimeout)
-	defer cancel()
-	st, err := w.Login(ctx, strings.TrimSpace(b.Username), b.Password)
-	return m.answer(c, http.StatusAccepted, st, err)
-}
-
-type codeBody struct {
-	Code string `json:"code"`
+	return m.callWrapper(c, http.StatusAccepted, func(ctx context.Context, w *wrapper.Client) (wrapperapi.Status, error) {
+		return w.Login(ctx, strings.TrimSpace(b.Username), b.Password)
+	})
 }
 
 func (m *Module) postCode(c *echo.Context) error {
-	w, err := m.client()
-	if err != nil {
+	if _, err := m.client(); err != nil {
 		return err
 	}
-	var b codeBody
+	var b struct {
+		Code string `json:"code"`
+	}
 	if err := json.NewDecoder(c.Request().Body).Decode(&b); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, `send {"code"}`)
 	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), wrapperTimeout)
-	defer cancel()
-	st, err := w.Code(ctx, strings.TrimSpace(b.Code))
-	return m.answer(c, http.StatusOK, st, err)
+	return m.callWrapper(c, http.StatusOK, func(ctx context.Context, w *wrapper.Client) (wrapperapi.Status, error) {
+		return w.Code(ctx, strings.TrimSpace(b.Code))
+	})
 }
 
 func (m *Module) postRestart(c *echo.Context) error {
-	w, err := m.client()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), wrapperTimeout)
-	defer cancel()
-	st, err := w.Restart(ctx)
-	return m.answer(c, http.StatusAccepted, st, err)
+	return m.callWrapper(c, http.StatusAccepted, func(ctx context.Context, w *wrapper.Client) (wrapperapi.Status, error) {
+		return w.Restart(ctx)
+	})
 }
 
-// getLog answers the wrapper's log lines after ?after=, for the Status
-// page's log tail.
 func (m *Module) getLog(c *echo.Context) error {
 	w, err := m.client()
 	if err != nil {
@@ -437,4 +376,78 @@ func (m *Module) getLog(c *echo.Context) error {
 		page.Lines = []wrapperapi.LogLine{}
 	}
 	return c.JSON(http.StatusOK, page)
+}
+
+var (
+	hosts = map[string]bool{
+		"music.apple.com": true, "geo.music.apple.com": true, "beta.music.apple.com": true,
+		"classical.music.apple.com": true, "itunes.apple.com": true,
+	}
+	numericID         = regexp.MustCompile(`^(?:id)?([0-9]+)$`)
+	playlistID        = regexp.MustCompile(`^pl\.[A-Za-z0-9_-]+$`)
+	storefrontPattern = regexp.MustCompile(`^[a-zA-Z]{2}$`)
+)
+
+func link(raw string) (kind, id string, q url.Values, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || !hosts[strings.ToLower(u.Hostname())] {
+		return "", "", nil, false
+	}
+	var segs []string
+	for s := range strings.SplitSeq(u.Path, "/") {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	if len(segs) > 0 && storefrontPattern.MatchString(segs[0]) {
+		segs = segs[1:]
+	}
+	if len(segs) < 2 || len(segs) > 3 {
+		return "", "", nil, false
+	}
+	return segs[0], segs[len(segs)-1], u.Query(), true
+}
+
+func (s *Source) ParseLink(raw string) (source.Ref, bool) {
+	kind, id, q, ok := link(raw)
+	if !ok {
+		return source.Ref{}, false
+	}
+	num := ""
+	if m := numericID.FindStringSubmatch(id); m != nil {
+		num = m[1]
+	}
+	switch kind {
+	case "album":
+		if num == "" {
+			return source.Ref{}, false
+		}
+		if m := numericID.FindStringSubmatch(q.Get("i")); m != nil {
+			return s.ref(source.KindTrack, m[1]), true
+		}
+		return s.ref(source.KindAlbum, num), true
+	case "song":
+		if num != "" {
+			return s.ref(source.KindTrack, num), true
+		}
+	case "artist":
+		if num != "" {
+			return s.ref(source.KindArtist, num), true
+		}
+	case "playlist":
+		if playlistID.MatchString(id) {
+			return s.ref(source.KindPlaylist, id), true
+		}
+	}
+	return source.Ref{}, false
+}
+
+func (s *Source) RefuseLink(raw string) bool {
+	kind, _, _, ok := link(raw)
+	return ok && (kind == "music-video" || kind == "station")
+}
+
+func downloadLink(sf string, ref source.Ref) string {
+	seg := map[source.Kind]string{source.KindAlbum: "album", source.KindTrack: "song", source.KindPlaylist: "playlist"}[ref.Kind]
+	return webBase + "/" + url.PathEscape(sf) + "/" + seg + "/" + url.PathEscape(ref.ID)
 }

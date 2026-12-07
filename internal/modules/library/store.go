@@ -52,59 +52,93 @@ func (r fileRow) file() (*file, error) {
 	return f, nil
 }
 
-const fileCols = `id, path, size, mtime_ns, revision, rules, version, error, first_seen, facts, album_id`
+func decodeFiles(rows []fileRow) ([]*file, error) {
+	out := make([]*file, 0, len(rows))
+	for _, r := range rows {
+		f, err := r.file()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
 
-// files loads the whole index.
+const (
+	fileCols      = `id, path, size, mtime_ns, revision, rules, version, error, first_seen, facts, album_id`
+	albumCols     = `id, folder, nd_id, title, artist, year, tracks, quality, length_ms, size, added_at, has_mbid, lamp, issues, source_info, cover_v`
+	rulesKey      = "navidrome_config"
+	sqlBatchLimit = 500
+)
+
+var errNotFound = errors.New("library: not found")
+
+func mapNoRows(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return errNotFound
+	}
+	return err
+}
+
+func uniqKeys[K comparable](keys []K) []K {
+	seen := make(map[K]struct{}, len(keys))
+	out := make([]K, 0, len(keys))
+	for _, k := range keys {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// selectIn executes a query containing one IN (?) placeholder across chunks of sqlBatchLimit.
+func selectIn[T any, K comparable](ctx context.Context, q sqlx.QueryerContext, query string, keys []K, extra ...any) ([]T, error) {
+	uniq := uniqKeys(keys)
+	if len(uniq) == 0 {
+		return nil, nil
+	}
+	var out []T
+	for start := 0; start < len(uniq); start += sqlBatchLimit {
+		inArgs := append([]any{uniq[start:min(start+sqlBatchLimit, len(uniq))]}, extra...)
+		sqlStr, args, err := sqlx.In(query, inArgs...)
+		if err != nil {
+			return nil, err
+		}
+		var chunk []T
+		if err := sqlx.SelectContext(ctx, q, &chunk, sqlStr, args...); err != nil {
+			return nil, err
+		}
+		out = append(out, chunk...)
+	}
+	return out, nil
+}
+
 func (s store) files(ctx context.Context) ([]*file, error) {
 	var rows []fileRow
 	if err := s.db.R.SelectContext(ctx, &rows, `SELECT `+fileCols+` FROM library_files`); err != nil {
 		return nil, err
 	}
-	out := make([]*file, 0, len(rows))
-	for _, r := range rows {
-		f, err := r.file()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, nil
+	return decodeFiles(rows)
 }
 
-// albumFiles loads one album's files.
 func (s store) albumFiles(ctx context.Context, albumID int64) ([]*file, error) {
 	var rows []fileRow
 	if err := s.db.R.SelectContext(ctx, &rows, `SELECT `+fileCols+` FROM library_files WHERE album_id = ?`, albumID); err != nil {
 		return nil, err
 	}
-	out := make([]*file, 0, len(rows))
-	for _, r := range rows {
-		f, err := r.file()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, nil
+	return decodeFiles(rows)
 }
 
-// fileByID loads one file.
 func (s store) fileByID(ctx context.Context, id int64) (*file, error) {
 	var r fileRow
-	err := s.db.R.GetContext(ctx, &r, `SELECT `+fileCols+` FROM library_files WHERE id = ?`, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errNotFound
-	}
-	if err != nil {
-		return nil, err
+	if err := s.db.R.GetContext(ctx, &r, `SELECT `+fileCols+` FROM library_files WHERE id = ?`, id); err != nil {
+		return nil, mapNoRows(err)
 	}
 	return r.file()
 }
 
-var errNotFound = errors.New("library: not found")
-
-// saveFiles writes changed files and removes gone ones. A new file gets its
-// row ID here.
+// saveFiles writes changed files and removes gone ones. A new file gets its row ID here.
 func (s store) saveFiles(ctx context.Context, changed []*file, gone []int64) error {
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		for _, id := range gone {
@@ -139,15 +173,15 @@ func (s store) saveFiles(ctx context.Context, changed []*file, gone []int64) err
 func (s store) saveAlbums(ctx context.Context, albums []*album) error {
 	defer s.invalidateCounts()
 	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS library_keep (id INTEGER PRIMARY KEY)`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM temp.library_keep`); err != nil {
-			return err
-		}
-		// A file that left its album, or can't be read, belongs to none.
-		if _, err := tx.ExecContext(ctx, `UPDATE library_files SET album_id = NULL WHERE album_id IS NOT NULL`); err != nil {
-			return err
+		for _, q := range []string{
+			`CREATE TEMP TABLE IF NOT EXISTS library_keep (id INTEGER PRIMARY KEY)`,
+			`DELETE FROM temp.library_keep`,
+			// A file that left its album, or can't be read, belongs to none.
+			`UPDATE library_files SET album_id = NULL WHERE album_id IS NOT NULL`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
 		}
 		for _, a := range albums {
 			issues, err := json.Marshal(a.Issues)
@@ -163,8 +197,8 @@ func (s store) saveAlbums(ctx context.Context, albums []*album) error {
 				kinds += string(is.Kind) + ","
 			}
 			types := ","
-			for _, t := range a.Types {
-				types += t + ","
+			if len(a.Types) > 0 {
+				types += strings.Join(a.Types, ",") + ","
 			}
 			var id int64
 			err = tx.GetContext(ctx, &id, `INSERT INTO library_albums
@@ -215,26 +249,26 @@ func cut(s string, n int) string {
 
 // searchText is what a search matches, folded, so a search for "guns n' roses"
 // finds a typographic apostrophe too.
-func searchText(parts ...string) string {
-	return fold(strings.Join(parts, "\n"))
-}
+func searchText(parts ...string) string { return fold(strings.Join(parts, "\n")) }
 
 func fold(s string) string { return tagio.Fold(s) }
 
-// The Navidrome settings last read.
-const rulesKey = "navidrome_config"
+func (s store) stateGet(ctx context.Context, q sqlx.QueryerContext, key string) (string, bool, error) {
+	var v string
+	err := sqlx.GetContext(ctx, q, &v, `SELECT value FROM library_state WHERE key = ?`, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return v, err == nil, err
+}
 
 func (s store) cachedConfig(ctx context.Context) (tagio.NavidromeConfig, bool, error) {
-	var v string
-	err := s.db.R.GetContext(ctx, &v, `SELECT value FROM library_state WHERE key = ?`, rulesKey)
-	if errors.Is(err, sql.ErrNoRows) {
-		return tagio.NavidromeConfig{}, false, nil
-	}
-	if err != nil {
+	v, ok, err := s.stateGet(ctx, s.db.R, rulesKey)
+	if !ok || err != nil {
 		return tagio.NavidromeConfig{}, false, err
 	}
 	var c tagio.NavidromeConfig
-	if err := json.Unmarshal([]byte(v), &c); err != nil {
+	if err = json.Unmarshal([]byte(v), &c); err != nil {
 		return tagio.NavidromeConfig{}, false, err
 	}
 	return c, true, nil
@@ -245,98 +279,91 @@ func (s store) cacheConfig(ctx context.Context, c tagio.NavidromeConfig) error {
 	if err != nil {
 		return err
 	}
-	return s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO library_state (key, value) VALUES (?, ?)
-			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, rulesKey, string(b))
-		return err
-	})
+	return s.execWrite(ctx, `INSERT INTO library_state (key, value) VALUES (?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, rulesKey, string(b))
 }
 
 // albumRow is an album as the list reads it.
 type albumRow struct {
-	ID       int64   `db:"id"`
-	Folder   string  `db:"folder"`
-	NDID     string  `db:"nd_id"`
-	Title    string  `db:"title"`
-	Artist   string  `db:"artist"`
-	Year     int     `db:"year"`
-	Tracks   int     `db:"tracks"`
-	Quality  string  `db:"quality"`
-	LengthMS int64   `db:"length_ms"`
-	Size     int64   `db:"size"`
-	AddedAt  db.Time `db:"added_at"`
-	HasMBID  bool    `db:"has_mbid"`
-	Lamp     bool    `db:"lamp"`
-	Issues   string  `db:"issues"`
-	// SourceInfo is the AlbumSource as JSON.
-	SourceInfo string `db:"source_info"`
-	CoverV     string `db:"cover_v"`
+	ID         int64   `db:"id"`
+	Folder     string  `db:"folder"`
+	NDID       string  `db:"nd_id"`
+	Title      string  `db:"title"`
+	Artist     string  `db:"artist"`
+	Year       int     `db:"year"`
+	Tracks     int     `db:"tracks"`
+	Quality    string  `db:"quality"`
+	LengthMS   int64   `db:"length_ms"`
+	Size       int64   `db:"size"`
+	AddedAt    db.Time `db:"added_at"`
+	HasMBID    bool    `db:"has_mbid"`
+	Lamp       bool    `db:"lamp"`
+	Issues     string  `db:"issues"`
+	SourceInfo string  `db:"source_info"`
+	CoverV     string  `db:"cover_v"`
 }
-
-const albumCols = `id, folder, nd_id, title, artist, year, tracks, quality, length_ms, size, added_at, has_mbid, lamp, issues, source_info, cover_v`
 
 // listQuery is what the album list asks for.
 type listQuery struct {
 	Search string
-	// Filter is "", "issues", "guide", "no_mbid" or a check's kind.
-	Filter string
-	// Folder is a top folder, such as "qobuz".
-	Folder string
-	// Source is a source's ID, or "none" for albums no source is known for.
-	Source string
-	// Type is a release type, lower case, or "none" for albums with no type.
-	Type string
-	// Sort is "album", "artist", "year" or "added".
-	Sort   string
+	Filter string // "", "issues", "guide", "no_mbid" or a check's kind
+	Folder string // top folder, such as "qobuz"
+	Source string // source ID, or "none"
+	Type   string // release type, lower case, or "none"
+	Sort   string // "album", "artist", "year" or "added"
 	Desc   bool
 	Limit  int
 	Offset int
 }
 
-func like(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func like(s string) string { return likeEscaper.Replace(s) }
+
+var albumOrders = map[string]string{
+	"album":  "title COLLATE NOCASE %[1]s, artist COLLATE NOCASE %[1]s",
+	"artist": "artist COLLATE NOCASE %[1]s, year %[1]s, title COLLATE NOCASE %[1]s",
+	"year":   "year %[1]s, artist COLLATE NOCASE %[1]s, title COLLATE NOCASE %[1]s",
+	"added":  "added_at %[1]s, folder %[1]s",
 }
 
 func (s store) albums(ctx context.Context, q listQuery) ([]albumRow, int, error) {
 	var where []string
 	var args []any
-	if q.Search != "" {
-		for _, w := range strings.Fields(fold(q.Search)) {
-			where = append(where, `search LIKE ? ESCAPE '\'`)
-			args = append(args, "%"+like(w)+"%")
-		}
+	add := func(cond string, a ...any) {
+		where = append(where, cond)
+		args = append(args, a...)
+	}
+	for _, w := range strings.Fields(fold(q.Search)) {
+		add(`search LIKE ? ESCAPE '\'`, "%"+like(w)+"%")
 	}
 	switch q.Filter {
 	case "":
 	case "issues":
-		where = append(where, `lamp = 1`)
+		add(`lamp = 1`)
 	case "guide":
-		where = append(where, `kinds LIKE '%,guide\_%' ESCAPE '\'`)
+		add(`kinds LIKE '%,guide\_%' ESCAPE '\'`)
 	case "no_mbid":
-		where = append(where, `has_mbid = 0`)
+		add(`has_mbid = 0`)
 	default:
-		where = append(where, `kinds LIKE ? ESCAPE '\'`)
-		args = append(args, "%,"+like(q.Filter)+",%")
+		add(`kinds LIKE ? ESCAPE '\'`, "%,"+like(q.Filter)+",%")
 	}
 	if q.Folder != "" {
-		where = append(where, `(folder = ? OR substr(folder, 1, ?) = ?)`)
-		args = append(args, q.Folder, len(q.Folder)+1, q.Folder+"/")
+		add(`(folder = ? OR substr(folder, 1, ?) = ?)`, q.Folder, len(q.Folder)+1, q.Folder+"/")
 	}
 	switch q.Source {
 	case "":
 	case "none":
-		where = append(where, `source = ''`)
+		add(`source = ''`)
 	default:
-		where = append(where, `source = ?`)
-		args = append(args, q.Source)
+		add(`source = ?`, q.Source)
 	}
 	switch q.Type {
 	case "":
 	case "none":
-		where = append(where, `types = ','`)
+		add(`types = ','`)
 	default:
-		where = append(where, `types LIKE ? ESCAPE '\'`)
-		args = append(args, "%,"+like(q.Type)+",%")
+		add(`types LIKE ? ESCAPE '\'`, "%,"+like(q.Type)+",%")
 	}
 	cond := ""
 	if where != nil {
@@ -350,29 +377,18 @@ func (s store) albums(ctx context.Context, q listQuery) ([]albumRow, int, error)
 	if q.Desc {
 		dir = "DESC"
 	}
-	order := map[string]string{
-		"album":  "title COLLATE NOCASE %[1]s, artist COLLATE NOCASE %[1]s",
-		"artist": "artist COLLATE NOCASE %[1]s, year %[1]s, title COLLATE NOCASE %[1]s",
-		"year":   "year %[1]s, artist COLLATE NOCASE %[1]s, title COLLATE NOCASE %[1]s",
-		"added":  "added_at %[1]s, folder %[1]s",
-	}[q.Sort]
 	var rows []albumRow
 	err := s.db.R.SelectContext(ctx, &rows, `SELECT `+albumCols+` FROM library_albums`+cond+
-		` ORDER BY `+fmt.Sprintf(order, dir)+`, id `+dir+` LIMIT ? OFFSET ?`, append(args, q.Limit, q.Offset)...)
+		` ORDER BY `+fmt.Sprintf(albumOrders[q.Sort], dir)+`, id `+dir+` LIMIT ? OFFSET ?`, append(args, q.Limit, q.Offset)...)
 	return rows, total, err
 }
 
 func (s store) album(ctx context.Context, id int64) (albumRow, error) {
 	var r albumRow
 	err := s.db.R.GetContext(ctx, &r, `SELECT `+albumCols+` FROM library_albums WHERE id = ?`, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return r, errNotFound
-	}
-	return r, err
+	return r, mapNoRows(err)
 }
 
-// folderAlbums lists the albums of one release folder, for the split check
-// of an opened album.
 func (s store) folderAlbums(ctx context.Context, folder string) ([]albumRow, error) {
 	var rows []albumRow
 	err := s.db.R.SelectContext(ctx, &rows, `SELECT `+albumCols+` FROM library_albums WHERE folder = ?`, folder)
@@ -381,18 +397,13 @@ func (s store) folderAlbums(ctx context.Context, folder string) ([]albumRow, err
 
 // counts are the numbers the filter menu shows.
 type counts struct {
-	Albums int
-	Issues int
-	Kinds  map[Kind]int
-	// Folders maps each top folder to its albums.
+	Albums  int
+	Issues  int
+	Kinds   map[Kind]int
 	Folders map[string]int
-	// Sources maps each source's ID to its albums, and "" to the albums no
-	// source is known for.
 	Sources map[string]int
-	// Types maps each release type to its albums, and "none" to the albums
-	// with no type. An album counts under each of its types.
-	Types  map[string]int
-	NoMBID int
+	Types   map[string]int
+	NoMBID  int
 }
 
 func (s store) counts(ctx context.Context) (counts, error) {
@@ -458,9 +469,6 @@ func (s store) counts(ctx context.Context) (counts, error) {
 	return c, nil
 }
 
-// navidromeAlbums counts distinct Navidrome album IDs. Navidrome merges an
-// album that spans two folders, so this is the number to hold against its
-// album count.
 func (s store) navidromeAlbums(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.R.GetContext(ctx, &n, `SELECT count(DISTINCT nd_id) FROM library_albums`)
@@ -475,7 +483,6 @@ func (s store) albumIDTaken(ctx context.Context, ndID string, except int64) (boo
 	return n > 0, err
 }
 
-// albumOf is the album a file belongs to now, or 0.
 func (s store) albumOf(ctx context.Context, path string) (int64, error) {
 	var id sql.NullInt64
 	err := s.db.R.GetContext(ctx, &id, `SELECT album_id FROM library_files WHERE path = ?`, path)
@@ -485,116 +492,59 @@ func (s store) albumOf(ctx context.Context, path string) (int64, error) {
 	return id.Int64, err
 }
 
-// fileByPath is a file's row ID.
 func (s store) fileByPath(ctx context.Context, path string) (int64, error) {
 	var id int64
 	err := s.db.R.GetContext(ctx, &id, `SELECT id FROM library_files WHERE path = ?`, path)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, errNotFound
-	}
-	return id, err
+	return id, mapNoRows(err)
 }
 
-const sqlBatchLimit = 500
-
-// albumsOf returns the current album ID for each path (0 if missing or ungrouped).
 func (s store) albumsOf(ctx context.Context, paths []string) (map[string]int64, error) {
 	out := make(map[string]int64, len(paths))
-	if len(paths) == 0 {
-		return out, nil
-	}
-	uniq := make([]string, 0, len(paths))
 	for _, p := range paths {
-		if _, seen := out[p]; !seen {
-			out[p] = 0
-			uniq = append(uniq, p)
-		}
+		out[p] = 0
 	}
-	for start := 0; start < len(uniq); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(uniq))
-		q, args, err := sqlx.In(`SELECT path, album_id FROM library_files WHERE path IN (?)`, uniq[start:end])
-		if err != nil {
-			return nil, err
-		}
-		var rows []struct {
-			Path    string        `db:"path"`
-			AlbumID sql.NullInt64 `db:"album_id"`
-		}
-		if err := s.db.R.SelectContext(ctx, &rows, q, args...); err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out[r.Path] = r.AlbumID.Int64
-		}
+	type row struct {
+		Path    string        `db:"path"`
+		AlbumID sql.NullInt64 `db:"album_id"`
+	}
+	rows, err := selectIn[row](ctx, s.db.R, `SELECT path, album_id FROM library_files WHERE path IN (?)`, paths)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.Path] = r.AlbumID.Int64
 	}
 	return out, nil
 }
 
-// filesByPaths returns track IDs for existing paths in one batched query.
 func (s store) filesByPaths(ctx context.Context, paths []string) (map[string]int64, error) {
-	out := map[string]int64{}
-	if len(paths) == 0 {
-		return out, nil
+	type row struct {
+		ID   int64  `db:"id"`
+		Path string `db:"path"`
 	}
-	seen := make(map[string]struct{}, len(paths))
-	uniq := make([]string, 0, len(paths))
-	for _, p := range paths {
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			uniq = append(uniq, p)
-		}
+	rows, err := selectIn[row](ctx, s.db.R, `SELECT id, path FROM library_files WHERE path IN (?)`, paths)
+	if err != nil {
+		return nil, err
 	}
-	for start := 0; start < len(uniq); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(uniq))
-		q, args, err := sqlx.In(`SELECT id, path FROM library_files WHERE path IN (?)`, uniq[start:end])
-		if err != nil {
-			return nil, err
-		}
-		var rows []struct {
-			ID   int64  `db:"id"`
-			Path string `db:"path"`
-		}
-		if err := s.db.R.SelectContext(ctx, &rows, q, args...); err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out[r.Path] = r.ID
-		}
+	out := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		out[r.Path] = r.ID
 	}
 	return out, nil
 }
 
-// filesByIDs loads multiple files by ID in one batched query.
 func (s store) filesByIDs(ctx context.Context, ids []int64) (map[int64]*file, error) {
-	out := make(map[int64]*file, len(ids))
-	if len(ids) == 0 {
-		return out, nil
+	rows, err := selectIn[fileRow](ctx, s.db.R, `SELECT `+fileCols+` FROM library_files WHERE id IN (?)`, ids)
+	if err != nil {
+		return nil, err
 	}
-	seen := make(map[int64]struct{}, len(ids))
-	uniq := make([]int64, 0, len(ids))
-	for _, id := range ids {
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			uniq = append(uniq, id)
-		}
+	files, err := decodeFiles(rows)
+	if err != nil {
+		return nil, err
 	}
-	for start := 0; start < len(uniq); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(uniq))
-		q, args, err := sqlx.In(`SELECT `+fileCols+` FROM library_files WHERE id IN (?)`, uniq[start:end])
-		if err != nil {
-			return nil, err
-		}
-		var rows []fileRow
-		if err := s.db.R.SelectContext(ctx, &rows, q, args...); err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			f, err := r.file()
-			if err != nil {
-				return nil, err
-			}
-			out[f.ID] = f
-		}
+	out := make(map[int64]*file, len(files))
+	for _, f := range files {
+		out[f.ID] = f
 	}
 	return out, nil
 }
@@ -603,12 +553,8 @@ func (s store) filesByIDs(ctx context.Context, ids []int64) (map[int64]*file, er
 // without reading any files from disk.
 func (s store) albumTrackPaths(ctx context.Context, albumID int64) (map[int64]string, error) {
 	var exists int
-	err := s.db.R.GetContext(ctx, &exists, `SELECT 1 FROM library_albums WHERE id = ?`, albumID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errNotFound
-	}
-	if err != nil {
-		return nil, err
+	if err := s.db.R.GetContext(ctx, &exists, `SELECT 1 FROM library_albums WHERE id = ?`, albumID); err != nil {
+		return nil, mapNoRows(err)
 	}
 	var rows []struct {
 		ID   int64  `db:"id"`
@@ -624,40 +570,25 @@ func (s store) albumTrackPaths(ctx context.Context, albumID int64) (map[int64]st
 	return out, nil
 }
 
-// albumCovers returns indexed cover_v fingerprints for the given album IDs.
 func (s store) albumCovers(ctx context.Context, ids []int64) (map[int64]string, error) {
-	out := map[int64]string{}
-	if len(ids) == 0 {
-		return out, nil
-	}
-	seen := make(map[int64]struct{}, len(ids))
-	uniq := make([]int64, 0, len(ids))
+	pos := make([]int64, 0, len(ids))
 	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			uniq = append(uniq, id)
+		if id > 0 {
+			pos = append(pos, id)
 		}
 	}
-	for start := 0; start < len(uniq); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(uniq))
-		q, args, err := sqlx.In(`SELECT id, cover_v FROM library_albums WHERE id IN (?)`, uniq[start:end])
-		if err != nil {
-			return nil, err
-		}
-		var rows []struct {
-			ID     int64  `db:"id"`
-			CoverV string `db:"cover_v"`
-		}
-		if err := s.db.R.SelectContext(ctx, &rows, q, args...); err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			if r.CoverV != "" {
-				out[r.ID] = r.CoverV
-			}
+	type row struct {
+		ID     int64  `db:"id"`
+		CoverV string `db:"cover_v"`
+	}
+	rows, err := selectIn[row](ctx, s.db.R, `SELECT id, cover_v FROM library_albums WHERE id IN (?)`, pos)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]string, len(rows))
+	for _, r := range rows {
+		if r.CoverV != "" {
+			out[r.ID] = r.CoverV
 		}
 	}
 	return out, nil

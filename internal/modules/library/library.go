@@ -7,6 +7,7 @@ package library
 import (
 	"context"
 	"embed"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -40,22 +41,13 @@ type Module struct {
 	// coverInputMu bounds allocations while decoding externally supplied artwork.
 	coverInputMu sync.Mutex
 
-	// Every is how often the index walks without being asked. Tests change
-	// it.
-	Every time.Duration
-	// FFmpeg judges and repairs covers.
-	FFmpeg string
-	// MB, Lyrics and HTTP reach the services behind suggestions. Init
-	// points them at the public services, and tests at their own.
-	MB     *musicbrainz.Client
-	Lyrics *lrclib.Client
-	HTTP   *http.Client
-	// Prints identifies audio. It stays nil without an AcoustID key.
-	Prints *acoustid.Client
-	// DeleteWait is how long a delete waits between looks at Navidrome's
-	// missing files. Tests change it.
+	Every      time.Duration
+	FFmpeg     string
+	MB         *musicbrainz.Client
+	Lyrics     *lrclib.Client
+	HTTP       *http.Client
+	Prints     *acoustid.Client
 	DeleteWait time.Duration
-	// afterSlice runs when a run's slice ends. Tests stop a run with it.
 	afterSlice func()
 
 	historyReader libraryport.HistoryReader
@@ -65,36 +57,27 @@ type Module struct {
 	ix            *index
 	jobs          *jobs.System
 	hub           *hub.Hub
-	// covers keeps uploads and the covers changes replaced.
-	covers coverStore
-	// thumbs caches downscaled cover thumbnails in memory and on disk.
-	thumbs *thumbCache
-	// embCache caches the coverMax-scaled embedded copy of uploaded covers.
-	embCache *byteLRU
-	// judgeCache memoizes ffmpeg cover-decode verdicts by (ffmpeg, sha256)
-	// and folder-file stat verdicts with their content hash.
-	judgeMu      sync.Mutex
-	judgeRes     map[string]string
-	judgeFileRes map[string]judgeFileVerdict
-	// transcodes caches MP3 transcodes so the player can seek with ranges.
-	transcodes *transcodeCache
-	sources    *source.Registry
-	lookups    lookups
-	userAgent  string
-	// kick asks for a walk. It holds one signal, so a burst asks once.
-	kick chan struct{}
-	mb   mbProbe
+	covers        coverStore
+	thumbs        *thumbCache
+	embCache      *byteLRU
+	judgeMu       sync.Mutex
+	judgeRes      map[string]string
+	judgeFileRes  map[string]judgeFileVerdict
+	transcodes    *transcodeCache
+	sources       *source.Registry
+	lookups       lookups
+	userAgent     string
+	kick          chan struct{}
+	mb            mbProbe
 
-	mu     sync.Mutex
-	config ConfigReader
-	recs   RecordsReader
-	rules  *tagio.Rules
-	busy   func(dir string) bool
-	scan   func(ctx context.Context) error
-	nav    *Navidrome
-	forget func(ctx context.Context, folder string) (int64, error)
-	// checkedCovers are the covers the port checked lately, which Pin
-	// takes without reading the store.
+	mu            sync.Mutex
+	config        ConfigReader
+	recs          RecordsReader
+	rules         *tagio.Rules
+	busy          func(dir string) bool
+	scan          func(ctx context.Context) error
+	nav           *Navidrome
+	forget        func(ctx context.Context, folder string) (int64, error)
 	checkedCovers map[string]time.Time
 }
 
@@ -110,48 +93,38 @@ func (*Module) Migrations() fs.FS {
 	return sub
 }
 
-// SetHistoryReader makes Clear and retention wait for r to read the history
-// first. main sets it before Init, and only when agents are enabled.
-func (m *Module) SetHistoryReader(r libraryport.HistoryReader) {
-	m.historyReader = r
-}
-
-// SetConfig wires the reader of Navidrome's tag settings. main sets it
-// before Init. Without it the index follows Navidrome's defaults.
-func (m *Module) SetConfig(c ConfigReader) {
+func (m *Module) withLock(fn func()) {
 	m.mu.Lock()
-	m.config = c
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	fn()
 }
 
-// SetRecords wires the downloads' records, which tell each album's source.
-// main sets it before Init. Without it only shelf.txt and the source
-// folders tell.
-func (m *Module) SetRecords(r RecordsReader) {
-	m.mu.Lock()
-	m.recs = r
-	m.mu.Unlock()
+func (m *Module) SetHistoryReader(r libraryport.HistoryReader) { m.historyReader = r }
+func (m *Module) SetConfig(c ConfigReader)                     { m.withLock(func() { m.config = c }) }
+func (m *Module) SetRecords(r RecordsReader)                   { m.withLock(func() { m.recs = r }) }
+func (m *Module) SetBusy(busy func(dir string) bool)           { m.withLock(func() { m.busy = busy }) }
+func (m *Module) SetScanner(scan func(context.Context) error)  { m.withLock(func() { m.scan = scan }) }
+func (m *Module) SetNavidrome(n Navidrome)                     { m.withLock(func() { m.nav = &n }) }
+func (m *Module) SetForget(f func(context.Context, string) (int64, error)) {
+	m.withLock(func() { m.forget = f })
 }
 
-// SetBusy wires the downloads module's report of the folders a download
-// writes in. main sets it before Init. Without it no folder is busy.
-func (m *Module) SetBusy(busy func(dir string) bool) {
-	m.mu.Lock()
-	m.busy = busy
-	m.mu.Unlock()
-}
-
-// SetScanner wires the request for a Navidrome scan after a write.
-func (m *Module) SetScanner(scan func(ctx context.Context) error) {
-	m.mu.Lock()
-	m.scan = scan
-	m.mu.Unlock()
-}
-
-func (m *Module) scanner() func(ctx context.Context) error {
+func (m *Module) scanner() func(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.scan
+}
+
+func (m *Module) navidrome() *Navidrome {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nav
+}
+
+func (m *Module) currentRules() *tagio.Rules {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rules
 }
 
 // Init keeps the music folder's path and the database. The walk reads the
@@ -186,8 +159,6 @@ func (m *Module) Init(d module.Deps) error {
 	return nil
 }
 
-// userAgent names shelf to MusicBrainz and LRCLIB, as both ask, with the
-// configured public URL or the project repository.
 func userAgent(public *url.URL) string {
 	contact := "https://github.com/tikhonp/shelf"
 	if public != nil {
@@ -196,17 +167,13 @@ func userAgent(public *url.URL) string {
 	return "MusicShelf/" + obs.AppVersion + " ( " + contact + " )"
 }
 
-// Routes serves /api/library.
 func (m *Module) Routes(api *echo.Group) { m.routes(api) }
 
-// RequestScan is the downloads module's scanner port, beside Navidrome's.
-// A finished download asks the index to walk soon.
 func (m *Module) RequestScan(context.Context) error {
 	m.Kick()
 	return nil
 }
 
-// Kick asks for a walk now.
 func (m *Module) Kick() {
 	select {
 	case m.kick <- struct{}{}:
@@ -214,26 +181,23 @@ func (m *Module) Kick() {
 	}
 }
 
-// Run removes the temp files a crash left in the middle of a write,
-// settles the changes it cut off, probes the top folders, then walks the
-// music folder at start, every m.Every, and when asked.
+// Run sweeps leftover temp files, settles interrupted changes, probes top
+// folders, then walks the music folder at start, every m.Every, and on Kick.
 func (m *Module) Run(ctx context.Context) error {
-	if n, err := m.transcodes.sweepTmp(); err != nil {
-		m.log.Warn("transcode temp sweep", "error", err)
-	} else if n > 0 {
-		m.log.Info("removed leftover transcode temp files", "count", n)
+	sweep := func(name string, fn func() (int, error)) {
+		if n, err := fn(); err != nil {
+			m.log.Warn(name+" temp sweep", "error", err)
+		} else if n > 0 {
+			m.log.Info("removed leftover "+name+" temp files", "count", n)
+		}
 	}
-	if n, err := m.thumbs.sweepTmp(); err != nil {
-		m.log.Warn("thumbnail temp sweep", "error", err)
-	} else if n > 0 {
-		m.log.Info("removed leftover thumbnail temp files", "count", n)
-	}
+	sweep("transcode", m.transcodes.sweepTmp)
+	sweep("thumbnail", m.thumbs.sweepTmp)
 	removed, err := tagio.Sweep(m.root, os.Getuid())
 	for _, p := range removed {
 		m.log.Info("removed a temp file", "path", p)
 	}
 	if err != nil {
-		// Folders shelf can't read hold none of its temp files.
 		m.log.Warn("temp sweep", "error", err)
 	}
 	if err := m.reconcileAll(ctx); err != nil {
@@ -261,17 +225,70 @@ func (m *Module) Run(ctx context.Context) error {
 		if err := m.ix.walk(ctx); err != nil && ctx.Err() == nil {
 			m.log.Warn("library: index", "error", err)
 		}
-		m.mu.Lock()
-		m.rules = m.ix.current()
-		m.mu.Unlock()
+		m.withLock(func() { m.rules = m.ix.current() })
 		t.Reset(m.Every)
 	}
 }
 
-// currentRules are the rules of the last walk. An opened album is read
-// under them too.
-func (m *Module) currentRules() *tagio.Rules {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.rules
+// MusicBrainzJSON is the answer of GET /api/library/musicbrainz.
+type MusicBrainzJSON struct {
+	OK        bool      `json:"ok"`
+	Message   string    `json:"message"`
+	LatencyMS int64     `json:"latency_ms"`
+	CheckedAt time.Time `json:"checked_at"`
+}
+
+const (
+	textMBDown    = "MusicBrainz is not answering"
+	textMBBusy    = "MusicBrainz is busy"
+	textMBFailing = "MusicBrainz answers with errors"
+
+	mbFresh       = 30 * time.Second
+	mbFailedFresh = 10 * time.Second
+	mbTimeout     = 10 * time.Second
+)
+
+// mbProbe keeps the last probe so concurrent callers share one MusicBrainz ping.
+type mbProbe struct {
+	mu      sync.Mutex
+	last    MusicBrainzJSON
+	timeout time.Duration
+}
+
+func (m *Module) getMusicBrainz(c *echo.Context) error {
+	return c.JSON(http.StatusOK, m.pingMB(c.Request().Context()))
+}
+
+func (m *Module) pingMB(ctx context.Context) MusicBrainzJSON {
+	p := &m.mb
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fresh := mbFresh
+	if !p.last.OK {
+		fresh = mbFailedFresh
+	}
+	if !p.last.CheckedAt.IsZero() && time.Since(p.last.CheckedAt) < fresh {
+		return p.last
+	}
+	timeout := mbTimeout
+	if p.timeout > 0 {
+		timeout = p.timeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	took, err := m.MB.Ping(ctx)
+	out := MusicBrainzJSON{OK: err == nil, LatencyMS: took.Milliseconds(), CheckedAt: time.Now().UTC()}
+	if err != nil {
+		m.log.Warn("musicbrainz: ping", "error", err)
+		out.Message = textMBDown
+		var code *musicbrainz.StatusError
+		switch {
+		case errors.Is(err, musicbrainz.ErrBusy):
+			out.Message = textMBBusy
+		case errors.As(err, &code):
+			out.Message = textMBFailing
+		}
+	}
+	p.last = out
+	return out
 }

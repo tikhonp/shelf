@@ -321,9 +321,6 @@ func TestStatusTexts(t *testing.T) {
 	if got := v.text(); !strings.HasPrefix(got, "https://play.qobuz.com/album/a1\nQobuz\n\n") {
 		t.Errorf("without a title: %q", got)
 	}
-}
-
-func TestSizes(t *testing.T) {
 	for n, want := range map[int64]string{0: "", 512: "512 B", 3072: "3.1 KB", 340_000_000: "340 MB", 1_200_000_000: "1.2 GB", 12_300_000_000: "12 GB"} {
 		if got := size(n); got != want {
 			t.Errorf("size(%d) = %q, want %q", n, got, want)

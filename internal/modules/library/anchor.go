@@ -16,7 +16,6 @@ import (
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
 )
 
-// How an anchor was found, strongest first, and how sure each way is.
 const (
 	byStaged  = "staged"
 	byFiles   = "files"
@@ -28,41 +27,28 @@ const (
 	pStaged  = 0.97
 	pFiles   = 0.95
 	pBarcode = 0.9
-	pISRC    = 0.6 // plus up to 0.3 by the share of codes that agree
-	pSearch  = 0.4 // plus up to 0.4 by the search's score
-	pPrint   = 0.5 // plus up to 0.35 by the share of tracks that agree
-)
+	pISRC    = 0.6
+	pSearch  = 0.4
+	pPrint   = 0.5
 
-// The threshold a release must pass to anchor an album: the same number
-// of tracks, and lengths close enough.
-const (
-	maxTrackDiff = 10.0 // seconds, any one track
-	maxMeanDiff  = 3.0  // seconds, over the album
-	// searchLookups bounds the releases read for one search, since each
-	// costs a second.
+	maxTrackDiff  = 10.0
+	maxMeanDiff   = 3.0
 	searchLookups = 3
-	// isrcLookups bounds the codes asked about.
-	isrcLookups = 3
-	minScore    = 60
+	isrcLookups   = 3
+	minScore      = 60
 )
 
 var liveWord = regexp.MustCompile(`\blive\b`)
 
-// anchor is the one MusicBrainz release an album's release fields come
-// from.
 type anchor struct {
 	ID      string
 	By      string
 	P       float64
 	Release musicbrainz.Release
-	// Matched means the release passed the threshold. Without it the
-	// release's fields stay hidden, and Reason says why.
 	Matched bool
 	Reason  string
-	// Tracks maps each track of the album to its track on the release.
-	Tracks map[int64]releaseTrack
-	// fit is how closely the lengths agree, from 0.85 to 1.
-	fit float64
+	Tracks  map[int64]releaseTrack
+	fit     float64
 }
 
 type releaseTrack struct {
@@ -91,8 +77,6 @@ func (a *anchor) json() *anchorJSON {
 		Matched: a.Matched, Reason: a.Reason}
 }
 
-// mbSuggestions finds the album's anchor and suggests its fields and
-// cover.
 func (m *Module) mbSuggestions(ctx context.Context, s *subject, staged string, col *collector) {
 	if m.MB == nil || len(s.tracks) == 0 {
 		return
@@ -130,10 +114,6 @@ func (m *Module) mbSuggestions(ctx context.Context, s *subject, staged string, c
 	}
 }
 
-// findAnchor tries each way of finding the release in turn. A release
-// named by ID, staged or in the files, is the anchor even when it fails
-// the threshold, because the owner or the files chose it. A release found
-// any other way must pass.
 func (m *Module) findAnchor(ctx context.Context, s *subject, staged string) (*anchor, error) {
 	named := func(id, by string, p float64) (*anchor, error) {
 		r, err := m.MB.Release(ctx, id, s.classical)
@@ -156,10 +136,7 @@ func (m *Module) findAnchor(ctx context.Context, s *subject, staged string) (*an
 	}
 	var errs []error
 	try := func(by string, cands []scored) *anchor {
-		for i, c := range cands {
-			if i >= searchLookups {
-				break
-			}
+		for _, c := range cands[:min(len(cands), searchLookups)] {
 			r, err := m.MB.Release(ctx, c.id, s.classical)
 			if err != nil {
 				if !errors.Is(err, musicbrainz.ErrNotFound) {
@@ -206,19 +183,12 @@ func (m *Module) findAnchor(ctx context.Context, s *subject, staged string) (*an
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
-	// Audio is the last resort, and only once the text lookups have really
-	// found nothing.
 	if a := try(byPrint, m.printed(ctx, s)); a != nil {
 		return a, nil
 	}
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return nil, nil
+	return nil, errors.Join(errs...)
 }
 
-// byISRC asks for the releases of a few of the album's codes and tries
-// them, most shared first.
 func (m *Module) byISRC(ctx context.Context, s *subject, try func(string, []scored) *anchor) (*anchor, error) {
 	var codes []string
 	for _, t := range s.tracks {
@@ -232,8 +202,7 @@ func (m *Module) byISRC(ctx context.Context, s *subject, try func(string, []scor
 	if len(codes) == 0 {
 		return nil, nil
 	}
-	count := map[string]int{}
-	byID := map[string]musicbrainz.Hit{}
+	count, byID := map[string]int{}, map[string]musicbrainz.Hit{}
 	for _, c := range codes {
 		hits, err := m.MB.ISRC(ctx, c)
 		if err != nil {
@@ -248,7 +217,7 @@ func (m *Module) byISRC(ctx context.Context, s *subject, try func(string, []scor
 			}
 		}
 	}
-	var hits []musicbrainz.Hit
+	hits := make([]musicbrainz.Hit, 0, len(byID))
 	for _, h := range byID {
 		hits = append(hits, h)
 	}
@@ -263,9 +232,6 @@ type scored struct {
 	p  float64
 }
 
-// rank keeps the hits with the album's number of tracks, in their order.
-// A search answers how many tracks each release has, so a release that
-// can't pass costs no lookup.
 func rank(hits []musicbrainz.Hit, s *subject, p func(musicbrainz.Hit) float64) []scored {
 	var out []scored
 	for _, h := range hits {
@@ -279,13 +245,34 @@ func rank(hits []musicbrainz.Hit, s *subject, p func(musicbrainz.Hit) float64) [
 	return out
 }
 
-// match pairs the album's tracks with the release's, by disc and track
-// number, else in order, and checks their lengths.
+func lengthFit(tracks []*subjectTrack, diff func(*subjectTrack) (float64, bool)) (float64, string) {
+	var sum float64
+	n := 0
+	for _, t := range tracks {
+		d, ok := diff(t)
+		if !ok {
+			continue
+		}
+		if d > maxTrackDiff {
+			return 0, fmt.Sprintf("Track %d is %s seconds longer or shorter on the release.", t.Track, strconv.Itoa(int(math.Round(d))))
+		}
+		sum += d
+		n++
+	}
+	mean := 0.0
+	if n > 0 {
+		mean = sum / float64(n)
+	}
+	if mean > maxMeanDiff {
+		return 0, fmt.Sprintf("The tracks differ from the release's by %.1f seconds on average.", mean)
+	}
+	return math.Max(0.85, 1-0.05*mean), ""
+}
+
 func (a *anchor) match(s *subject) bool {
-	r := a.Release
 	byNumber := map[[2]int]releaseTrack{}
 	var all []releaseTrack
-	for i, md := range r.Media {
+	for i, md := range a.Release.Media {
 		disc := cmp.Or(md.Position, i+1)
 		for _, t := range md.Tracks {
 			rt := releaseTrack{Disc: disc, Medium: md, Track: t}
@@ -297,8 +284,7 @@ func (a *anchor) match(s *subject) bool {
 		a.Reason = fmt.Sprintf("The release has %d tracks and the album %d.", len(all), len(s.tracks))
 		return false
 	}
-	pairs := map[int64]releaseTrack{}
-	used := map[string]bool{}
+	pairs, used := map[int64]releaseTrack{}, map[string]bool{}
 	for _, t := range s.tracks {
 		rt, ok := byNumber[[2]int{t.Disc, t.Track}]
 		if !ok || used[rt.Track.ID] {
@@ -309,53 +295,36 @@ func (a *anchor) match(s *subject) bool {
 		pairs[t.ID] = rt
 	}
 	if pairs == nil {
-		pairs = map[int64]releaseTrack{}
+		pairs = make(map[int64]releaseTrack, len(s.tracks))
 		for i, t := range s.tracks {
 			pairs[t.ID] = all[i]
 		}
 	}
-	var sum float64
-	n := 0
-	for _, t := range s.tracks {
+	fit, reason := lengthFit(s.tracks, func(t *subjectTrack) (float64, bool) {
 		rt := pairs[t.ID]
 		ms := cmp.Or(rt.Track.Length, rt.Track.Recording.Length)
 		if ms == 0 || t.LengthMS == 0 {
-			continue
+			return 0, false
 		}
-		d := math.Abs(float64(ms-t.LengthMS)) / 1000
-		if d > maxTrackDiff {
-			a.Reason = fmt.Sprintf("Track %d is %s seconds longer or shorter on the release.", t.Track, strconv.Itoa(int(math.Round(d))))
-			return false
-		}
-		sum += d
-		n++
-	}
-	mean := 0.0
-	if n > 0 {
-		mean = sum / float64(n)
-	}
-	if mean > maxMeanDiff {
-		a.Reason = fmt.Sprintf("The tracks differ from the release's by %.1f seconds on average.", mean)
+		return math.Abs(float64(ms-t.LengthMS)) / 1000, true
+	})
+	if reason != "" {
+		a.Reason = reason
 		return false
 	}
-	a.Tracks, a.Matched, a.Reason = pairs, true, ""
-	a.fit = math.Max(0.85, 1-0.05*mean)
+	a.Tracks, a.Matched, a.Reason, a.fit = pairs, true, "", fit
 	return true
 }
 
-// releaseSuggestions are a matched release's fields. Release fields carry
-// the anchor, so a Save can refuse two releases. The per-track IDs fill
-// every track at once.
 func releaseSuggestions(s *subject, a *anchor) []cand {
-	r := a.Release
-	p := a.P * a.fit
+	r, p := a.Release, a.P*a.fit
 	var out []cand
 	album := func(field string, vs ...string) {
-		var anchor string
+		var anc string
 		if isReleaseField(field) {
-			anchor = a.ID
+			anc = a.ID
 		}
-		out = append(out, cand{field: field, values: vs, source: srcMB, p: p, anchor: anchor})
+		out = append(out, cand{field: field, values: vs, source: srcMB, p: p, anchor: anc})
 	}
 	album("album", r.Title)
 	album("albumartist", r.ArtistCredit.String())
@@ -381,14 +350,12 @@ func releaseSuggestions(s *subject, a *anchor) []cand {
 	}
 	fills := map[string]map[int64][]string{}
 	fill := func(field string, id int64, vs ...string) {
-		vs = cleanValues(vs)
-		if len(vs) == 0 {
-			return
+		if vs = cleanValues(vs); len(vs) > 0 {
+			if fills[field] == nil {
+				fills[field] = map[int64][]string{}
+			}
+			fills[field][id] = vs
 		}
-		if fills[field] == nil {
-			fills[field] = map[int64][]string{}
-		}
-		fills[field][id] = vs
 	}
 	for _, t := range s.tracks {
 		rt := a.Tracks[t.ID]
@@ -416,8 +383,6 @@ func releaseSuggestions(s *subject, a *anchor) []cand {
 		}
 	}
 	for field, byTrack := range fills {
-		// A fill that misses a track would leave it with the old release's
-		// ID, so shelf offers it only whole.
 		if len(byTrack) == len(s.tracks) {
 			out = append(out, cand{field: field, tracks: byTrack, source: srcMB, p: p, anchor: a.ID})
 		}
@@ -425,28 +390,24 @@ func releaseSuggestions(s *subject, a *anchor) []cand {
 	return out
 }
 
-// foldText makes names comparable: lowercase, plain quotes and dashes,
-// letters and digits only, single spaces.
 func foldText(s string) string {
 	s = tagio.Fold(s)
 	var b strings.Builder
 	space := false
 	for _, r := range s {
-		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			if space && b.Len() > 0 {
 				b.WriteByte(' ')
 			}
 			space = false
 			b.WriteRune(r)
-		default:
+		} else {
 			space = true
 		}
 	}
 	return b.String()
 }
 
-// similarity is the share of words two names have in common, from 0 to 1.
 func similarity(a, b string) float64 {
 	wa, wb := strings.Fields(foldText(a)), strings.Fields(foldText(b))
 	if len(wa) == 0 || len(wb) == 0 {

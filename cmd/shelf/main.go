@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
-	_ "time/tzdata" // the alpine image may lack zone files for SHELF_TIMEZONE
+	_ "time/tzdata"
 
 	"github.com/tikhonp/shelf/internal/modules/agents"
 	"github.com/tikhonp/shelf/internal/modules/applemusic"
@@ -39,18 +39,10 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/obs"
 )
 
-// modules are the enabled modules, in migration order. main wires their
-// ports here: the bot is the downloads module's notifier, Navidrome and the
-// library index both hear when downloads end, Navidrome's tag settings
-// reach the library, and the library's writes keep out of the folders
-// downloads work in and ask Navidrome for a scan. A deleted folder's
-// downloads are forgotten, and Navidrome forgets its tracks. The downloads'
-// records tell the library each album's source.
+const healthTimeout = 3 * time.Second
+
 func modules(cfg *config.Config) []module.Module {
-	dl := downloads.New()
-	nav := navidrome.New()
-	lib := library.New()
-	agent := agents.New()
+	dl, nav, lib, agent := downloads.New(), navidrome.New(), library.New(), agents.New()
 	agent.SetLibrary(lib.Port())
 	if cfg.AgentEnabled {
 		lib.SetHistoryReader(agent)
@@ -84,7 +76,6 @@ func modules(cfg *config.Config) []module.Module {
 	return ms
 }
 
-// scanners passes a finished download to each of them.
 type scanners []downloads.Scanner
 
 func (ss scanners) RequestScan(ctx context.Context) error {
@@ -95,8 +86,6 @@ func (ss scanners) RequestScan(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// downloadRecords hands the downloads' records to the library in the
-// library's own type.
 func downloadRecords(svc *downloads.Service) library.RecordsReader {
 	return func(ctx context.Context) ([]library.Record, error) {
 		recs, err := svc.Records(ctx)
@@ -105,15 +94,15 @@ func downloadRecords(svc *downloads.Service) library.RecordsReader {
 		}
 		out := make([]library.Record, len(recs))
 		for i, r := range recs {
-			out[i] = library.Record{Source: r.Ref.Source, Kind: string(r.Ref.Kind), ItemID: r.Ref.ID, Folder: r.Path,
-				DownloadID: r.DownloadID, Quality: r.Quality, Imported: r.Imported, At: r.At}
+			out[i] = library.Record{
+				Source: r.Ref.Source, Kind: string(r.Ref.Kind), ItemID: r.Ref.ID, Folder: r.Path,
+				DownloadID: r.DownloadID, Quality: r.Quality, Imported: r.Imported, At: r.At,
+			}
 		}
 		return out, nil
 	}
 }
 
-// navidromeConfig hands the navidrome module's settings to the library in
-// the library's own types.
 func navidromeConfig(nav *navidrome.Module) library.ConfigReader {
 	return func(ctx context.Context) (tagio.NavidromeConfig, error) {
 		c, err := nav.Config(ctx)
@@ -159,9 +148,7 @@ const usage = `Usage:
   shelf version
 `
 
-func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
-}
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -169,17 +156,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return cli{lookup: os.LookupEnv, stdin: os.Stdin, stdout: stdout, stderr: stderr, modules: modules}.run(ctx, args)
 }
 
-// cli is one run of the command line. Its environment, output and modules
-// are fields, so tests run every command in-process.
 type cli struct {
 	passwordReader func(string) (string, error)
 	stdin          io.Reader
 	lookup         func(string) (string, bool)
-	stdout         io.Writer
-	stderr         io.Writer
+	stdout, stderr io.Writer
 	modules        func(*config.Config) []module.Module
-	// listening, when set, hears the address serve listens on.
-	listening func(net.Addr)
+	listening      func(net.Addr)
 }
 
 func (c cli) run(ctx context.Context, args []string) int {
@@ -220,28 +203,23 @@ func (c cli) serve(ctx context.Context) int {
 	for _, w := range cfg.Warnings() {
 		log.Warn(w)
 	}
-
 	app, err := platform.Open(cfg, log, c.modules(cfg)...)
 	if err != nil {
 		log.Error("start", "error", err)
 		return 1
 	}
 	defer func() { _ = app.Close() }()
-
-	// A failing migration keeps the previous schema and stops the start.
 	if err := app.Migrate(ctx); err != nil {
 		log.Error("migrate", "error", err)
 		return 1
 	}
-
 	log.Info("starting", "version", obs.AppVersion, "listen", cfg.HTTPAddr, "modules", len(app.Modules))
-	err = app.Serve(ctx, func(a net.Addr) {
+	if err := app.Serve(ctx, func(a net.Addr) {
 		log.Info("listening", "addr", a.String())
 		if c.listening != nil {
 			c.listening(a)
 		}
-	})
-	if err != nil {
+	}); err != nil {
 		log.Error("serve", "error", err)
 		return 1
 	}
@@ -249,14 +227,9 @@ func (c cli) serve(ctx context.Context) int {
 	return 0
 }
 
-// healthcheck asks the server in this container whether it is healthy. The
-// image has no curl, so compose runs this. It reads only SHELF_HTTP_ADDR,
-// so a broken configuration shows as an unhealthy server and not as a
-// failing check.
 func (c cli) healthcheck(ctx context.Context) int {
 	addr, ok := c.lookup("SHELF_HTTP_ADDR")
-	addr = strings.TrimSpace(addr)
-	if !ok || addr == "" {
+	if addr = strings.TrimSpace(addr); !ok || addr == "" {
 		addr = ":8080"
 	}
 	_, port, err := net.SplitHostPort(addr)
@@ -284,11 +257,7 @@ func (c cli) healthcheck(ctx context.Context) int {
 	return 0
 }
 
-const healthTimeout = 3 * time.Second
-
 func (c cli) manage(ctx context.Context, args []string) int {
-	// tags only reads one file, so it opens neither the configuration nor
-	// the database.
 	if len(args) == 2 && args[0] == "tags" {
 		if err := printTags(c.stdout, args[1]); err != nil {
 			sayln(c.stderr, err)
@@ -340,14 +309,20 @@ func (c cli) manage(ctx context.Context, args []string) int {
 		sayf(c.stderr, "unknown manage command\n\n%s", usage)
 		return 2
 	}
-
 	cfg, err := config.Load(c.lookup)
 	if err != nil {
 		sayf(c.stderr, "invalid configuration:\n%v\n", err)
 		return 1
 	}
 	log := slog.New(slog.NewTextHandler(c.stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	app, err := platform.Open(cfg, log, c.modules(cfg)...)
+	ms := c.modules(cfg)
+	// manage runs one-off commands without Serve, so Qobuz's Run never starts.
+	for _, m := range ms {
+		if qm, ok := m.(*qobuz.Module); ok {
+			qm.StartWait = 0
+		}
+	}
+	app, err := platform.Open(cfg, log, ms...)
 	if err != nil {
 		sayln(c.stderr, err)
 		return 1
@@ -360,8 +335,18 @@ func (c cli) manage(ctx context.Context, args []string) int {
 	return 0
 }
 
-// parseDownload reads download's arguments: one link, and the flags in any
-// place.
+func downloadsModule(app *platform.App) (*downloads.Module, error) {
+	m, ok := app.Module(downloads.Name)
+	if !ok {
+		return nil, errors.New("the downloads module is not enabled")
+	}
+	dm := m.(*downloads.Module)
+	if !dm.Enabled() {
+		return nil, errors.New("downloads are not enabled; set SHELF_DOWNLOADS_ENABLED=true")
+	}
+	return dm, nil
+}
+
 func parseDownload(args []string) (downloads.QueueRequest, error) {
 	r := downloads.QueueRequest{Origin: downloads.OriginCLI}
 	for i := 0; i < len(args); i++ {
@@ -390,16 +375,10 @@ func parseDownload(args []string) (downloads.QueueRequest, error) {
 	return r, nil
 }
 
-// download queues a download with origin cli. The running server's pool
-// picks it up at its next poll.
 func (c cli) download(ctx context.Context, app *platform.App, r downloads.QueueRequest) error {
-	m, ok := app.Module(downloads.Name)
-	if !ok {
-		return errors.New("the downloads module is not enabled")
-	}
-	dm := m.(*downloads.Module)
-	if !dm.Enabled() {
-		return errors.New("downloads are not enabled; set SHELF_DOWNLOADS_ENABLED=true")
+	dm, err := downloadsModule(app)
+	if err != nil {
+		return err
 	}
 	d, err := dm.Service().Queue(ctx, r)
 	if err != nil {
@@ -413,13 +392,24 @@ func (c cli) download(ctx context.Context, app *platform.App, r downloads.QueueR
 	return nil
 }
 
-// Output to the terminal is best effort.
+func (c cli) importQobuzDB(ctx context.Context, app *platform.App, cfg *config.Config, log *slog.Logger, file string) error {
+	dm, err := downloadsModule(app)
+	if err != nil {
+		return err
+	}
+	r, err := qobuz.Import(ctx, file, cfg, dm.Service(), log)
+	if err != nil {
+		return err
+	}
+	sayf(c.stdout, "Read %d rows: %d added, %d already on record, %d of another kind, %d with a path outside the music folder.\n",
+		r.Rows, r.Added, r.Kept, r.OtherKinds, r.Outside)
+	return nil
+}
+
 func say(w io.Writer, a ...any)                 { _, _ = fmt.Fprint(w, a...) }
 func sayln(w io.Writer, a ...any)               { _, _ = fmt.Fprintln(w, a...) }
 func sayf(w io.Writer, format string, a ...any) { _, _ = fmt.Fprintf(w, format, a...) }
 
-// printStatus lists every migration and names each module that has none, so
-// the output shows every module even when no module has a migration.
 func printStatus(w io.Writer, st []db.MigrationStatus, modules []module.Module) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	sayln(tw, "MODULE\tVERSION\tSTATE\tFILE")

@@ -1,9 +1,11 @@
 package library
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -56,26 +58,40 @@ func (m *Module) postIndex(c *echo.Context) error {
 	return c.JSON(http.StatusAccepted, m.ix.status())
 }
 
-// albumJSON is an album as the list shows it.
+func httpNotFound(err error, what string) error {
+	if errors.Is(err, errNotFound) {
+		return echo.NewHTTPError(http.StatusNotFound, "no such "+what)
+	}
+	return err
+}
+
+func decodeConfirm(c *echo.Context) ([]string, error) {
+	var b struct {
+		Confirm []string `json:"confirm"`
+	}
+	if err := json.NewDecoder(c.Request().Body).Decode(&b); err != nil && !errors.Is(err, io.EOF) {
+		return nil, echo.NewHTTPError(http.StatusBadRequest, "the body is not JSON")
+	}
+	return b.Confirm, nil
+}
+
 type albumJSON struct {
-	ID       int64   `json:"id"`
-	Folder   string  `json:"folder"`
-	Title    string  `json:"title"`
-	Artist   string  `json:"artist"`
-	Year     int     `json:"year"`
-	Tracks   int     `json:"tracks"`
-	Quality  string  `json:"quality"`
-	Duration float64 `json:"duration"` // seconds
-	Size     int64   `json:"size"`
-	AddedAt  string  `json:"added_at"`
-	// NavidromeID is the album's ID in Navidrome.
-	NavidromeID string `json:"navidrome_id"`
-	HasMBID     bool   `json:"has_mbid"`
-	// Lamp is true when the album has an issue that isn't style only.
-	Lamp   bool        `json:"lamp"`
-	Issues []Issue     `json:"issues"`
-	Source AlbumSource `json:"source"`
-	CoverV string      `json:"cover_v,omitempty"`
+	ID          int64       `json:"id"`
+	Folder      string      `json:"folder"`
+	Title       string      `json:"title"`
+	Artist      string      `json:"artist"`
+	Year        int         `json:"year"`
+	Tracks      int         `json:"tracks"`
+	Quality     string      `json:"quality"`
+	Duration    float64     `json:"duration"`
+	Size        int64       `json:"size"`
+	AddedAt     string      `json:"added_at"`
+	NavidromeID string      `json:"navidrome_id"`
+	HasMBID     bool        `json:"has_mbid"`
+	Lamp        bool        `json:"lamp"`
+	Issues      []Issue     `json:"issues"`
+	Source      AlbumSource `json:"source"`
+	CoverV      string      `json:"cover_v,omitempty"`
 }
 
 func toJSON(r albumRow) albumJSON {
@@ -85,7 +101,6 @@ func toJSON(r albumRow) albumJSON {
 	if err := json.Unmarshal([]byte(r.Issues), &j.Issues); err != nil || j.Issues == nil {
 		j.Issues = []Issue{}
 	}
-	// A row the walk hasn't reached since the migration has no source yet.
 	_ = json.Unmarshal([]byte(r.SourceInfo), &j.Source)
 	return j
 }
@@ -172,31 +187,22 @@ type sourceCountJSON struct {
 	Albums int    `json:"albums"`
 }
 
-// filtersJSON is what the filter menu offers, with each entry's albums.
 type filtersJSON struct {
-	Albums  int         `json:"albums"`
-	Issues  int         `json:"issues"`
-	NoMBID  int         `json:"no_mbid"`
-	Kinds   []countJSON `json:"kinds"`
-	Folders []countJSON `json:"folders"`
-	// Sources lists the registered sources that have albums.
-	Sources []sourceCountJSON `json:"sources"`
-	// NoSource counts the albums no source is known for.
-	NoSource int `json:"no_source"`
-	// Types lists the release types the albums hold, and "none" for the
-	// albums with no type.
-	Types []countJSON `json:"types"`
+	Albums   int               `json:"albums"`
+	Issues   int               `json:"issues"`
+	NoMBID   int               `json:"no_mbid"`
+	Kinds    []countJSON       `json:"kinds"`
+	Folders  []countJSON       `json:"folders"`
+	Sources  []sourceCountJSON `json:"sources"`
+	NoSource int               `json:"no_source"`
+	Types    []countJSON       `json:"types"`
 }
 
-// releaseType reads a filter by release type. Types are lower case, as
-// MusicBrainz writes them. Navidrome splits a type on commas, so no type
-// holds one.
 func releaseType(t string) (string, bool) {
 	t = strings.ToLower(strings.TrimSpace(t))
 	return t, !strings.ContainsFunc(t, func(r rune) bool { return r == ',' || unicode.IsControl(r) })
 }
 
-// validSource is a filter by a registered source, or by none.
 func (m *Module) validSource(id string) bool {
 	if id == "" || id == "none" {
 		return true
@@ -209,8 +215,7 @@ func (m *Module) validSource(id string) bool {
 }
 
 func (m *Module) filters(c *echo.Context) error {
-	ctx := c.Request().Context()
-	n, err := m.store.counts(ctx)
+	n, err := m.store.counts(c.Request().Context())
 	if err != nil {
 		return err
 	}
@@ -233,7 +238,6 @@ func (m *Module) filters(c *echo.Context) error {
 	for t, a := range n.Types {
 		out.Types = append(out.Types, countJSON{Name: t, Albums: a})
 	}
-	// None comes last, after the types by name.
 	slices.SortFunc(out.Types, func(a, b countJSON) int {
 		if (a.Name == "none") != (b.Name == "none") {
 			if a.Name == "none" {
@@ -246,16 +250,12 @@ func (m *Module) filters(c *echo.Context) error {
 	return c.JSON(http.StatusOK, out)
 }
 
-// keyField is a field Navidrome reads, with the key shelf adds for it.
 type keyField struct {
 	Name  string `json:"name"`
 	Key   string `json:"key"`
 	Multi bool   `json:"multi"`
 }
 
-// keys lists the fields Navidrome reads. The editor uses it to place a custom
-// key before any file holds it, to find the field a typed key edits, and to
-// give list fields several values.
 func (m *Module) keys(c *echo.Context) error {
 	out := []keyField{}
 	for _, f := range tagio.Fields() {
@@ -272,10 +272,8 @@ func idParam(c *echo.Context, what string) (int64, error) {
 	return id, nil
 }
 
-// keyJSON is one tag of a file.
 type keyJSON struct {
-	Key string `json:"key"`
-	// Fields are the Navidrome fields the key feeds.
+	Key      string   `json:"key"`
 	Fields   []string `json:"fields,omitempty"`
 	Values   []string `json:"values"`
 	ReadOnly bool     `json:"read_only,omitempty"`
@@ -287,20 +285,17 @@ type pictureJSON struct {
 	Description string `json:"description"`
 }
 
-// trackJSON is one file of an opened album, as read now.
 type trackJSON struct {
-	ID       int64   `json:"id"`
-	Path     string  `json:"path"`
-	Disc     int     `json:"disc"`
-	Track    int     `json:"track"`
-	Title    string  `json:"title"`
-	Artist   string  `json:"artist"`
-	Duration float64 `json:"duration"`
-	Quality  string  `json:"quality"`
-	Format   string  `json:"format"`
-	Size     int64   `json:"size"`
-	// Revision goes back with a Save, so a file changed since is a
-	// conflict.
+	ID       int64         `json:"id"`
+	Path     string        `json:"path"`
+	Disc     int           `json:"disc"`
+	Track    int           `json:"track"`
+	Title    string        `json:"title"`
+	Artist   string        `json:"artist"`
+	Duration float64       `json:"duration"`
+	Quality  string        `json:"quality"`
+	Format   string        `json:"format"`
+	Size     int64         `json:"size"`
 	Revision string        `json:"revision"`
 	Error    string        `json:"error"`
 	Issues   []Issue       `json:"issues"`
@@ -312,13 +307,9 @@ type trackJSON struct {
 type detailJSON struct {
 	albumJSON
 	Tracks []trackJSON `json:"tracks"`
-	// Stale is true when the files changed since the index read them. A walk
-	// is asked for, and the list catches up after it.
-	Stale bool `json:"stale"`
+	Stale  bool        `json:"stale"`
 }
 
-// get opens an album. Its files are read again now, so the editor never
-// shows what the index read before another tool changed them.
 func (m *Module) get(c *echo.Context) error {
 	id, err := idParam(c, "album")
 	if err != nil {
@@ -326,11 +317,8 @@ func (m *Module) get(c *echo.Context) error {
 	}
 	ctx := c.Request().Context()
 	out, opened, err := m.openAlbum(ctx, id)
-	if errors.Is(err, errNotFound) {
-		return echo.NewHTTPError(http.StatusNotFound, "no such album")
-	}
 	if err != nil {
-		return err
+		return httpNotFound(err, "album")
 	}
 	if bad := m.badCoversFor(ctx, out.Folder, opened.paths, opened.frontPaths); bad != nil {
 		out.Issues = append(out.Issues, Issue{Kind: BadCover, Fields: bad})
@@ -342,18 +330,12 @@ func (m *Module) get(c *echo.Context) error {
 	return c.JSON(http.StatusOK, out)
 }
 
-// openedAlbum is what openAlbum read beside the editor's answer.
 type openedAlbum struct {
-	// paths are the files read now.
-	paths []string
-	// frontPaths are the paths of tracks with an embedded front cover.
+	paths      []string
 	frontPaths []string
-	// front holds the tracks with a front cover.
-	front map[int64]bool
+	front      map[int64]bool
 }
 
-// openAlbum reads an album's files now and runs the checks on them, except
-// the ffmpeg one, which the caller asks for.
 func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlbum, error) {
 	opened := openedAlbum{front: map[int64]bool{}}
 	row, err := m.store.album(ctx, id)
@@ -411,13 +393,7 @@ func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlb
 		out.Tracks = append(out.Tracks, tj)
 	}
 	slices.SortFunc(out.Tracks, func(a, b trackJSON) int {
-		if a.Disc != b.Disc {
-			return a.Disc - b.Disc
-		}
-		if a.Track != b.Track {
-			return a.Track - b.Track
-		}
-		return strings.Compare(a.Path, b.Path)
+		return cmp.Or(cmp.Compare(a.Disc, b.Disc), cmp.Compare(a.Track, b.Track), strings.Compare(a.Path, b.Path))
 	})
 	if len(fresh) > 0 {
 		a, err := m.recheck(ctx, row, fresh, rules)
@@ -428,8 +404,7 @@ func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlb
 		if out.Issues == nil {
 			out.Issues = []Issue{}
 		}
-		out.Lamp = a.lamp()
-		out.CoverV = a.CoverV
+		out.Lamp, out.CoverV = a.lamp(), a.CoverV
 	}
 	for _, f := range fresh {
 		opened.paths = append(opened.paths, f.Path)
@@ -440,8 +415,6 @@ func (m *Module) openAlbum(ctx context.Context, id int64) (detailJSON, openedAlb
 	return out, opened, nil
 }
 
-// recheck runs the album checks on files read now. The split check needs
-// the other albums of the folder, which come from the index.
 func (m *Module) recheck(ctx context.Context, row albumRow, fresh []*file, rules *tagio.Rules) (*album, error) {
 	a := &album{Folder: row.Folder, AlbumID: row.NDID, Files: fresh}
 	a.summarize()
@@ -461,8 +434,7 @@ func (m *Module) recheck(ctx context.Context, row albumRow, fresh []*file, rules
 		if err != nil {
 			return nil, err
 		}
-		files = slices.DeleteFunc(files, func(f *file) bool { return f.Error != "" })
-		if len(files) > 0 {
+		if files = slices.DeleteFunc(files, func(f *file) bool { return f.Error != "" }); len(files) > 0 {
 			all = append(all, &album{Folder: o.Folder, AlbumID: o.NDID, Files: files})
 		}
 	}
@@ -471,11 +443,8 @@ func (m *Module) recheck(ctx context.Context, row albumRow, fresh []*file, rules
 	return a, nil
 }
 
-// folderImagesMeta lists the image files in folders with their stat metadata,
-// as the walk does.
 func folderImagesMeta(root string, dirs []string) (map[string][]string, map[string][]imageEntry) {
-	out := map[string][]string{}
-	meta := map[string][]imageEntry{}
+	out, meta := map[string][]string{}, map[string][]imageEntry{}
 	for _, d := range dirs {
 		checker, skipAll := ignoreForDir(root, d)
 		if skipAll {
@@ -500,15 +469,11 @@ func folderImagesMeta(root string, dirs []string) (map[string][]string, map[stri
 	return out, meta
 }
 
-// audioTypes are the media types the player gets, by format. Go's own
-// table lacks most of them.
 var audioTypes = map[string]string{
 	"flac": "audio/flac", "m4a": "audio/mp4", "mp3": "audio/mpeg", "ogg": "audio/ogg", "opus": "audio/ogg",
 	"wav": "audio/wav", "aiff": "audio/aiff", "wma": "audio/x-ms-wma",
 }
 
-// transcode serves a cached 256 kbps MP3 with byte ranges, for a browser that
-// can't play the track's own format.
 func (m *Module) transcode(c *echo.Context, rel string, fh *os.File, st os.FileInfo) error {
 	key := transcodeKey(rel, st.Size(), st.ModTime())
 	tf, err := m.transcodes.openPrepared(c.Request().Context(), key, func() (func(context.Context, string) error, func(), error) {
@@ -533,30 +498,21 @@ func (m *Module) transcode(c *echo.Context, rel string, fh *os.File, st os.FileI
 	w := c.Response()
 	w.Header().Set("Content-Type", audioTypes["mp3"])
 	w.Header().Set("Cache-Control", "private, no-cache")
-	// ETag keys revalidation and If-Range to the exact source version even when
-	// a track changes within the same second.
 	w.Header().Set("ETag", `"`+key+`"`)
 	name := strings.TrimSuffix(path.Base(rel), path.Ext(rel)) + ".mp3"
 	http.ServeContent(w, c.Request(), name, st.ModTime(), tf)
 	return nil
 }
 
-// audio serves a track's file as it is, with ranges, for the player, or
-// transcoded to a cached MP3 with ranges on ?transcode=1.
 func (m *Module) audio(c *echo.Context) error {
 	id, err := idParam(c, "track")
 	if err != nil {
 		return err
 	}
 	f, err := m.store.fileByID(c.Request().Context(), id)
-	if errors.Is(err, errNotFound) {
-		return echo.NewHTTPError(http.StatusNotFound, "no such track")
-	}
 	if err != nil {
-		return err
+		return httpNotFound(err, "track")
 	}
-	// The index never holds a symlink, and a file or parent directory swapped
-	// for one since is not served.
 	fh, st, err := openNoFollowUnder(m.root, f.Path)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusNotFound, "the track's file is gone")
@@ -565,12 +521,227 @@ func (m *Module) audio(c *echo.Context) error {
 	if c.QueryParam("transcode") != "" {
 		return m.transcode(c, f.Path, fh, st)
 	}
-	ft := tagio.FormatOf(f.Path)
 	w := c.Response()
-	if ft != nil {
+	if ft := tagio.FormatOf(f.Path); ft != nil {
 		w.Header().Set("Content-Type", audioTypes[ft.Name])
 	}
 	w.Header().Set("Cache-Control", "private, no-cache")
 	http.ServeContent(w, c.Request(), path.Base(f.Path), st.ModTime(), fh)
 	return nil
+}
+
+type changeJSON struct {
+	Origin     *string          `json:"origin"`
+	Author     string           `json:"author"`
+	AuthorID   *string          `json:"author_id"`
+	ID         int64            `json:"id"`
+	Kind       string           `json:"kind"`
+	Target     *int64           `json:"target"`
+	AlbumID    int64            `json:"album_id"`
+	Folder     string           `json:"folder"`
+	Title      string           `json:"title"`
+	Artist     string           `json:"artist"`
+	State      string           `json:"state"`
+	Reason     string           `json:"reason"`
+	Error      string           `json:"error"`
+	Undone     bool             `json:"undone"`
+	Tags       int              `json:"tags"`
+	Cover      bool             `json:"cover"`
+	Tracks     int              `json:"tracks"`
+	Conflicts  []conflictJSON   `json:"conflicts"`
+	JobID      *int64           `json:"job_id"`
+	CreatedAt  string           `json:"created_at"`
+	FinishedAt *string          `json:"finished_at"`
+	Files      []changeFileJSON `json:"files,omitempty"`
+	Run        *runSummaryJSON  `json:"run,omitempty"`
+	Deleted    *storedDelete    `json:"deleted,omitempty"`
+}
+
+type conflictJSON struct {
+	Path string `json:"path"`
+	Key  string `json:"key"`
+}
+
+type changeFileJSON struct {
+	TrackID     int64           `json:"track_id"`
+	Path        string          `json:"path"`
+	Kind        string          `json:"kind"`
+	Written     bool            `json:"written"`
+	Revision    string          `json:"revision"`
+	Keys        []keyChangeJSON `json:"keys"`
+	CoverBefore string          `json:"cover_before"`
+	CoverAfter  string          `json:"cover_after"`
+}
+
+type keyChangeJSON struct {
+	Key    string   `json:"key"`
+	Before []string `json:"before"`
+	After  []string `json:"after"`
+}
+
+func (m *Module) changeJSON(ctx context.Context, c changeRow) changeJSON {
+	return m.changesJSON(ctx, []changeRow{c})[0]
+}
+
+func (m *Module) changesJSON(ctx context.Context, rows []changeRow) []changeJSON {
+	out := make([]changeJSON, len(rows))
+	if len(rows) == 0 {
+		return out
+	}
+	firstPaths := make([]string, 0, len(rows))
+	rowFirstPath := make([]string, len(rows))
+	runCheckIDs := make([]int64, 0, len(rows))
+
+	for i, c := range rows {
+		j := changeJSON{Origin: c.Origin, Author: cmp.Or(c.Author, "Unknown"), AuthorID: c.AuthorID, ID: c.ID, Kind: c.Kind,
+			Target: c.Target, AlbumID: c.AlbumID, Folder: c.Folder, Title: c.Title, Artist: c.Artist, State: c.State,
+			Reason: c.Reason, Error: c.Error, Undone: c.Undone, Tags: c.Tags, JobID: c.JobID,
+			CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339), Conflicts: []conflictJSON{}}
+		if !c.FinishedAt.IsZero() {
+			s := c.FinishedAt.UTC().Format(time.RFC3339)
+			j.FinishedAt = &s
+		}
+		if _ = json.Unmarshal([]byte(c.Conflicts), &j.Conflicts); j.Conflicts == nil {
+			j.Conflicts = []conflictJSON{}
+		}
+		if c.Kind == KindDelete {
+			var sd storedDelete
+			if json.Unmarshal([]byte(c.Request), &sd) == nil {
+				if sd.Albums == nil {
+					sd.Albums = []deletedAlbum{}
+				}
+				j.Deleted = &sd
+			}
+			out[i] = j
+			continue
+		}
+		var sc struct {
+			Files []struct {
+				Path  string          `json:"path"`
+				Cover json.RawMessage `json:"cover,omitempty"`
+			} `json:"files"`
+			Folder []json.RawMessage `json:"folder,omitempty"`
+		}
+		if json.Unmarshal([]byte(c.Request), &sc) == nil {
+			j.Cover = len(sc.Folder) > 0 || slices.ContainsFunc(sc.Files, func(f struct {
+				Path  string          `json:"path"`
+				Cover json.RawMessage `json:"cover,omitempty"`
+			}) bool {
+				return len(f.Cover) > 0 && string(f.Cover) != "null"
+			})
+			j.Tracks = len(sc.Files)
+			if len(sc.Files) > 0 {
+				rowFirstPath[i] = sc.Files[0].Path
+				firstPaths = append(firstPaths, sc.Files[0].Path)
+			}
+		}
+		runCheckIDs = append(runCheckIDs, c.ID)
+		out[i] = j
+	}
+	if len(firstPaths) > 0 {
+		if albumByPath, err := m.store.albumsOf(ctx, firstPaths); err == nil {
+			for i, p := range rowFirstPath {
+				if id := albumByPath[p]; id != 0 {
+					out[i].AlbumID = id
+				}
+			}
+		}
+	}
+	if len(runCheckIDs) > 0 {
+		if runs, err := m.store.runSummaries(ctx, runCheckIDs); err != nil {
+			m.log.Error("library: read runs", "error", err)
+		} else {
+			for i, c := range rows {
+				if r := runs[c.ID]; r != nil {
+					out[i].Run = r
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (m *Module) publishChange(ctx context.Context, c changeRow) {
+	if m.hub != nil {
+		m.hub.Publish(ChangeTopic, m.changeJSON(ctx, c))
+	}
+}
+
+func (m *Module) getChange(c *echo.Context) error {
+	id, err := idParam(c, "change")
+	if err != nil {
+		return err
+	}
+	album, err := intParam(c, "album", 0, 1, 1<<62)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	row, err := m.store.change(ctx, m.store.db.R, id)
+	if err != nil {
+		return httpNotFound(err, "change")
+	}
+	out := m.changeJSON(ctx, row)
+	if err := m.scopeRunTags(ctx, &out, int64(album)); err != nil {
+		return err
+	}
+	var files []changeFile
+	if out.Run != nil {
+		files, err = m.runFiles(ctx, id, int64(album))
+	} else {
+		files, err = m.store.changeFiles(ctx, id)
+	}
+	if err != nil {
+		return err
+	}
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path
+	}
+	trackIDs, _ := m.store.filesByPaths(ctx, paths)
+	out.Files = make([]changeFileJSON, 0, len(files))
+	for _, f := range files {
+		out.Files = append(out.Files, changeFileJSON{Path: f.Path, Kind: f.Kind, Written: f.Written, Revision: f.Revision,
+			Keys: diffKeys(f.Before, f.After), CoverBefore: f.CoverBefore, CoverAfter: f.CoverAfter, TrackID: trackIDs[f.Path]})
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+func (m *Module) scopeRunTags(ctx context.Context, c *changeJSON, album int64) error {
+	if c.Run == nil || album <= 0 {
+		return nil
+	}
+	n, err := m.store.runAlbumTags(ctx, c.ID, album)
+	if err != nil {
+		return err
+	}
+	c.Tags = n
+	return nil
+}
+
+func diffKeys(before, after map[string][]string) []keyChangeJSON {
+	var keys []string
+	for k, v := range after {
+		if !slices.Equal(before[k], v) {
+			keys = append(keys, k)
+		}
+	}
+	for k := range before {
+		if _, ok := after[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	out := make([]keyChangeJSON, len(keys))
+	for i, k := range keys {
+		out[i] = keyChangeJSON{Key: k, Before: nonNil(before[k]), After: nonNil(after[k])}
+	}
+	return out
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }

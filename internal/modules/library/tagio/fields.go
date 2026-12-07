@@ -1,48 +1,71 @@
-// Package tagio reads and writes the tags of audio files in the music
-// folder. It knows which keys Navidrome reads, and its Writer changes files
-// only through a temp copy that is verified before it replaces the original.
+// Package tagio reads and writes audio file tags, maps them the way Navidrome
+// does, and replaces files only through verified temp copies.
 package tagio
 
 import (
 	_ "embed"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
 
-// Field is one of Navidrome's tags, with every key that feeds it.
+type Format struct {
+	Name     string
+	Label    string
+	Exts     []string
+	Custom   bool
+	Multi    bool
+	flac     bool
+	mp4      bool
+	atoms    map[string]string
+	readOnly []string
+}
+
+var id3Atoms = map[string]string{"INITIALKEY": "tkey"}
+
+var formats = []*Format{
+	{Name: "flac", Label: "FLAC", Exts: []string{".flac"}, Custom: true, Multi: true, flac: true},
+	{
+		Name: "m4a", Label: "M4A", Exts: []string{".m4a", ".m4b"}, Custom: true, Multi: true, mp4: true,
+		atoms:    map[string]string{"DATE": "©day", "INITIALKEY": "----:com.apple.itunes:initialkey"},
+		readOnly: []string{"----:com.apple.itunes:originaldate", "----:com.apple.itunes:originalyear"},
+	},
+	{Name: "mp3", Label: "MP3", Exts: []string{".mp3"}, Custom: true, Multi: true, atoms: id3Atoms},
+	{Name: "ogg", Label: "Ogg Vorbis", Exts: []string{".ogg", ".oga"}, Custom: true, Multi: true},
+	{Name: "opus", Label: "Opus", Exts: []string{".opus"}, Custom: true, Multi: true},
+	{Name: "wav", Label: "WAV", Exts: []string{".wav"}, Custom: true, Multi: true, atoms: id3Atoms},
+	{Name: "aiff", Label: "AIFF", Exts: []string{".aiff", ".aif"}, Custom: true, Multi: true, atoms: id3Atoms},
+	{Name: "wma", Label: "WMA", Exts: []string{".wma"}, atoms: map[string]string{"DATE": "wm/year", "INITIALKEY": "wm/initialkey"}},
+}
+
+func FormatOf(path string) *Format {
+	ext := strings.ToLower(filepath.Ext(path))
+	for _, f := range formats {
+		if slices.Contains(f.Exts, ext) {
+			return f
+		}
+	}
+	return nil
+}
+
+func (f *Format) ReadOnly(key string) bool { return slices.Contains(f.readOnly, strings.ToLower(key)) }
+
 type Field struct {
-	// Name is Navidrome's name, such as "albumartist" or
-	// "musicbrainz_trackid".
-	Name string
-	// Key is what shelf adds when a file holds none of the aliases.
-	Key string
-	// Aliases are the lowercase keys Navidrome reads into the field, in its
-	// order.
-	Aliases []string
-	// Main fields are handled by Navidrome itself. The others are the
-	// additional tags it keeps for smart playlists.
-	Main bool
-	// Album marks a field Navidrome reads per album.
-	Album bool
-	// Type is "", "date", "uuid" or "pair". A pair key carries a second
-	// part after a colon, such as "LYRICS:ENG".
-	Type string
-	// Split holds the separators Navidrome splits a single value on.
-	Split []string
-	// MaxLength is where Navidrome cuts a value, or 0 for its default.
+	Name      string
+	Key       string
+	Aliases   []string
+	Main      bool
+	Album     bool
+	Type      string
+	Split     []string
 	MaxLength int
 }
 
-// roles are Navidrome's participant roles. mappings.yaml splits them on its
-// roles separators but doesn't name them.
 var roles = []string{"arranger", "composer", "conductor", "director", "djmixer", "engineer", "lyricist", "mixer", "performer", "producer", "remixer"}
 
-// Multi reports whether Navidrome reads the field as a list of values. Artist
-// and Album Artist are one display name each, beside the Artists and Album
-// artists lists.
 func (f Field) Multi() bool {
 	return len(f.Split) > 0 || f.Name == "artists" || f.Name == "albumartists" || slices.Contains(roles, f.Name)
 }
@@ -50,9 +73,6 @@ func (f Field) Multi() bool {
 //go:embed mappings.yaml
 var mappingsYAML []byte
 
-// keys names the key shelf adds for the fields whose uppercased name isn't
-// TagLib's. Picard writes these too, and each is one of the field's
-// aliases.
 var keys = map[string]string{
 	"track":                   "TRACKNUMBER",
 	"disc":                    "DISCNUMBER",
@@ -60,22 +80,13 @@ var keys = map[string]string{
 	"recordlabel":             "LABEL",
 	"explicitstatus":          "ITUNESADVISORY",
 	"musicbrainz_recordingid": "MUSICBRAINZ_TRACKID",
-	// Navidrome's track ID is the file's release track ID. The names swap.
-	"musicbrainz_trackid": "MUSICBRAINZ_RELEASETRACKID",
+	"musicbrainz_trackid":     "MUSICBRAINZ_RELEASETRACKID",
 }
 
-// fields holds every field of mappings.yaml in its order, main first.
-// artistSplit holds its separators for an artist tag with one value.
 var fields, fieldByName, artistSplit = mustLoadFields(mappingsYAML)
 
-// Fields lists every field Navidrome reads, main fields first.
-func Fields() []Field { return slices.Clone(fields) }
-
-// FieldByName finds a field by Navidrome's name.
-func FieldByName(name string) (Field, bool) {
-	f, ok := fieldByName[name]
-	return f, ok
-}
+func Fields() []Field                       { return slices.Clone(fields) }
+func FieldByName(name string) (Field, bool) { f, ok := fieldByName[name]; return f, ok }
 
 type mapping struct {
 	Aliases   []string `yaml:"aliases"`
@@ -111,8 +122,6 @@ func loadFields(b []byte) ([]Field, []string, error) {
 		node *yaml.Node
 		main bool
 	}{{&doc.Main, true}, {&doc.Additional, false}} {
-		// A mapping node holds keys and values in turn; the node keeps the
-		// file's order, which a Go map would lose.
 		n := part.node.Content
 		if len(n)%2 != 0 {
 			return nil, nil, fmt.Errorf("mappings.yaml: odd mapping")
@@ -142,24 +151,20 @@ func loadFields(b []byte) ([]Field, []string, error) {
 func lower(ss []string) []string {
 	out := make([]string, 0, len(ss))
 	for _, s := range ss {
-		s = strings.ToLower(s)
-		if !slices.Contains(out, s) {
+		if s = strings.ToLower(s); !slices.Contains(out, s) {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
-// feeds reports whether key, as TagLib reads it from a file of format ft,
-// reaches the field in Navidrome.
 func (f Field) feeds(ft *Format, key string) bool {
 	k := strings.ToLower(key)
 	if slices.Contains(f.Aliases, k) {
 		return true
 	}
 	if f.Type == "pair" {
-		head, _, ok := strings.Cut(k, ":")
-		if ok && slices.Contains(f.Aliases, head) {
+		if head, _, ok := strings.Cut(k, ":"); ok && slices.Contains(f.Aliases, head) {
 			return true
 		}
 	}
@@ -171,9 +176,6 @@ func (f Field) feeds(ft *Format, key string) bool {
 	return false
 }
 
-// FieldsOf names the fields a key feeds in a file of format ft. M4A's DATE
-// feeds two, since Navidrome reads its atom as the release date as well. A
-// key that feeds none is one Navidrome never reads.
 func FieldsOf(ft *Format, key string) []Field {
 	var out []Field
 	for _, f := range fields {

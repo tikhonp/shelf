@@ -1,8 +1,10 @@
 package telegram
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -16,52 +18,154 @@ import (
 	"github.com/tikhonp/shelf/internal/source"
 )
 
-// statusMsg is the message that shows one download.
-type statusMsg struct {
-	id     int64 // the download
-	chatID int64
-	msgID  int
-	isText bool
+const (
+	textPrivate = "This bot is private."
+	textHelp    = `Music Shelf downloads music into the library.
 
-	// The rest is the editor's, under editor.mu. title, artist and quality
-	// come from the lookup before the message was sent; they fill in while
-	// the download doesn't know them yet.
-	title, artist, quality string
+Send a link to an album, track, playlist, artist or label. I queue it and keep one message up to date while it downloads.
 
-	status   downloads.Status
-	lastEdit time.Time
-	busy     bool // an edit waits in the send queue or runs
-	again    bool // a change came in while busy
-	urgent   bool // and it was a state change
-	timer    *time.Timer
-	sent     string // the text and buttons the message shows
+Send a few words, such as an album title, and I search albums on every source. Tap a result to download it.
+
+/queue lists what is downloading and what waits.`
+
+	textUnsupported = source.RefusedLinkText
+	textQueueEmpty  = "Nothing is downloading or waiting."
+	textDismissed   = "Nothing was queued."
+	textNoSearch    = "No source in Shelf can search right now."
+	textSearchDown  = "Search is not working right now. Try again in a minute."
+	textSeeLog      = "Shelf's log says why"
+
+	textQueued      = "Queued"
+	textDownloading = "Downloading"
+	textCanceled    = "Canceled"
+	textFailed      = "Failed"
+	textAlready     = "Already downloaded"
+
+	buttonCancel   = "Cancel"
+	buttonRetry    = "Retry"
+	buttonMissing  = "Fetch missing"
+	buttonOpen     = "Open in Shelf"
+	buttonAll      = "Download all"
+	buttonNotNow   = "Cancel"
+	commandQueue   = "What is downloading and what waits"
+	commandHelp    = "How to use the bot"
+	answerCancel   = "Canceling"
+	answerRetry    = "Queued again"
+	answerQueued   = "Queued"
+	answerEnded    = "This download has already ended."
+	answerGone     = "This download is no longer in Shelf."
+	answerNotRetry = "Only a failed, partial or canceled download can be retried."
+	answerBroken   = "That did not work. Try again."
+
+	maxName  = 200
+	maxError = 300
+)
+
+func textUnknownLink(names []string) string { return "This link is not from " + orList(names) + "." }
+func textNotSetUp(src string) string        { return src + " is not set up in Shelf." }
+func textQueueFailed(why string) string     { return "Could not queue this download: " + why }
+func textLookupFailed(src string) string {
+	return "Could not read this link on " + src + ". Try again later."
+}
+func textNoSuch(src, kind string) string   { return src + " has no such " + kind + "." }
+func textNoAlbums(name string) string      { return name + " has no albums to download." }
+func textSearchHeader(query string) string { return `Albums for "` + query + `":` }
+func textNothingFound(query string) string { return `Nothing found for "` + query + `".` }
+func textQueuedAhead(n int) string         { return textQueued + ", " + strconv.Itoa(n) + " ahead" }
+func textProgress(done, total int, noun string) string {
+	return fmt.Sprintf("%s, %d of %s", textDownloading, done, count(total, noun))
+}
+func textNothingToDownload() string    { return "Done: nothing to download" }
+func textAlreadyOn(date string) string { return textAlready + " on " + date }
+
+func textConfirm(albums int, name string, label bool) string {
+	by := "by"
+	if label {
+		by = "from"
+	}
+	return fmt.Sprintf("Download %s %s %s?", count(albums, "album"), by, name)
 }
 
-// editor edits status messages while their downloads move: at most every
-// EditEvery for progress, and at once for a state change. It keeps one edit
-// per message in the send queue, and the edit reads the download's state
-// when its turn comes, so the message never goes back to an older state.
-// The last edit belongs to the notify step.
-type editor struct {
-	b     *bot
-	every time.Duration
-	edits sync.WaitGroup
+func textDone(parts ...string) string {
+	var kept []string
+	for _, p := range parts {
+		if p != "" {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) == 0 {
+		return "Done"
+	}
+	return "Done: " + strings.Join(kept, ", ")
+}
 
+func textPartial(done, total int, noun string, failed, unavailable int) string {
+	base := fmt.Sprintf("Done with errors: %d of %s", done, count(total, noun))
+	if failed > 0 && unavailable > 0 {
+		return fmt.Sprintf("%s (%d failed, %d unavailable)", base, failed, unavailable)
+	}
+	return base
+}
+
+func textIncomplete(done, total int, noun string, unavailable int) string {
+	base := fmt.Sprintf("Incomplete: %d of %s", done, count(total, noun))
+	if unavailable > 0 {
+		return fmt.Sprintf("%s (%d unavailable)", base, unavailable)
+	}
+	return base
+}
+
+func textFailedWith(why string) string {
+	if why == "" {
+		return textFailed
+	}
+	return textFailed + ": " + why
+}
+
+func count(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return strconv.Itoa(n) + " " + noun + "s"
+}
+
+func orList(names []string) string {
+	switch len(names) {
+	case 0:
+		return "a known source"
+	case 1:
+		return names[0]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
+}
+
+type statusMsg struct {
+	id, chatID             int64
+	msgID                  int
+	isText                 bool
+	title, artist, quality string
+	status                 downloads.Status
+	lastEdit               time.Time
+	busy, again, urgent    bool
+	timer                  *time.Timer
+	sent                   string
+}
+
+type editor struct {
+	b      *bot
+	every  time.Duration
+	edits  sync.WaitGroup
 	mu     sync.Mutex
 	ctx    context.Context
 	closed bool
 	msgs   map[int64]*statusMsg
-	// none holds downloads without a message of their own: from the web or
-	// the shell, or an album of an artist download.
-	none map[int64]bool
+	none   map[int64]bool
 }
 
 func newEditor(b *bot, every time.Duration) *editor {
 	return &editor{b: b, every: every, ctx: context.Background(), msgs: map[int64]*statusMsg{}, none: map[int64]bool{}}
 }
 
-// run follows the hub's download events until ctx ends, then waits for the
-// edits it started.
 func (e *editor) run(ctx context.Context, events <-chan hub.Event) {
 	e.mu.Lock()
 	e.ctx = ctx
@@ -102,14 +206,11 @@ func (e *editor) onEvent(ctx context.Context, ev downloads.Event) {
 	defer e.mu.Unlock()
 	change := ev.Status != m.status
 	m.status = ev.Status
-	if ev.Status.Final() {
-		return
+	if !ev.Status.Final() {
+		e.schedule(m, change)
 	}
-	e.schedule(m, change)
 }
 
-// find returns the download's message, and learns about a download from
-// Telegram that this process didn't queue, as after a restart.
 func (e *editor) find(ctx context.Context, id int64) *statusMsg {
 	e.mu.Lock()
 	m, ok := e.msgs[id]
@@ -135,17 +236,14 @@ func (e *editor) find(ctx context.Context, id int64) *statusMsg {
 	if d.Status.Final() {
 		return nil
 	}
-	// No status yet, so the first event edits at once, since the message may
-	// show a state from before a restart.
 	return e.track(&statusMsg{id: id, chatID: ref.ChatID, msgID: ref.StatusMessageID, isText: ref.StatusIsText})
 }
 
-// track starts following a message, or returns the one already followed.
 func (e *editor) track(m *statusMsg) *statusMsg {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if old, ok := e.msgs[m.id]; ok && old.chatID == m.chatID && old.msgID == m.msgID {
-		old.title, old.artist, old.quality = first(old.title, m.title), first(old.artist, m.artist), first(old.quality, m.quality)
+		old.title, old.artist, old.quality = cmp.Or(old.title, m.title), cmp.Or(old.artist, m.artist), cmp.Or(old.quality, m.quality)
 		return old
 	}
 	delete(e.none, m.id)
@@ -153,8 +251,6 @@ func (e *editor) track(m *statusMsg) *statusMsg {
 	return m
 }
 
-// forget stops following a message after its last edit. A retry finds it
-// again through its events.
 func (e *editor) forget(id int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -165,8 +261,6 @@ func (e *editor) forget(id int64) {
 	delete(e.msgs, id)
 }
 
-// schedule edits m now, or when EditEvery has passed since its last edit.
-// It must hold e.mu.
 func (e *editor) schedule(m *statusMsg, urgent bool) {
 	if e.closed {
 		return
@@ -194,8 +288,7 @@ func (e *editor) schedule(m *statusMsg, urgent bool) {
 	m.busy = true
 	ctx := e.ctx
 	e.edits.Go(func() {
-		err := e.b.update(ctx, m, false)
-		logError(e.b.log, "edit a status message", err, "download", m.id)
+		logError(e.b.log, "edit a status message", e.b.update(ctx, m, false), "download", m.id)
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		m.busy = false
@@ -207,8 +300,7 @@ func (e *editor) schedule(m *statusMsg, urgent bool) {
 	})
 }
 
-// names returns what the lookup knew of m's item; track may fill it in.
-func (e *editor) names(m *statusMsg) (title, artist, quality string) {
+func (e *editor) names(m *statusMsg) (string, string, string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return m.title, m.artist, m.quality
@@ -226,10 +318,6 @@ func (e *editor) markSent(m *statusMsg, key string) {
 	e.mu.Unlock()
 }
 
-// update edits m to show its download. It runs in the chat's send queue and
-// reads the download there, so of two edits the later always shows the
-// newer state. final allows the last state, which belongs to the notify
-// step; without it a download that has ended is left alone.
 func (b *bot) update(ctx context.Context, m *statusMsg, final bool) error {
 	return b.queue.Do(ctx, m.chatID, func(ctx context.Context) error {
 		det, err := b.dl.Get(ctx, m.id)
@@ -252,9 +340,6 @@ func (b *bot) update(ctx context.Context, m *statusMsg, final bool) error {
 	})
 }
 
-// notify gives a download's message its last text. The notify step calls it
-// once; the downloads module's notified flag keeps a restart from calling
-// it again.
 func (b *bot) notify(ctx context.Context, d downloads.Download) error {
 	if b.client() == nil {
 		return errNotConnected
@@ -263,8 +348,6 @@ func (b *bot) notify(ctx context.Context, d downloads.Download) error {
 	if ref.ChatID == 0 || ref.StatusMessageID == 0 {
 		return nil
 	}
-	// The notify step runs on the source's queue, so a Telegram that doesn't
-	// answer must not hold the next download for long.
 	ctx, cancel := context.WithTimeout(ctx, notifyWait)
 	defer cancel()
 	m := b.ed.track(&statusMsg{id: d.ID, chatID: ref.ChatID, msgID: ref.StatusMessageID, isText: ref.StatusIsText})
@@ -275,7 +358,6 @@ func (b *bot) notify(ctx context.Context, d downloads.Download) error {
 	return nil
 }
 
-// edit changes a message's caption, or its text when it has no photo.
 func (b *bot) edit(ctx context.Context, m *statusMsg, text string, kb *models.InlineKeyboardMarkup) error {
 	if m.isText {
 		_, err := b.client().EditMessageText(ctx, &tgbot.EditMessageTextParams{
@@ -289,22 +371,17 @@ func (b *bot) edit(ctx context.Context, m *statusMsg, text string, kb *models.In
 	return err
 }
 
-// editTo replaces a message's text or caption and buttons, outside any
-// download, such as a confirmation that was dismissed.
 func (b *bot) editTo(ctx context.Context, chatID int64, msgID int, isText bool, text string, kb *models.InlineKeyboardMarkup) {
 	m := &statusMsg{chatID: chatID, msgID: msgID, isText: isText}
 	err := b.queue.Do(ctx, chatID, func(ctx context.Context) error {
-		err := b.edit(ctx, m, text, kb)
-		if isNotModified(err) {
-			return nil
+		if err := b.edit(ctx, m, text, kb); !isNotModified(err) {
+			return err
 		}
-		return err
+		return nil
 	})
 	logError(b.log, "edit a message", err, "chat_id", chatID)
 }
 
-// sendStatus sends a new message: the cover as a photo with text as its
-// caption, or text alone when there is no cover or Telegram can't fetch it.
 func (b *bot) sendStatus(ctx context.Context, chatID int64, replyTo int, cover, text string, kb *models.InlineKeyboardMarkup) (msgID int, isText bool, err error) {
 	var reply *models.ReplyParameters
 	if replyTo != 0 {
@@ -325,7 +402,7 @@ func (b *bot) sendStatus(ctx context.Context, chatID int64, replyTo int, cover, 
 				return err
 			}
 			logError(b.log, "send a cover", err, "chat_id", chatID)
-			cover = "" // a retry after a 429 sends the text
+			cover = ""
 		}
 		p := &tgbot.SendMessageParams{ChatID: chatID, Text: text, ReplyParameters: reply, LinkPreviewOptions: noPreview()}
 		if kb != nil {
@@ -341,8 +418,6 @@ func (b *bot) sendStatus(ctx context.Context, chatID int64, replyTo int, cover, 
 	return msgID, isText, err
 }
 
-// render is a download's message: what it is, then where it stands, with
-// the buttons for that state.
 func (b *bot) render(ctx context.Context, m *statusMsg, det downloads.Detail) (string, *models.InlineKeyboardMarkup) {
 	v := view{det: det, source: b.sourceName(det.Ref.Source), tz: b.tz, public: b.public}
 	v.title, v.artist, v.quality = b.ed.names(m)
@@ -355,7 +430,6 @@ func (b *bot) render(ctx context.Context, m *statusMsg, det downloads.Detail) (s
 	return v.text(), v.keyboard()
 }
 
-// view is what a status message shows.
 type view struct {
 	det                    downloads.Detail
 	title, artist, quality string
@@ -366,20 +440,11 @@ type view struct {
 	public                 *url.URL
 }
 
-// Part lengths that keep a caption under Telegram's limit.
-const (
-	maxName  = 200
-	maxError = 300
-)
-
 func (v view) text() string {
 	d := v.det
-	title := first(d.Title, v.title)
-	if title == "" {
-		title = first(d.URL, v.source+" "+string(d.Ref.Kind)+" "+d.Ref.ID)
-	}
+	title := cmp.Or(d.Title, v.title, d.URL, v.source+" "+string(d.Ref.Kind)+" "+d.Ref.ID)
 	lines := []string{cut(title, maxName)}
-	if artist := first(d.Artist, v.artist); artist != "" && artist != title {
+	if artist := cmp.Or(d.Artist, v.artist); artist != "" && artist != title {
 		lines = append(lines, cut(artist, maxName))
 	}
 	src := v.source
@@ -390,13 +455,11 @@ func (v view) text() string {
 	return cut(strings.Join(lines, "\n"), maxCaption)
 }
 
-// state is the line that says where the download stands.
 func (v view) state() string {
 	d := v.det
 	noun, done, total := "track", d.TracksDone, d.TracksTotal
 	if d.Ref.Kind.Collection() {
-		noun, total = "album", len(v.det.Children)
-		done = 0
+		noun, total, done = "album", len(v.det.Children), 0
 		for _, c := range v.det.Children {
 			if c.Status == downloads.Done || c.Status == downloads.Skipped {
 				done++
@@ -443,9 +506,6 @@ func (v view) state() string {
 	return string(d.Status)
 }
 
-// collectionIncompleteOnly reports whether a partial artist or label download
-// stopped short only because some albums had unavailable tracks, with no
-// failed, canceled, or errored children.
 func collectionIncompleteOnly(d downloads.Download, children []downloads.Download) bool {
 	if d.Error != "" || d.TracksFailed != 0 || d.TracksUnavailable <= 0 || len(children) == 0 {
 		return false
@@ -466,8 +526,6 @@ func collectionIncompleteOnly(d downloads.Download, children []downloads.Downloa
 	return hasIncomplete
 }
 
-// progressLine is "Downloading, 3 of 12 tracks", or "Downloading" before
-// the count is known.
 func progressLine(done, total int, noun string) string {
 	if total == 0 {
 		return textDownloading
@@ -475,7 +533,6 @@ func progressLine(done, total int, noun string) string {
 	return textProgress(done, total, noun)
 }
 
-// keyboard holds the buttons of a state, as docs/telegram.md lists them.
 func (v view) keyboard() *models.InlineKeyboardMarkup {
 	d := v.det
 	var row []models.InlineKeyboardButton
@@ -487,24 +544,15 @@ func (v view) keyboard() *models.InlineKeyboardMarkup {
 	case downloads.Skipped:
 		row = append(row, callbackButton(buttonMissing, dataMissing+itoa(d.ID)))
 	}
-	if d.Status != downloads.Canceled {
-		if u := v.openURL(); u != "" {
-			row = append(row, models.InlineKeyboardButton{Text: buttonOpen, URL: u})
-		}
+	if d.Status != downloads.Canceled && v.public != nil {
+		row = append(row, models.InlineKeyboardButton{
+			Text: buttonOpen,
+			URL:  strings.TrimRight(v.public.String(), "/") + "/downloads/" + itoa(d.ID),
+		})
 	}
 	return keyboard(row)
 }
 
-// openURL is the download's page in the UI, or empty without
-// SHELF_PUBLIC_URL.
-func (v view) openURL() string {
-	if v.public == nil {
-		return ""
-	}
-	return strings.TrimRight(v.public.String(), "/") + "/downloads/" + itoa(v.det.ID)
-}
-
-// delivered is the highest quality among the files written.
 func delivered(tracks []downloads.Track) source.Quality {
 	var best source.Quality
 	for _, t := range tracks {
@@ -516,7 +564,6 @@ func delivered(tracks []downloads.Track) source.Quality {
 	return best
 }
 
-// size is "1.2 GB", "340 MB" or "512 KB", or empty for nothing.
 func size(n int64) string {
 	if n <= 0 {
 		return ""
@@ -527,22 +574,16 @@ func size(n int64) string {
 		v /= 1000
 		i++
 	}
+	prec := 0
 	if v < 10 && i > 0 {
-		return strconv.FormatFloat(v, 'f', 1, 64) + " " + units[i]
+		prec = 1
 	}
-	return strconv.FormatFloat(v, 'f', 0, 64) + " " + units[i]
+	return strconv.FormatFloat(v, 'f', prec, 64) + " " + units[i]
 }
 
 func keyOf(kb *models.InlineKeyboardMarkup) string {
 	b, _ := json.Marshal(kb)
 	return string(b)
-}
-
-func first(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

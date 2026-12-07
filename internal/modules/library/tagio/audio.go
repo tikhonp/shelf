@@ -1,7 +1,6 @@
 package tagio
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,13 +14,6 @@ import (
 	"strings"
 )
 
-// A tag write must leave the audio as it was. shelf checks FLAC by hashing
-// the bytes after the metadata blocks, and other formats by ffmpeg's hash of
-// the audio packets, which no tag touches.
-
-// flacAudio finds where a FLAC file's audio frames start and end. TagLib
-// may keep or drop an ID3v2 tag before "fLaC" and an ID3v1 tag at the end,
-// so neither counts as audio.
 func flacAudio(r io.ReaderAt, size int64) (start, end int64, err error) {
 	var off int64
 	var head [10]byte
@@ -35,7 +27,7 @@ func flacAudio(r io.ReaderAt, size int64) (start, end int64, err error) {
 		n := int64(head[6]&0x7f)<<21 | int64(head[7]&0x7f)<<14 | int64(head[8]&0x7f)<<7 | int64(head[9]&0x7f)
 		off += 10 + n
 		if head[5]&0x10 != 0 {
-			off += 10 // footer
+			off += 10
 		}
 	}
 	if string(head[:4]) != "fLaC" {
@@ -68,7 +60,6 @@ func flacAudio(r io.ReaderAt, size int64) (start, end int64, err error) {
 	return off, end, nil
 }
 
-// flacHash hashes a FLAC file's audio frames.
 func flacHash(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -90,8 +81,6 @@ func flacHash(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// rangeHash hashes the bytes written to it between start and end, so a copy
-// can hash the audio as it goes.
 type rangeHash struct {
 	h          hash.Hash
 	start, end int64
@@ -109,37 +98,26 @@ func (r *rangeHash) Write(p []byte) (int, error) {
 
 func (r *rangeHash) sum() string { return hex.EncodeToString(r.h.Sum(nil)) }
 
-// ffmpegHash hashes the first audio stream's packets without decoding them.
 func ffmpegHash(ctx context.Context, ffmpeg, path string) (string, error) {
 	var out, stderr bytes.Buffer
-	// "file:" keeps a name that starts with a dash or holds a colon from
-	// reading as an option or a protocol.
 	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", "file:"+path,
 		"-map", "0:a:0", "-c", "copy", "-f", "hash", "-hash", "sha256", "-")
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("ffmpeg hash %s: %w: %s", path, err, firstLine(stderr.String()))
+		line, _, _ := strings.Cut(stderr.String(), "\n")
+		return "", fmt.Errorf("ffmpeg hash %s: %w: %s", path, err, strings.TrimRight(line, "\r"))
 	}
 	sum, ok := strings.CutPrefix(strings.TrimSpace(out.String()), "SHA256=")
 	if !ok || len(sum) != 64 {
-		return "", fmt.Errorf("ffmpeg hash %s: unexpected output %q", path, firstLine(out.String()))
+		line, _, _ := strings.Cut(out.String(), "\n")
+		return "", fmt.Errorf("ffmpeg hash %s: unexpected output %q", path, strings.TrimRight(line, "\r"))
 	}
 	return sum, nil
 }
 
-// AudioHash names a file's audio, which no tag write changes: the same check
-// a write makes.
 func AudioHash(ctx context.Context, ffmpeg, path string) (string, error) {
 	if FormatOf(path).flac {
 		return flacHash(path)
 	}
 	return ffmpegHash(ctx, ffmpeg, path)
-}
-
-func firstLine(s string) string {
-	sc := bufio.NewScanner(strings.NewReader(s))
-	if sc.Scan() {
-		return sc.Text()
-	}
-	return ""
 }

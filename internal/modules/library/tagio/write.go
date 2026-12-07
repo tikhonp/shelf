@@ -2,6 +2,7 @@ package tagio
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,132 +16,15 @@ import (
 	"strings"
 )
 
-// Why a write was refused or stopped. Each comes wrapped in a *FileError
-// that names the file.
 var (
-	// ErrConflict is a file whose revision moved since the editor loaded it.
 	ErrConflict = errors.New("the file changed since it was loaded")
-	// ErrLocked is a file shelf may not replace: another user owns it, or
-	// its folder isn't writable.
-	ErrLocked = errors.New("shelf can't write this file")
-	// ErrBusy is a file in a folder a download is working in.
-	ErrBusy = errors.New("a download is working in this folder")
-	// ErrRefused is a change this file can't take.
-	ErrRefused = errors.New("this file can't take the change")
-	// ErrVerify is a temp copy whose tags, pictures or audio came out
-	// different from what was asked. The originals are untouched.
-	ErrVerify = errors.New("the written copy didn't match")
-	// ErrPartial is a rename that failed after others in the same write
-	// had replaced their files.
-	ErrPartial = errors.New("only some files were replaced")
+	ErrLocked   = errors.New("shelf can't write this file")
+	ErrBusy     = errors.New("a download is working in this folder")
+	ErrRefused  = errors.New("this file can't take the change")
+	ErrVerify   = errors.New("the written copy didn't match")
+	ErrPartial  = errors.New("only some files were replaced")
 )
 
-// FileError ties an error to the file it stopped at.
-type FileError struct {
-	Path string
-	Err  error
-}
-
-func (e *FileError) Error() string { return e.Path + ": " + e.Err.Error() }
-func (e *FileError) Unwrap() error { return e.Err }
-
-// EditError ties a refusal to the edit that caused it, so the editor can
-// show it on that field's row.
-type EditError struct {
-	Field string
-	Key   string
-	Err   error
-}
-
-func (e *EditError) Error() string { return e.Err.Error() }
-func (e *EditError) Unwrap() error { return e.Err }
-
-// Edit changes one tag of one file. It names either a field, which changes
-// every key of the file that feeds it, or a raw key, for tags Navidrome
-// doesn't read.
-type Edit struct {
-	Field string
-	Key   string
-	// Values are the new values in order. None removes the tag.
-	Values []string
-}
-
-// Cover replaces the embedded front cover, or adds one. Nil Data removes
-// it. Other pictures stay.
-type Cover struct {
-	Data []byte
-	// Description goes with an added cover. A replaced one keeps its own,
-	// because another tool wrote it and the owner didn't ask to change it.
-	Description string
-}
-
-// FileChange is what one file of a write should end with.
-type FileChange struct {
-	// Path is absolute.
-	Path string
-	// Revision is File.Revision as the editor loaded it.
-	Revision string
-	Edits    []Edit
-	Cover    *Cover
-}
-
-// Change is one write: every file of an album, replaced together.
-type Change struct {
-	Files []FileChange
-}
-
-// FileResult is one file of a write. Files whose change came to nothing
-// aren't listed.
-type FileResult struct {
-	Path   string
-	Before map[string][]string
-	// After is what the file was read back with, or what it was to get
-	// when it wasn't written.
-	After    map[string][]string
-	Pictures []Picture
-	// Revision is the file's revision after the write, or before it when it
-	// wasn't written.
-	Revision string
-	Written  bool
-}
-
-// Result is what a write did.
-type Result struct {
-	Files []FileResult
-}
-
-// Journal records a write before any file is touched and again when it
-// ends, so a crash in between leaves a row that names every file.
-type Journal interface {
-	Begin(ctx context.Context, r Result) (int64, error)
-	End(ctx context.Context, id int64, r Result, err error) error
-}
-
-// Writer changes tags through temp copies. It runs one write at a time; the
-// tags queue sees to that.
-type Writer struct {
-	// UID is the owner a file needs before shelf replaces it.
-	UID int
-	// FFmpeg runs the audio check of formats other than FLAC.
-	FFmpeg string
-	// Busy reports a folder a download is working in. Nil means none is.
-	Busy    func(dir string) bool
-	Journal Journal
-	// Cache, when set, reuses file reads across Check calls.
-	Cache *ReadCache
-
-	// fault runs before each stage of each file, so tests can fail or
-	// damage one.
-	fault func(stage, path string) error
-	// groups, when set, replaces the check that shelf may give a file a
-	// group, for tests that can't make a file of another group.
-	groups func(gid int) bool
-}
-
-// NewWriter returns a writer for files this process owns.
-func NewWriter() *Writer { return &Writer{UID: os.Getuid(), FFmpeg: "ffmpeg"} }
-
-// The stages of a write, in order.
 const (
 	stageCopy     = "copy"
 	stageTags     = "tags"
@@ -151,9 +35,81 @@ const (
 	stageRestat   = "restat"
 	stageRename   = "rename"
 	stageDirSync  = "dirsync"
+
+	flacPictureMax = 1<<24 - 1
+	tempPrefix     = ".shelf-tmp-"
+	tempHex        = 16
 )
 
-// plan is one file of a write, from its checks to its rename.
+type FileError struct {
+	Path string
+	Err  error
+}
+
+func (e *FileError) Error() string { return e.Path + ": " + e.Err.Error() }
+func (e *FileError) Unwrap() error { return e.Err }
+
+type EditError struct {
+	Field string
+	Key   string
+	Err   error
+}
+
+func (e *EditError) Error() string { return e.Err.Error() }
+func (e *EditError) Unwrap() error { return e.Err }
+
+type Edit struct {
+	Field  string
+	Key    string
+	Values []string
+}
+
+type Cover struct {
+	Data        []byte
+	Description string
+}
+
+type FileChange struct {
+	Path     string
+	Revision string
+	Edits    []Edit
+	Cover    *Cover
+}
+
+type Change struct {
+	Files []FileChange
+}
+
+type FileResult struct {
+	Path     string
+	Before   map[string][]string
+	After    map[string][]string
+	Pictures []Picture
+	Revision string
+	Written  bool
+}
+
+type Result struct {
+	Files []FileResult
+}
+
+type Journal interface {
+	Begin(ctx context.Context, r Result) (int64, error)
+	End(ctx context.Context, id int64, r Result, err error) error
+}
+
+type Writer struct {
+	UID     int
+	FFmpeg  string
+	Busy    func(dir string) bool
+	Journal Journal
+	Cache   *ReadCache
+	fault   func(stage, path string) error
+	groups  func(gid int) bool
+}
+
+func NewWriter() *Writer { return &Writer{UID: os.Getuid(), FFmpeg: "ffmpeg"} }
+
 type plan struct {
 	file     File
 	stat     os.FileInfo
@@ -162,24 +118,18 @@ type plan struct {
 	want     map[string][]string
 	cover    *coverOp
 	wantPics []Picture
-	// picSums hash the pictures the file should end with, in order.
-	picSums []string
-	tmp     string
-	// after is the verified temp copy.
-	after File
+	picSums  []string
+	tmp      string
+	after    File
 }
 
 type coverOp struct {
 	index int
-	data  []byte // nil removes
+	data  []byte
 	desc  string
 	mime  string
 }
 
-// Write replaces the files of ch with temp copies that hold the change. It
-// checks every file first, then writes, reads back and verifies every copy,
-// and renames them over the originals only when all passed. A failure before
-// the renames leaves every original untouched.
 func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 	plans, err := w.plan(ch)
 	if err != nil {
@@ -189,10 +139,8 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 	if len(plans) == 0 {
 		return res, nil
 	}
-
 	var id int64
 	if w.Journal != nil {
-		// The journal gets its own copy: res keeps changing as files land.
 		if id, err = w.Journal.Begin(ctx, Result{Files: slices.Clone(res.Files)}); err != nil {
 			return Result{}, fmt.Errorf("journal: %w", err)
 		}
@@ -211,7 +159,6 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 			}
 		}
 	}()
-
 	for i := range plans {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -220,17 +167,11 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 			return res, &FileError{Path: plans[i].file.Path, Err: err}
 		}
 	}
-
-	// Nothing has been replaced yet. A file that moved since its checks, or
-	// a download that started in its folder, stops the write here.
 	for _, p := range plans {
 		if err := w.restat(p); err != nil {
 			return res, &FileError{Path: p.file.Path, Err: err}
 		}
 	}
-
-	// The renames run back to back and ignore ctx. A write that has started
-	// replacing files finishes.
 	for i := range plans {
 		p := &plans[i]
 		err := w.at(stageRename, p.file.Path)
@@ -253,7 +194,6 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 		res.Files[i].After, res.Files[i].Pictures = after.Tags, after.Pictures
 		res.Files[i].Revision, res.Files[i].Written = after.Revision(), true
 	}
-
 	var dirs []string
 	for _, p := range plans {
 		if d := filepath.Dir(p.file.Path); !slices.Contains(dirs, d) {
@@ -271,9 +211,6 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 	return res, nil
 }
 
-// Check runs every check of a write and works out its change, touching no
-// file. The result lists the files that would change, with what each is to
-// end with.
 func (w *Writer) Check(ch Change) (Result, error) {
 	plans, err := w.plan(ch)
 	if err != nil {
@@ -306,7 +243,23 @@ func (w *Writer) at(stage, path string) error {
 	return w.fault(stage, path)
 }
 
-// plan checks every file and works out its change. It touches no file.
+func checkOwnership(st os.FileInfo, wantUID int, keepsGroup func(int) bool) (int, error) {
+	uid, gid, links, ok := owner(st)
+	if !ok {
+		return 0, nil
+	}
+	if uid != wantUID {
+		return 0, fmt.Errorf("%w: owned by UID %d", ErrLocked, uid)
+	}
+	if links > 1 {
+		return 0, fmt.Errorf("%w: the file has %d hard links", ErrRefused, links)
+	}
+	if !keepsGroup(gid) {
+		return 0, fmt.Errorf("%w: its group %d isn't one of shelf's", ErrLocked, gid)
+	}
+	return gid, nil
+}
+
 func (w *Writer) plan(ch Change) ([]plan, error) {
 	var out []plan
 	seen := map[string]bool{}
@@ -355,7 +308,6 @@ func (w *Writer) planFile(fc FileChange) (plan, bool, error) {
 		return p, false, ErrConflict
 	}
 	p.file, p.stat = f, st
-
 	if p.ops, err = resolve(f, fc.Edits); err != nil {
 		return p, false, err
 	}
@@ -365,20 +317,8 @@ func (w *Writer) planFile(fc FileChange) (plan, bool, error) {
 	if len(p.ops) == 0 && p.cover == nil {
 		return p, false, nil
 	}
-	if uid, gid, links, ok := owner(st); ok {
-		if uid != w.UID {
-			return p, false, fmt.Errorf("%w: owned by UID %d", ErrLocked, uid)
-		}
-		// A rename would split the file from its other names.
-		if links > 1 {
-			return p, false, fmt.Errorf("%w: the file has %d hard links", ErrRefused, links)
-		}
-		// The copy must end with the file's group, and shelf can give a
-		// file only a group it is in.
-		if !w.keepsGroup(gid) {
-			return p, false, fmt.Errorf("%w: its group %d isn't one of shelf's", ErrLocked, gid)
-		}
-		p.gid = gid
+	if p.gid, err = checkOwnership(st, w.UID, w.keepsGroup); err != nil {
+		return p, false, err
 	}
 	dir := filepath.Dir(fc.Path)
 	if !writableDir(dir) {
@@ -391,11 +331,6 @@ func (w *Writer) planFile(fc FileChange) (plan, bool, error) {
 	return p, true, nil
 }
 
-// resolve turns edits into the keys to set or remove. A field edit changes
-// every key of the file that feeds the field, because Navidrome takes the
-// first alias of a single value and merges the aliases of a multi-value
-// tag: a stale alias would win or add a value. With none present it adds
-// the field's key.
 func resolve(f File, edits []Edit) (map[string][]string, error) {
 	ops := map[string][]string{}
 	set := func(k string, vs []string) error {
@@ -421,7 +356,6 @@ func resolve(f File, edits []Edit) (map[string][]string, error) {
 	return ops, nil
 }
 
-// resolveEdit sets the keys one edit changes.
 func resolveEdit(f File, e Edit, set func(string, []string) error) error {
 	for _, v := range e.Values {
 		if !validValue(v) {
@@ -461,18 +395,13 @@ func resolveEdit(f File, e Edit, set func(string, []string) error) error {
 		if !f.Format.Custom && len(FieldsOf(f.Format, e.Key)) == 0 {
 			return fmt.Errorf("%w: %s files drop custom fields", ErrRefused, f.Format.Label)
 		}
-		if err := set(existingKey(f.Tags, e.Key), e.Values); err != nil {
-			return err
-		}
+		return set(existingKey(f.Tags, e.Key), e.Values)
 	default:
 		return fmt.Errorf("%w: an edit names no field or key", ErrRefused)
 	}
 	return nil
 }
 
-// Apply gives a copy of f with the edits made, and the keys they change with
-// their new values, none for a key they remove. Fixes that build on each other
-// go through it, because a field and a key can reach the same tag.
 func (f File) Apply(edits []Edit) (File, map[string][]string, error) {
 	ops, err := resolve(f, edits)
 	if err != nil {
@@ -482,8 +411,6 @@ func (f File) Apply(edits []Edit) (File, map[string][]string, error) {
 	return f, ops, nil
 }
 
-// existingKey finds the file's spelling of a key. TagLib reads keys in
-// uppercase, so a new key is uppercase too.
 func existingKey(tags map[string][]string, key string) string {
 	if _, ok := tags[key]; ok {
 		return key
@@ -496,7 +423,7 @@ func existingKey(tags map[string][]string, key string) string {
 	return strings.ToUpper(key)
 }
 
-func apply(tags map[string][]string, ops map[string][]string) map[string][]string {
+func apply(tags, ops map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(tags))
 	for k, vs := range tags {
 		out[k] = slices.Clone(vs)
@@ -511,15 +438,13 @@ func apply(tags map[string][]string, ops map[string][]string) map[string][]strin
 	return out
 }
 
-// flacPictureMax is the largest picture a FLAC block holds. TagLib drops a
-// bigger one without an error.
-const flacPictureMax = 1<<24 - 1
-
 func (f File) frontIndex() int {
 	return slices.IndexFunc(f.Pictures, func(p Picture) bool {
 		return p.Type == frontCover || (f.Format.mp4 && p.Type == "")
 	})
 }
+
+func (f File) HasFrontCover() bool { return f.frontIndex() >= 0 }
 
 func planCover(f File, c *Cover) (*coverOp, []Picture, error) {
 	pics := slices.Clone(f.Pictures)
@@ -556,11 +481,8 @@ func planCover(f File, c *Cover) (*coverOp, []Picture, error) {
 	return op, pics, nil
 }
 
-// stage writes and verifies one file's temp copy.
 func (w *Writer) stage(ctx context.Context, p *plan) error {
 	src := p.file.Path
-	// The pictures to keep are hashed from the original, so a copy that
-	// lost or damaged one fails the check.
 	p.picSums = make([]string, 0, len(p.wantPics))
 	for i := range p.file.Pictures {
 		if p.cover != nil && i == p.cover.index {
@@ -578,7 +500,6 @@ func (w *Writer) stage(ctx context.Context, p *plan) error {
 	if p.cover != nil && p.cover.data != nil && p.cover.index == len(p.file.Pictures) {
 		p.picSums = append(p.picSums, sum(p.cover.data))
 	}
-
 	tmp, err := createTemp(filepath.Dir(src))
 	if err != nil {
 		return err
@@ -591,43 +512,27 @@ func (w *Writer) stage(ctx context.Context, p *plan) error {
 	if err != nil {
 		return err
 	}
-
-	if len(p.ops) > 0 {
-		if err := w.at(stageTags, p.tmp); err != nil {
+	steps := []struct {
+		stage string
+		when  bool
+		run   func() error
+	}{
+		{stageTags, len(p.ops) > 0, func() error { return writeTags(p.tmp, p.ops) }},
+		{stageCover, p.cover != nil, func() error { return writeImage(p.tmp, p.cover.data, p.cover.index, p.cover.desc, p.cover.mime) }},
+		{stageReadBack, true, p.readBack},
+		{stageAudio, true, func() error { return w.checkAudio(ctx, p, audio) }},
+		{stageSync, true, func() error { return syncFile(p.tmp) }},
+	}
+	for _, st := range steps {
+		if !st.when {
+			continue
+		}
+		if err := w.at(st.stage, p.tmp); err != nil {
 			return err
 		}
-		if err := writeTags(p.tmp, p.ops); err != nil {
+		if err := st.run(); err != nil {
 			return err
 		}
-	}
-	if c := p.cover; c != nil {
-		if err := w.at(stageCover, p.tmp); err != nil {
-			return err
-		}
-		if err := writeImage(p.tmp, c.data, c.index, c.desc, c.mime); err != nil {
-			return err
-		}
-	}
-
-	if err := w.at(stageReadBack, p.tmp); err != nil {
-		return err
-	}
-	if err := p.readBack(); err != nil {
-		return err
-	}
-
-	if err := w.at(stageAudio, p.tmp); err != nil {
-		return err
-	}
-	if err := w.checkAudio(ctx, p, audio); err != nil {
-		return err
-	}
-
-	if err := w.at(stageSync, p.tmp); err != nil {
-		return err
-	}
-	if err := syncFile(p.tmp); err != nil {
-		return err
 	}
 	st, err := os.Stat(p.tmp)
 	if err != nil {
@@ -637,9 +542,7 @@ func (w *Writer) stage(ctx context.Context, p *plan) error {
 	return nil
 }
 
-// copy fills the temp file from the original, with its mode and group, and
-// hashes a FLAC file's audio on the way.
-func (w *Writer) copy(tmp *os.File, p *plan) (flacSum string, err error) {
+func (w *Writer) copy(tmp *os.File, p *plan) (string, error) {
 	if err := w.at(stageCopy, tmp.Name()); err != nil {
 		return "", err
 	}
@@ -679,9 +582,6 @@ func (w *Writer) copy(tmp *os.File, p *plan) (flacSum string, err error) {
 	return "", nil
 }
 
-// readBack reads the temp copy's tags and pictures and compares them with
-// what the write asked for. TagLib's write ignores keys a format rejects, so
-// this is where a refused key shows.
 func (p *plan) readBack() error {
 	got, err := readAs(p.tmp, p.file.Format, p.stat)
 	if err != nil {
@@ -735,7 +635,6 @@ func (w *Writer) checkAudio(ctx context.Context, p *plan, flacSum string) error 
 	return nil
 }
 
-// restat sees that the original is as it was when it was planned.
 func (w *Writer) restat(p plan) error {
 	if err := w.at(stageRestat, p.file.Path); err != nil {
 		return err
@@ -753,7 +652,6 @@ func (w *Writer) restat(p plan) error {
 	return nil
 }
 
-// diffTags finds a key whose values differ, or reports none.
 func diffTags(want, got map[string][]string) (string, bool) {
 	keys := make([]string, 0, len(want)+len(got))
 	for k := range want {
@@ -776,8 +674,8 @@ func sum(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+func syncPath(path string, flag int) error {
+	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
 		return err
 	}
@@ -788,14 +686,197 @@ func syncFile(path string) error {
 	return f.Close()
 }
 
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
+func syncFile(path string) error { return syncPath(path, os.O_RDWR) }
+func syncDir(dir string) error   { return syncPath(dir, os.O_RDONLY) }
+
+func FrontCover(path string) ([]byte, error) {
+	b, _, err := FrontPicture(path)
+	return b, err
+}
+
+func FrontPicture(path string) ([]byte, Picture, error) {
+	ft := FormatOf(path)
+	if ft == nil {
+		return nil, Picture{}, fmt.Errorf("%s: %w", path, ErrNotAudio)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, Picture{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, Picture{}, fmt.Errorf("%s: not a regular file", path)
+	}
+	f, ok := globalFileCache.get(path, st)
+	if !ok {
+		props, err := readProperties(path)
+		if err != nil {
+			return nil, Picture{}, err
+		}
+		f = File{Path: path, Format: ft}
+		for _, im := range props.Images {
+			f.Pictures = append(f.Pictures, Picture{Type: im.Type, Description: im.Description, MIME: im.MIMEType})
+		}
+	}
+	i := f.frontIndex()
+	if i < 0 {
+		return nil, Picture{}, nil
+	}
+	b, err := readImage(path, i)
+	return b, f.Pictures[i], err
+}
+
+func checkReplace(path string, uid int) (os.FileInfo, error) {
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("%w: the path isn't absolute", ErrRefused)
+	}
+	if !writableDir(filepath.Dir(path)) {
+		return nil, fmt.Errorf("%w: the folder isn't writable", ErrLocked)
+	}
+	st, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: not a regular file", ErrRefused)
+	}
+	if _, err := checkOwnership(st, uid, canKeepGroup); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+func CheckFile(path string, uid int) error {
+	_, err := checkReplace(path, uid)
+	return err
+}
+
+func ReplaceFile(path string, data []byte, uid int) error {
+	st, err := checkReplace(path, uid)
 	if err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
+	tmp, err := createTemp(filepath.Dir(path))
+	if err != nil {
 		return err
 	}
-	return f.Close()
+	name, done := tmp.Name(), false
+	defer func() {
+		if !done {
+			_ = os.Remove(name)
+		}
+	}()
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err == nil {
+		mode := fs.FileMode(0o644)
+		if st != nil {
+			mode = st.Mode().Perm()
+		}
+		err = tmp.Chmod(mode)
+	}
+	if err == nil && st != nil {
+		if _, gid, _, ok := owner(st); ok {
+			err = keepGroup(tmp, gid)
+		}
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	done = true
+	return syncDir(filepath.Dir(path))
+}
+
+func RemoveFile(path string, uid int) error {
+	st, err := checkReplace(path, uid)
+	if err != nil || st == nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func WritableDir(dir string) bool { return writableDir(dir) }
+
+func createTemp(dir string) (*os.File, error) {
+	for range 10 {
+		var b [tempHex / 2]byte
+		_, _ = rand.Read(b[:])
+		f, err := os.OpenFile(filepath.Join(dir, tempPrefix+hex.EncodeToString(b[:])), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return f, err
+	}
+	return nil, errors.New("no free temp name")
+}
+
+func Probe(dir string) error {
+	f, err := createTemp(dir)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return os.Remove(f.Name())
+}
+
+func IsTemp(name string) bool {
+	rest, ok := strings.CutPrefix(name, tempPrefix)
+	if !ok || len(rest) != tempHex {
+		return false
+	}
+	_, err := hex.DecodeString(rest)
+	return err == nil
+}
+
+func Sweep(root string, uid int) (removed []string, err error) {
+	var errs []error
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == root {
+				return err
+			}
+			errs = append(errs, err)
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if path != root && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !IsTemp(d.Name()) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			errs = append(errs, err)
+			return nil
+		}
+		if u, _, _, ok := owner(fi); ok && u != uid {
+			return nil
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+			return nil
+		}
+		removed = append(removed, path)
+		return nil
+	})
+	return removed, errors.Join(append([]error{walkErr}, errs...)...)
 }

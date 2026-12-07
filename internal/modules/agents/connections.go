@@ -28,7 +28,6 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// The operations a connection may hold.
 const (
 	OpLibraryRead    = "library.read"
 	OpLibraryLookup  = "library.lookup"
@@ -36,9 +35,12 @@ const (
 	OpCoversUpload   = "covers.upload"
 	OpProposalsWrite = "proposals.write"
 	OpMemoryWrite    = "memory.write"
+
+	tokenPrefix = "shelf_agent_"
+	connKey     = "agents.connection"
+	connCols    = `id, name, token_hash, operations, account_id, created_by_id, created_by, created_at, last_used_at, revoked_at, revoked_by, revoke_reason, revoked_by_name`
 )
 
-// Operations lists every operation with what it grants, in order.
 var Operations = []struct{ Name, Summary string }{
 	{OpLibraryRead, "album list, album detail, local suggestions, album cover"},
 	{OpLibraryLookup, "external suggestions (MusicBrainz, sources, LRCLIB) and cover offers"},
@@ -48,7 +50,6 @@ var Operations = []struct{ Name, Summary string }{
 	{OpMemoryWrite, "memory commits and learning commits"},
 }
 
-// AllOperations is the default set of a new connection.
 func AllOperations() []string {
 	out := make([]string, len(Operations))
 	for i, o := range Operations {
@@ -58,15 +59,12 @@ func AllOperations() []string {
 }
 
 var (
-	// ErrConnectionNotFound is a connection ID that doesn't exist.
 	ErrConnectionNotFound = errors.New("agents: connection not found")
-	// ErrNameTaken is a name an unrevoked connection already has.
-	ErrNameTaken = errors.New("agents: an active connection already has this name")
-	// ErrAlreadyRevoked is a second revocation.
-	ErrAlreadyRevoked = errors.New("agents: connection already revoked")
+	ErrNameTaken          = errors.New("agents: an active connection already has this name")
+	ErrAlreadyRevoked     = errors.New("agents: connection already revoked")
+	tokenPattern          = regexp.MustCompile(`^shelf_agent_[A-Za-z0-9_-]{43}$`)
 )
 
-// Connection is an agent's connection as listed. It never holds the token.
 type Connection struct {
 	ID           int64    `json:"id"`
 	Name         string   `json:"name"`
@@ -100,15 +98,11 @@ type connRow struct {
 	RevokedByName string         `db:"revoked_by_name"`
 }
 
-const connCols = `id, name, token_hash, operations, account_id, created_by_id, created_by, created_at, last_used_at, revoked_at, revoked_by, revoke_reason, revoked_by_name`
-
 func (r connRow) conn() Connection {
 	c := Connection{ID: r.ID, Name: r.Name, CreatedByID: r.CreatedByID, CreatedBy: r.CreatedBy,
-		CreatedAt: stamp(r.CreatedAt), LastUsedAt: optStamp(r.LastUsedAt), RevokedAt: optStamp(r.RevokedAt), RevokeReason: r.RevokeReason, RevokedBy: r.RevokedByName}
+		CreatedAt: stamp(r.CreatedAt), LastUsedAt: optStamp(r.LastUsedAt), RevokedAt: optStamp(r.RevokedAt),
+		RevokeReason: r.RevokeReason, RevokedBy: r.RevokedByName, Operations: []string{}}
 	_ = json.Unmarshal([]byte(r.Operations), &c.Operations)
-	if c.Operations == nil {
-		c.Operations = []string{}
-	}
 	if r.AccountID.Valid {
 		id := r.AccountID.Int64
 		c.AccountID = &id
@@ -117,8 +111,7 @@ func (r connRow) conn() Connection {
 }
 
 func (c Connection) can(op string) bool { return slices.Contains(c.Operations, op) }
-
-func stamp(t db.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+func stamp(t db.Time) string            { return t.UTC().Format(time.RFC3339Nano) }
 func optStamp(t db.Time) *string {
 	if t.IsZero() {
 		return nil
@@ -126,10 +119,6 @@ func optStamp(t db.Time) *string {
 	s := stamp(t)
 	return &s
 }
-
-const tokenPrefix = "shelf_agent_"
-
-var tokenPattern = regexp.MustCompile(`^shelf_agent_[A-Za-z0-9_-]{43}$`)
 
 func newToken() string {
 	b := make([]byte, 32)
@@ -145,8 +134,7 @@ func hashToken(t string) string {
 }
 
 func checkName(name string) error {
-	n := utf8.RuneCountInString(name)
-	if n < 1 || n > 64 || !utf8.ValidString(name) {
+	if n := utf8.RuneCountInString(name); n < 1 || n > 64 || !utf8.ValidString(name) {
 		return errors.New("a connection name has 1 to 64 characters")
 	}
 	for _, r := range name {
@@ -161,10 +149,10 @@ func checkName(name string) error {
 }
 
 func checkOperations(ops []string) ([]string, error) {
-	if ops == nil {
-		return AllOperations(), nil
-	}
 	all := AllOperations()
+	if ops == nil {
+		return all, nil
+	}
 	out := []string{}
 	for _, o := range ops {
 		if !slices.Contains(all, o) {
@@ -174,14 +162,10 @@ func checkOperations(ops []string) ([]string, error) {
 			out = append(out, o)
 		}
 	}
-	// Keep the documented order, so lists read the same everywhere.
 	slices.SortFunc(out, func(a, b string) int { return slices.Index(all, a) - slices.Index(all, b) })
 	return out, nil
 }
 
-// AddConnection creates a connection and returns it with its token, which
-// is shown this once. The author comes from ctx; without one it is the CLI.
-// ops nil means every operation.
 func (m *Module) AddConnection(ctx context.Context, name string, ops []string) (Connection, string, error) {
 	a := identity.From(ctx)
 	if a.ID == "" {
@@ -191,15 +175,12 @@ func (m *Module) AddConnection(ctx context.Context, name string, ops []string) (
 }
 
 func accountOf(a identity.Author) *int64 {
-	s, ok := strings.CutPrefix(a.ID, "user:")
-	if !ok {
-		return nil
+	if s, ok := strings.CutPrefix(a.ID, "user:"); ok {
+		if id, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return &id
+		}
 	}
-	id, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return nil
-	}
-	return &id
+	return nil
 }
 
 func (m *Module) createConnection(ctx context.Context, name string, ops []string, a identity.Author) (Connection, string, error) {
@@ -222,10 +203,9 @@ func (m *Module) createConnection(ctx context.Context, name string, ops []string
 		}
 		res, err := tx.ExecContext(ctx, `INSERT INTO agents_connections (name, token_hash, operations, account_id, created_by_id, created_by, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`, name, hashToken(token), mustJSON(ops), accountOf(a), a.ID, a.Label(), m.now())
-		if err != nil {
-			return err
+		if err == nil {
+			id, err = res.LastInsertId()
 		}
-		id, err = res.LastInsertId()
 		return err
 	})
 	if err != nil {
@@ -244,14 +224,13 @@ func (m *Module) connection(ctx context.Context, id int64) (Connection, error) {
 	return r.conn(), err
 }
 
-// ListConnections lists every connection, revoked ones included, by ID.
 func (m *Module) ListConnections(ctx context.Context) ([]Connection, error) {
-	rows := []struct {
+	var rows []struct {
 		connRow
 		LastRunAt db.Time `db:"last_run_at"`
 		Proposals int     `db:"proposals"`
 		Rules     int     `db:"rules"`
-	}{}
+	}
 	if err := m.db.R.SelectContext(ctx, &rows, `SELECT c.*,
 		r.last_run_at, coalesce(p.proposals, 0) AS proposals, coalesce(m.rules, 0) AS rules
 		FROM agents_connections c
@@ -264,18 +243,28 @@ func (m *Module) ListConnections(ctx context.Context) ([]Connection, error) {
 	out := make([]Connection, len(rows))
 	for i, r := range rows {
 		out[i] = r.conn()
-		out[i].LastRunAt = optStamp(r.LastRunAt)
-		out[i].Proposals = r.Proposals
-		out[i].Rules = r.Rules
+		out[i].LastRunAt, out[i].Proposals, out[i].Rules = optStamp(r.LastRunAt), r.Proposals, r.Rules
 	}
 	return out, nil
 }
 
-// RevokeConnection revokes a connection for good. The author comes from
-// ctx; without one it is the CLI. Re-enabling the feature never revives it.
+func checkActiveConn(ctx context.Context, tx *sqlx.Tx, id int64) error {
+	var revoked db.Time
+	err := tx.GetContext(ctx, &revoked, `SELECT revoked_at FROM agents_connections WHERE id = ?`, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConnectionNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if !revoked.IsZero() {
+		return ErrAlreadyRevoked
+	}
+	return nil
+}
+
 func (m *Module) RevokeConnection(ctx context.Context, id int64) error {
-	a := identity.From(ctx)
-	reason := "user"
+	a, reason := identity.From(ctx), "user"
 	if a.ID == "" || a.ID == "cli" {
 		a, reason = identity.Author{ID: "cli", Name: "CLI"}, "cli"
 	}
@@ -284,42 +273,22 @@ func (m *Module) RevokeConnection(ctx context.Context, id int64) error {
 
 func (m *Module) revoke(ctx context.Context, id int64, by, name, reason string) error {
 	return m.db.Write(ctx, func(tx *sqlx.Tx) error {
-		var revoked db.Time
-		err := tx.GetContext(ctx, &revoked, `SELECT revoked_at FROM agents_connections WHERE id = ?`, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrConnectionNotFound
-		}
-		if err != nil {
+		if err := checkActiveConn(ctx, tx, id); err != nil {
 			return err
 		}
-		if !revoked.IsZero() {
-			return ErrAlreadyRevoked
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE agents_connections SET revoked_at = ?, revoked_by = ?, revoked_by_name = ?, revoke_reason = ? WHERE id = ?`,
+		_, err := tx.ExecContext(ctx, `UPDATE agents_connections SET revoked_at = ?, revoked_by = ?, revoked_by_name = ?, revoke_reason = ? WHERE id = ?`,
 			m.now(), by, name, reason, id)
 		return err
 	})
 }
 
-// NewSecret gives an active connection a new token and returns it, shown
-// this once. Shelf keeps only the hash, so an agent that lost its token gets
-// a new one. The old token stops working at once. The connection keeps its
-// name, permissions, runs, proposals and memory.
 func (m *Module) NewSecret(ctx context.Context, id int64) (Connection, string, error) {
 	token := newToken()
 	err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
-		var revoked db.Time
-		err := tx.GetContext(ctx, &revoked, `SELECT revoked_at FROM agents_connections WHERE id = ?`, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrConnectionNotFound
-		}
-		if err != nil {
+		if err := checkActiveConn(ctx, tx, id); err != nil {
 			return err
 		}
-		if !revoked.IsZero() {
-			return ErrAlreadyRevoked
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE agents_connections SET token_hash = ? WHERE id = ?`, hashToken(token), id)
+		_, err := tx.ExecContext(ctx, `UPDATE agents_connections SET token_hash = ? WHERE id = ?`, hashToken(token), id)
 		return err
 	})
 	if err != nil {
@@ -329,8 +298,6 @@ func (m *Module) NewSecret(ctx context.Context, id int64) (Connection, string, e
 	return c, token, err
 }
 
-// limiter holds each connection's token bucket and when its last use was
-// stored.
 type limiter struct {
 	mu      sync.Mutex
 	rate    rate.Limit
@@ -347,12 +314,7 @@ func rateBurst(perSecond int) int {
 }
 
 func newLimiter(perSecond int) *limiter {
-	return &limiter{
-		rate:    rate.Limit(perSecond),
-		burst:   rateBurst(perSecond),
-		buckets: map[int64]*rate.Limiter{},
-		used:    map[int64]time.Time{},
-	}
+	return &limiter{rate: rate.Limit(perSecond), burst: rateBurst(perSecond), buckets: map[int64]*rate.Limiter{}, used: map[int64]time.Time{}}
 }
 
 func (l *limiter) allow(id int64, now time.Time) bool {
@@ -366,7 +328,6 @@ func (l *limiter) allow(id int64, now time.Time) bool {
 	return b.AllowN(now, 1)
 }
 
-// touch reports whether last_used_at is due a write, at most once a minute.
 func (l *limiter) touch(id int64, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -377,14 +338,8 @@ func (l *limiter) touch(id int64, now time.Time) bool {
 	return true
 }
 
-const connKey = "agents.connection"
-
 func current(c *echo.Context) Connection { v, _ := c.Get(connKey).(Connection); return v }
 
-// bearerToken takes the agent token from an Authorization header. An agent
-// that gets a 401 on one call and not the others has to see what went
-// wrong with that call's header, so each problem gets its own message.
-// Messages never repeat the header, which may hold a real token.
 func bearerToken(h string) (token, problem string) {
 	f := strings.Fields(h)
 	switch {
@@ -402,9 +357,6 @@ func bearerToken(h string) (token, problem string) {
 	return f[1], ""
 }
 
-// tokenShape says how a token differs from an agent token's shape. Agents
-// retype tokens and drop characters. A length counts the whole token, prefix
-// included, so the agent can compare it with the token it was given.
 func tokenShape(t string) string {
 	const want = len(tokenPrefix) + 43
 	switch {
@@ -417,8 +369,6 @@ func tokenShape(t string) string {
 	}
 }
 
-// agentAuth authenticates every /api/agent/v1 request by its bearer token.
-// Session cookies play no part.
 func (m *Module) agentAuth(next echo.HandlerFunc) echo.HandlerFunc {
 	return m.h(func(c *echo.Context) error {
 		ctx := c.Request().Context()
@@ -427,11 +377,9 @@ func (m *Module) agentAuth(next echo.HandlerFunc) echo.HandlerFunc {
 			return fail(http.StatusUnauthorized, "unauthorized", problem)
 		}
 		var r connRow
-		err := m.db.R.GetContext(ctx, &r, `SELECT `+connCols+` FROM agents_connections WHERE token_hash = ?`, hashToken(token))
-		if errors.Is(err, sql.ErrNoRows) {
+		if err := m.db.R.GetContext(ctx, &r, `SELECT `+connCols+` FROM agents_connections WHERE token_hash = ?`, hashToken(token)); errors.Is(err, sql.ErrNoRows) {
 			return fail(http.StatusUnauthorized, "unauthorized", "unknown agent token")
-		}
-		if err != nil {
+		} else if err != nil {
 			return err
 		}
 		if !r.RevokedAt.IsZero() {
@@ -463,12 +411,11 @@ func (m *Module) agentAuth(next echo.HandlerFunc) echo.HandlerFunc {
 			}
 		}
 		c.Set(connKey, conn)
-		c.SetRequest(c.Request().WithContext(identity.With(ctx, identity.Author{ID: "agent:" + strconv.FormatInt(conn.ID, 10), Name: conn.Name})))
+		c.SetRequest(c.Request().WithContext(identity.With(ctx, identity.Author{ID: agentID(conn.ID), Name: conn.Name})))
 		return next(c)
 	})
 }
 
-// need wraps a handler that requires op.
 func (m *Module) need(op string, f echo.HandlerFunc) echo.HandlerFunc {
 	return m.h(func(c *echo.Context) error {
 		if !current(c).can(op) {

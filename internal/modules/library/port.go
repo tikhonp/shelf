@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,30 +24,19 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/db"
 )
 
-// Limits of the port's reads.
 const (
 	portPageAlbums  = 100
 	portPageHistory = 50
-	// historyFiles bounds the files of one change in a history page, since
-	// a run's album may have hundreds.
-	historyFiles = 200
-	// checkedKeep is how long a cover CoverInfo, PutCover or
-	// MaterializeOffer checked may be pinned without another check. It is
-	// shorter than uploadKeep, and each check renews the upload, so a
-	// pinned cover is never swept between its check and its pin.
-	checkedKeep = 23 * time.Hour
+	historyFiles    = 200
+	checkedKeep     = 23 * time.Hour
 )
 
-// Port is the library as other modules see it. It needs Init to have run
-// before its first call.
 func (m *Module) Port() libraryport.Port { return port{m} }
 
 type port struct{ m *Module }
 
 var _ libraryport.Port = port{}
 
-// checked records a cover the port read and decoded, so Pin can take it in
-// a transaction without reading the store.
 func (m *Module) checked(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -82,15 +70,26 @@ func notFound(err error) error {
 	return err
 }
 
+func cacheRead(cache *tagio.ReadCache, abs string) (tagio.File, error) {
+	if cache != nil {
+		return cache.Read(abs)
+	}
+	return tagio.Read(abs)
+}
+
+func cacheFrontCover(cache *tagio.ReadCache, abs string) ([]byte, error) {
+	if cache != nil {
+		return cache.FrontCover(abs)
+	}
+	return tagio.FrontCover(abs)
+}
+
 func (p port) Albums(ctx context.Context, q libraryport.AlbumQuery) (libraryport.AlbumPage, error) {
 	m := p.m
 	lq := listQuery{Search: strings.TrimSpace(q.Search), Folder: strings.Trim(q.Folder, "/"), Source: q.Source,
-		Sort: cmp.Or(q.Sort, "album"), Desc: q.Desc, Limit: q.Limit, Offset: q.Offset}
+		Sort: cmp.Or(q.Sort, "album"), Desc: q.Desc, Limit: cmp.Or(q.Limit, portPageAlbums), Offset: q.Offset}
 	bad := func(msg string) (libraryport.AlbumPage, error) {
 		return libraryport.AlbumPage{}, fmt.Errorf("%w: %s", libraryport.ErrRefused, msg)
-	}
-	if lq.Limit == 0 {
-		lq.Limit = portPageAlbums
 	}
 	if lq.Limit < 1 || lq.Limit > portPageAlbums || lq.Offset < 0 {
 		return bad("limit must be 1 to " + strconv.Itoa(portPageAlbums) + " and offset at least 0")
@@ -98,16 +97,13 @@ func (p port) Albums(ctx context.Context, q libraryport.AlbumQuery) (libraryport
 	if !m.validSource(lq.Source) {
 		return bad("unknown source " + strconv.Quote(lq.Source))
 	}
-	switch f := q.Filter; {
-	case f == "" || f == "all":
-	case f == "issues" || f == "guide" || f == "no_mbid" || slices.Contains(Kinds, Kind(f)):
-		lq.Filter = f
-	default:
-		return bad("unknown filter " + strconv.Quote(f))
+	if !validFilter(q.Filter) {
+		return bad("unknown filter " + strconv.Quote(q.Filter))
 	}
-	switch lq.Sort {
-	case "album", "artist", "year", "added":
-	default:
+	if q.Filter != "" && q.Filter != "all" {
+		lq.Filter = q.Filter
+	}
+	if !slices.Contains([]string{"album", "artist", "year", "added"}, lq.Sort) {
 		return bad("sort must be album, artist, year or added")
 	}
 	rows, total, err := m.store.albums(ctx, lq)
@@ -195,16 +191,15 @@ func (p port) Suggestions(ctx context.Context, albumID int64, external bool) (js
 }
 
 func (p port) AlbumCover(ctx context.Context, albumID int64) ([]byte, string, error) {
-	m := p.m
-	row, err := m.store.album(ctx, albumID)
+	row, err := p.m.store.album(ctx, albumID)
 	if err != nil {
 		return nil, "", notFound(err)
 	}
-	files, err := m.store.albumFiles(ctx, albumID)
+	files, err := p.m.store.albumFiles(ctx, albumID)
 	if err != nil {
 		return nil, "", err
 	}
-	b := m.shownCover(row.Folder, files)
+	b := p.m.shownCover(row.Folder, files)
 	if b == nil {
 		return nil, "", libraryport.ErrNotFound
 	}
@@ -224,8 +219,7 @@ func (p port) history(ctx context.Context, after int64, limit int, review bool) 
 	if limit < 1 || limit > portPageHistory {
 		limit = portPageHistory
 	}
-	// Clear can remove a later completed change while an earlier write is pending.
-	// Neither returned rows nor the trim marker may let learning skip that write.
+	// Hold barrier below any pending write so Clear never lets learning skip it.
 	var barrier int64
 	if err := m.store.db.R.GetContext(ctx, &barrier, `SELECT coalesce(min(id),9223372036854775807) FROM library_changes WHERE parent IS NULL AND id > ? AND state IN ('queued','writing')`, after); err != nil {
 		return libraryport.HistoryPage{}, err
@@ -258,8 +252,6 @@ func (p port) historyChange(ctx context.Context, r changeRow, review bool) (libr
 		Author: j.Author, Folder: r.Folder, Title: r.Title, Artist: r.Artist, State: r.State, Undone: r.Undone,
 		CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339Nano), Files: []libraryport.HistoryFile{}}
 	if j.Run != nil {
-		// A run's album changes are its children, which the history by ID
-		// never lists, and the run's own row has no files.
 		if r.Kind == KindSave {
 			hc.Kind = "run"
 		}
@@ -285,17 +277,18 @@ func (p port) historyChange(ctx context.Context, r changeRow, review bool) (libr
 		hf := libraryport.HistoryFile{PreviewFile: pf, Written: f.Written}
 		if review && f.Kind == fileAudio {
 			keys := map[string][]string{}
-			for key, values := range f.After {
-				keys[key] = values
+			for k, vs := range f.After {
+				keys[k] = vs
 			}
-			for key := range f.Before {
-				if _, ok := keys[key]; !ok {
-					keys[key] = nil
+			for k := range f.Before {
+				if _, ok := keys[k]; !ok {
+					keys[k] = nil
 				}
 			}
-			for key, values := range keys {
-				tag := libraryport.Tag{Key: key, Values: values}
-				for _, field := range tagio.FieldsOf(tagio.FormatOf(f.Path), key) {
+			ft := tagio.FormatOf(f.Path)
+			for k, vs := range keys {
+				tag := libraryport.Tag{Key: k, Values: vs}
+				for _, field := range tagio.FieldsOf(ft, k) {
 					tag.Fields = append(tag.Fields, field.Name)
 				}
 				hf.Tags = append(hf.Tags, tag)
@@ -334,113 +327,51 @@ func (p port) changes(ctx context.Context, q sqlx.QueryerContext, ids []int64) (
 	if len(ids) == 0 {
 		return out, nil
 	}
-	seen := make(map[int64]struct{}, len(ids))
-	uniq := make([]int64, 0, len(ids))
-	for _, id := range ids {
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			uniq = append(uniq, id)
-		}
-	}
-	rows := make([]changeRow, 0, len(uniq))
-	for start := 0; start < len(uniq); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(uniq))
-		query, args, err := sqlx.In(`SELECT `+changeCols+` FROM library_changes WHERE id IN (?)`, uniq[start:end])
-		if err != nil {
-			return nil, err
-		}
-		var chunk []changeRow
-		if err := sqlx.SelectContext(ctx, q, &chunk, query, args...); err != nil {
-			return nil, err
-		}
-		rows = append(rows, chunk...)
-	}
-	if len(rows) == 0 {
-		return out, nil
+	rows, err := selectIn[changeRow](ctx, q, `SELECT `+changeCols+` FROM library_changes WHERE id IN (?)`, ids)
+	if err != nil || len(rows) == 0 {
+		return out, err
 	}
 	foundIDs := make([]int64, 0, len(rows))
-	targetSet := make(map[int64]struct{}, len(rows)*2)
 	targets := make([]int64, 0, len(rows)*2)
-	addTarget := func(t int64) {
-		if _, ok := targetSet[t]; !ok {
-			targetSet[t] = struct{}{}
-			targets = append(targets, t)
-		}
-	}
 	for _, c := range rows {
 		foundIDs = append(foundIDs, c.ID)
-		addTarget(c.ID)
+		targets = append(targets, c.ID)
 		if c.Parent != nil {
-			addTarget(*c.Parent)
+			targets = append(targets, *c.Parent)
 		}
 	}
-
 	type fileCount struct {
 		ID      int64 `db:"id"`
 		Files   int   `db:"files"`
 		Written int   `db:"written"`
 	}
-	directCounts := map[int64]fileCount{}
-	childCounts := map[int64]fileCount{}
-	for start := 0; start < len(foundIDs); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(foundIDs))
-		chunkIDs := foundIDs[start:end]
-
-		dq, dargs, err := sqlx.In(`SELECT change_id AS id, count(*) AS files, coalesce(sum(written), 0) AS written
-			FROM library_change_files WHERE change_id IN (?) GROUP BY change_id`, chunkIDs)
-		if err != nil {
-			return nil, err
-		}
-		var drows []fileCount
-		if err := sqlx.SelectContext(ctx, q, &drows, dq, dargs...); err != nil {
-			return nil, err
-		}
-		for _, r := range drows {
-			directCounts[r.ID] = r
-		}
-
-		cq, cargs, err := sqlx.In(`SELECT c.parent AS id, count(*) AS files, coalesce(sum(f.written), 0) AS written
-			FROM library_change_files f JOIN library_changes c ON c.id = f.change_id
-			WHERE c.parent IN (?) GROUP BY c.parent`, chunkIDs)
-		if err != nil {
-			return nil, err
-		}
-		var crows []fileCount
-		if err := sqlx.SelectContext(ctx, q, &crows, cq, cargs...); err != nil {
-			return nil, err
-		}
-		for _, r := range crows {
-			childCounts[r.ID] = r
-		}
+	drows, err := selectIn[fileCount](ctx, q, `SELECT change_id AS id, count(*) AS files, coalesce(sum(written), 0) AS written FROM library_change_files WHERE change_id IN (?) GROUP BY change_id`, foundIDs)
+	if err != nil {
+		return nil, err
 	}
-
-	undoingTargets := map[int64]bool{}
-	for start := 0; start < len(targets); start += sqlBatchLimit {
-		end := min(start+sqlBatchLimit, len(targets))
-		uq, uargs, err := sqlx.In(`SELECT DISTINCT target FROM library_changes
-			WHERE target IN (?) AND kind = ? AND state IN (?, ?)`,
-			targets[start:end], KindUndo, StateQueued, StateWriting)
-		if err != nil {
-			return nil, err
-		}
-		var ut []int64
-		if err := sqlx.SelectContext(ctx, q, &ut, uq, uargs...); err != nil {
-			return nil, err
-		}
-		for _, t := range ut {
-			undoingTargets[t] = true
-		}
+	crows, err := selectIn[fileCount](ctx, q, `SELECT c.parent AS id, count(*) AS files, coalesce(sum(f.written), 0) AS written FROM library_change_files f JOIN library_changes c ON c.id = f.change_id WHERE c.parent IN (?) GROUP BY c.parent`, foundIDs)
+	if err != nil {
+		return nil, err
 	}
-
+	ut, err := selectIn[int64](ctx, q, `SELECT DISTINCT target FROM library_changes WHERE target IN (?) AND kind = ? AND state IN (?, ?)`, targets, KindUndo, StateQueued, StateWriting)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[int64]fileCount{}
+	for _, r := range append(drows, crows...) {
+		fc := counts[r.ID]
+		fc.Files += r.Files
+		fc.Written += r.Written
+		counts[r.ID] = fc
+	}
+	undoing := map[int64]bool{}
+	for _, t := range ut {
+		undoing[t] = true
+	}
 	for _, c := range rows {
-		dc := directCounts[c.ID]
-		cc := childCounts[c.ID]
-		undoing := undoingTargets[c.ID]
-		if c.Parent != nil && undoingTargets[*c.Parent] {
-			undoing = true
-		}
+		fc := counts[c.ID]
 		st := libraryport.ChangeStatus{ID: c.ID, State: c.State, Reason: c.Reason, Error: c.Error, Undone: c.Undone,
-			Undoing: undoing, Files: dc.Files + cc.Files, Written: dc.Written + cc.Written}
+			Undoing: undoing[c.ID] || (c.Parent != nil && undoing[*c.Parent]), Files: fc.Files, Written: fc.Written}
 		if !c.FinishedAt.IsZero() {
 			s := c.FinishedAt.UTC().Format(time.RFC3339)
 			st.FinishedAt = &s
@@ -450,12 +381,6 @@ func (p port) changes(ctx context.Context, q sqlx.QueryerContext, ids []int64) (
 	return out, nil
 }
 
-func portImage(info imageInfo) libraryport.Image {
-	return libraryport.Image{ID: info.ID, MIME: info.MIME, Width: info.Width, Height: info.Height, Size: info.Size}
-}
-
-// keep stores a checked cover, renews its time in the store, and lets Pin
-// take it.
 func (m *Module) keep(b []byte) (libraryport.Image, error) {
 	m.coverInputMu.Lock()
 	defer m.coverInputMu.Unlock()
@@ -467,22 +392,17 @@ func (m *Module) keepUnlocked(b []byte) (libraryport.Image, error) {
 	if err != nil {
 		return libraryport.Image{}, refused(err)
 	}
-	// Agent uploads are external input. Decode only after bounding the
-	// dimensions, so a small compressed file cannot allocate an unbounded image.
+	// Bound dimensions before decoding untrusted artwork to prevent memory exhaustion.
 	if info.Width < 1 || info.Height < 1 || info.Width > 16384 || info.Height > 16384 || int64(info.Width)*int64(info.Height) > 40_000_000 {
 		return libraryport.Image{}, fmt.Errorf("%w: artwork is limited to 40 million pixels and 16384 pixels per side", libraryport.ErrRefused)
 	}
 	if _, _, err := image.Decode(bytes.NewReader(b)); err != nil {
 		return libraryport.Image{}, fmt.Errorf("%w: the image cannot be decoded", libraryport.ErrRefused)
 	}
-	if _, err := m.covers.put(b); err != nil {
+	if err := m.keepPreviewCover(b); err != nil {
 		return libraryport.Image{}, err
 	}
-	if err := m.covers.touch(info.ID, time.Now()); err != nil {
-		return libraryport.Image{}, err
-	}
-	m.checked(info.ID)
-	return portImage(info), nil
+	return libraryport.Image{ID: info.ID, MIME: info.MIME, Width: info.Width, Height: info.Height, Size: info.Size}, nil
 }
 
 func (p port) PutCover(_ context.Context, b []byte) (libraryport.Image, error) {
@@ -493,20 +413,19 @@ func (p port) PutCover(_ context.Context, b []byte) (libraryport.Image, error) {
 }
 
 func (p port) MaterializeOffer(ctx context.Context, offer string) (libraryport.Image, error) {
-	m := p.m
-	r, err := m.store.remote(ctx, offer)
+	r, err := p.m.store.remote(ctx, offer)
 	if err != nil {
 		return libraryport.Image{}, notFound(err)
 	}
-	b, err := m.fetchImage(ctx, r.URL)
+	b, err := p.m.fetchImage(ctx, r.URL)
 	if errors.Is(err, tagio.ErrRefused) {
 		return libraryport.Image{}, fmt.Errorf("%w: the image is over 32 MiB", libraryport.ErrRefused)
 	}
 	if err != nil {
-		m.log.Warn("library: fetch a suggested cover", "error", err)
+		p.m.log.Warn("library: fetch a suggested cover", "error", err)
 		return libraryport.Image{}, errors.New("the image can't be fetched")
 	}
-	return m.keep(b)
+	return p.m.keep(b)
 }
 
 func (p port) CoverInfo(_ context.Context, id string) (libraryport.Image, error) {
@@ -524,9 +443,6 @@ func (p port) CoverBytes(_ context.Context, id string) ([]byte, error) {
 	return b, notFound(err)
 }
 
-// Pin keeps covers through retention. It reads no file, so it can run in
-// the caller's transaction: a cover qualifies when CoverInfo, PutCover or
-// MaterializeOffer checked it lately, or when it is pinned already.
 func (p port) Pin(ctx context.Context, tx *sqlx.Tx, holder string, ids []string) error {
 	if holder == "" || len(holder) > 200 {
 		return fmt.Errorf("%w: a pin's holder is 1 to 200 characters", libraryport.ErrRefused)
@@ -545,8 +461,7 @@ func (p port) Pin(ctx context.Context, tx *sqlx.Tx, holder string, ids []string)
 				return fmt.Errorf("%w: cover %s isn't checked; read it with CoverInfo before the transaction", libraryport.ErrNotFound, id)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO library_cover_pins (holder, cover, created_at) VALUES (?, ?, ?)
-			ON CONFLICT (holder, cover) DO NOTHING`, holder, id, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO library_cover_pins (holder, cover, created_at) VALUES (?, ?, ?) ON CONFLICT (holder, cover) DO NOTHING`, holder, id, now); err != nil {
 			return err
 		}
 	}
@@ -558,7 +473,6 @@ func (port) Unpin(ctx context.Context, tx *sqlx.Tx, holder string) error {
 	return err
 }
 
-// portStored is a Plan's opaque part: the change Enqueue stores.
 type portStored struct {
 	AlbumID int64        `json:"album_id"`
 	Folder  string       `json:"folder"`
@@ -577,11 +491,8 @@ type planCache struct {
 
 func newPlanCache() *planCache {
 	return &planCache{
-		reads:      tagio.NewReadCache(),
-		files:      map[int64]*file{},
-		albumOf:    map[string]int64{},
-		albums:     map[int64]albumRow{},
-		albumFiles: map[int64][]*file{},
+		reads: tagio.NewReadCache(), files: map[int64]*file{},
+		albumOf: map[string]int64{}, albums: map[int64]albumRow{}, albumFiles: map[int64][]*file{},
 	}
 }
 
@@ -591,6 +502,24 @@ func (p port) Plan(ctx context.Context, r libraryport.PlanRequest) (libraryport.
 
 func (p port) PlanBatch(ctx context.Context, rs []libraryport.PlanRequest) ([]libraryport.Plan, error) {
 	return p.planBatch(ctx, rs, newPlanCache())
+}
+
+func (p port) planBatch(ctx context.Context, rs []libraryport.PlanRequest, cache *planCache) ([]libraryport.Plan, error) {
+	if len(rs) == 0 {
+		return nil, nil
+	}
+	if err := p.warmPlanCache(ctx, rs, cache, true); err != nil {
+		return nil, err
+	}
+	out := make([]libraryport.Plan, len(rs))
+	for i, r := range rs {
+		pl, err := p.planOne(ctx, r, cache)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = pl
+	}
+	return out, nil
 }
 
 func (p port) Matches(ctx context.Context, rs []libraryport.PlanRequest) ([]bool, error) {
@@ -612,10 +541,7 @@ func (p port) Matches(ctx context.Context, rs []libraryport.PlanRequest) ([]bool
 	return out, nil
 }
 
-// warmPlanCache batches DB lookups and parallel TagLib reads across a batch of
-// plan or match requests so tracks are resolved and read once in parallel.
 func (p port) warmPlanCache(ctx context.Context, rs []libraryport.PlanRequest, cache *planCache, prefetchAudio bool) error {
-	m := p.m
 	var needIDs []int64
 	seenID := map[int64]bool{}
 	for _, r := range rs {
@@ -627,7 +553,7 @@ func (p port) warmPlanCache(ctx context.Context, rs []libraryport.PlanRequest, c
 		}
 	}
 	if len(needIDs) > 0 {
-		loaded, err := m.store.filesByIDs(ctx, needIDs)
+		loaded, err := p.m.store.filesByIDs(ctx, needIDs)
 		if err != nil {
 			return err
 		}
@@ -635,20 +561,19 @@ func (p port) warmPlanCache(ctx context.Context, rs []libraryport.PlanRequest, c
 			cache.files[id] = f
 		}
 	}
-	var needPaths []string
-	var absPaths []string
+	var needPaths, absPaths []string
 	for _, id := range needIDs {
 		if f := cache.files[id]; f != nil {
 			if _, ok := cache.albumOf[f.Path]; !ok {
 				needPaths = append(needPaths, f.Path)
 			}
 			if prefetchAudio {
-				absPaths = append(absPaths, m.abs(f.Path))
+				absPaths = append(absPaths, p.m.abs(f.Path))
 			}
 		}
 	}
 	if len(needPaths) > 0 {
-		albums, err := m.store.albumsOf(ctx, needPaths)
+		albums, err := p.m.store.albumsOf(ctx, needPaths)
 		if err != nil {
 			return err
 		}
@@ -662,87 +587,92 @@ func (p port) warmPlanCache(ctx context.Context, rs []libraryport.PlanRequest, c
 	return nil
 }
 
-func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *planCache) (bool, error) {
+// resolvePlanTarget validates that all track IDs belong to one live album and loads its files.
+func (p port) resolvePlanTarget(ctx context.Context, order []int64, cache *planCache) (row albumRow, files []*file, byID map[int64]*file, refusal *libraryport.Refusal, err error) {
 	m := p.m
-	if len(r.Files) == 0 {
-		return false, nil
+	regroup := func(msg string, track int64) (albumRow, []*file, map[int64]*file, *libraryport.Refusal, error) {
+		return albumRow{}, nil, nil, &libraryport.Refusal{Error: msg, Reason: "regrouped", TrackID: track}, nil
 	}
-	var order []int64
-	edits := map[int64][]tagio.Edit{}
-	n := 0
-	for _, f := range r.Files {
-		if _, ok := edits[f.TrackID]; !ok {
-			order = append(order, f.TrackID)
-			edits[f.TrackID] = []tagio.Edit{}
-		}
-		for _, e := range f.Edits {
-			edits[f.TrackID] = append(edits[f.TrackID], tagio.Edit{Field: e.Field, Key: e.Key, Values: e.Values})
-			n++
-		}
-	}
-	if n > maxEdits {
-		return false, nil
-	}
-	albumID := int64(0)
+	var albumID int64
 	for _, id := range order {
 		f, ok := cache.files[id]
 		if !ok {
-			var err error
-			f, err = m.store.fileByID(ctx, id)
-			if errors.Is(err, errNotFound) {
-				return false, nil
-			}
-			if err != nil {
-				return false, err
+			if f, err = m.store.fileByID(ctx, id); errors.Is(err, errNotFound) {
+				return regroup(fmt.Sprintf("track %d is gone from the library", id), id)
+			} else if err != nil {
+				return albumRow{}, nil, nil, nil, err
 			}
 			cache.files[id] = f
 		}
 		a, ok := cache.albumOf[f.Path]
 		if !ok {
-			var err error
-			a, err = m.store.albumOf(ctx, f.Path)
-			if err != nil {
-				return false, err
+			if a, err = m.store.albumOf(ctx, f.Path); err != nil {
+				return albumRow{}, nil, nil, nil, err
 			}
 			cache.albumOf[f.Path] = a
 		}
-		if a == 0 || albumID != 0 && a != albumID {
-			return false, nil
+		if a == 0 {
+			return regroup(fmt.Sprintf("track %d is on no album now", id), id)
+		}
+		if albumID != 0 && a != albumID {
+			return regroup("the tracks are on more than one album now", id)
 		}
 		albumID = a
 	}
 	row, ok := cache.albums[albumID]
 	if !ok {
-		var err error
-		row, err = m.store.album(ctx, albumID)
-		if errors.Is(err, errNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
+		if row, err = m.store.album(ctx, albumID); errors.Is(err, errNotFound) {
+			return regroup("the album is gone from the library", 0)
+		} else if err != nil {
+			return albumRow{}, nil, nil, nil, err
 		}
 		cache.albums[albumID] = row
 	}
-	files, ok := cache.albumFiles[albumID]
+	files, ok = cache.albumFiles[albumID]
 	if !ok {
-		var err error
-		files, err = m.store.albumFiles(ctx, albumID)
-		if err != nil {
-			return false, err
+		if files, err = m.store.albumFiles(ctx, albumID); err != nil {
+			return albumRow{}, nil, nil, nil, err
 		}
 		cache.albumFiles[albumID] = files
 	}
-	byID := map[int64]*file{}
+	byID = make(map[int64]*file, len(files))
 	for _, f := range files {
 		byID[f.ID] = f
 	}
+	return row, files, byID, nil, nil
+}
+
+func collectPlanEdits(r libraryport.PlanRequest) (order []int64, edits map[int64][]editJSON, total int) {
+	edits = map[int64][]editJSON{}
+	for _, f := range r.Files {
+		if _, ok := edits[f.TrackID]; !ok {
+			order = append(order, f.TrackID)
+			edits[f.TrackID] = []editJSON{}
+		}
+		for _, e := range f.Edits {
+			edits[f.TrackID] = append(edits[f.TrackID], editJSON{Field: e.Field, Key: e.Key, Values: e.Values, Anchor: e.Anchor})
+			total++
+		}
+	}
+	return order, edits, total
+}
+
+func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *planCache) (bool, error) {
+	if len(r.Files) == 0 {
+		return false, nil
+	}
+	order, edits, n := collectPlanEdits(r)
+	if n > maxEdits {
+		return false, nil
+	}
+	row, files, byID, ref, err := p.resolvePlanTarget(ctx, order, cache)
+	if err != nil || ref != nil {
+		return false, err
+	}
 	prefetch := make([]string, 0, len(order))
 	for _, id := range order {
-		if len(edits[id]) == 0 && r.Cover == nil {
-			continue
-		}
-		if f := byID[id]; f != nil {
-			prefetch = append(prefetch, m.abs(f.Path))
+		if (len(edits[id]) > 0 || r.Cover != nil) && byID[id] != nil {
+			prefetch = append(prefetch, p.m.abs(byID[id].Path))
 		}
 	}
 	cache.reads.Prefetch(prefetch)
@@ -754,38 +684,23 @@ func (p port) matchesOne(ctx context.Context, r libraryport.PlanRequest, cache *
 		if len(edits[id]) == 0 {
 			continue
 		}
-		tf, err := cache.reads.Read(m.abs(f.Path))
+		tf, err := cache.reads.Read(p.m.abs(f.Path))
 		if err != nil {
 			return false, nil
 		}
-		_, changed, err := tf.Apply(edits[id])
-		if err != nil || len(changed) > 0 {
+		te := make([]tagio.Edit, len(edits[id]))
+		for i, e := range edits[id] {
+			te[i] = e.edit()
+		}
+		if _, changed, err := tf.Apply(te); err != nil || len(changed) > 0 {
 			return false, nil
 		}
 	}
 	if r.Cover != nil {
 		ce := &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack, doneChanges: r.Cover.DoneChanges}
-		return m.coverMatches(ctx, row, files, ce, cache.reads)
+		return p.m.coverMatches(ctx, row, files, ce, cache.reads)
 	}
 	return true, nil
-}
-
-func (p port) planBatch(ctx context.Context, rs []libraryport.PlanRequest, cache *planCache) ([]libraryport.Plan, error) {
-	if len(rs) == 0 {
-		return nil, nil
-	}
-	if err := p.warmPlanCache(ctx, rs, cache, true); err != nil {
-		return nil, err
-	}
-	out := make([]libraryport.Plan, len(rs))
-	for i, r := range rs {
-		pl, err := p.planOne(ctx, r, cache)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = pl
-	}
-	return out, nil
 }
 
 func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *planCache) (libraryport.Plan, error) {
@@ -796,74 +711,16 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 	if len(r.Files) == 0 {
 		return stop(0, ReasonRefused, "a plan names at least one track", 0)
 	}
-	// One track may come from several operations.
-	var order []int64
-	edits := map[int64][]editJSON{}
-	n := 0
-	for _, f := range r.Files {
-		if _, ok := edits[f.TrackID]; !ok {
-			order = append(order, f.TrackID)
-			edits[f.TrackID] = []editJSON{}
-		}
-		for _, e := range f.Edits {
-			edits[f.TrackID] = append(edits[f.TrackID], editJSON{Field: e.Field, Key: e.Key, Values: e.Values, Anchor: e.Anchor})
-			n++
-		}
-	}
+	order, edits, n := collectPlanEdits(r)
 	if n > maxEdits {
 		return stop(0, ReasonRefused, "a plan holds up to "+strconv.Itoa(maxEdits)+" edits", 0)
 	}
-	albumID := int64(0)
-	for _, id := range order {
-		f, ok := cache.files[id]
-		if !ok {
-			var err error
-			f, err = m.store.fileByID(ctx, id)
-			if errors.Is(err, errNotFound) {
-				return stop(0, "regrouped", fmt.Sprintf("track %d is gone from the library", id), id)
-			}
-			if err != nil {
-				return libraryport.Plan{}, err
-			}
-			cache.files[id] = f
-		}
-		a, ok := cache.albumOf[f.Path]
-		if !ok {
-			var err error
-			a, err = m.store.albumOf(ctx, f.Path)
-			if err != nil {
-				return libraryport.Plan{}, err
-			}
-			cache.albumOf[f.Path] = a
-		}
-		switch {
-		case a == 0:
-			return stop(0, "regrouped", fmt.Sprintf("track %d is on no album now", id), id)
-		case albumID != 0 && a != albumID:
-			return stop(0, "regrouped", "the tracks are on more than one album now", id)
-		}
-		albumID = a
+	row, files, byID, ref, err := p.resolvePlanTarget(ctx, order, cache)
+	if err != nil {
+		return libraryport.Plan{}, err
 	}
-	row, ok := cache.albums[albumID]
-	if !ok {
-		var err error
-		row, err = m.store.album(ctx, albumID)
-		if errors.Is(err, errNotFound) {
-			return stop(0, "regrouped", "the album is gone from the library", 0)
-		}
-		if err != nil {
-			return libraryport.Plan{}, err
-		}
-		cache.albums[albumID] = row
-	}
-	files, ok := cache.albumFiles[albumID]
-	if !ok {
-		var err error
-		files, err = m.store.albumFiles(ctx, albumID)
-		if err != nil {
-			return libraryport.Plan{}, err
-		}
-		cache.albumFiles[albumID] = files
+	if ref != nil {
+		return libraryport.Plan{Refusal: ref}, nil
 	}
 	var b saveBody
 	if r.Cover != nil {
@@ -874,10 +731,6 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 			}
 		}
 		b.Cover = &coverEdit{Upload: r.Cover.Image, Delete: r.Cover.Remove, EveryTrack: r.Cover.EveryTrack, doneChanges: r.Cover.DoneChanges}
-	}
-	byID := map[int64]*file{}
-	for _, f := range files {
-		byID[f.ID] = f
 	}
 	prefetch := make([]string, 0, len(order))
 	for _, id := range order {
@@ -891,8 +744,6 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 		if f == nil {
 			return stop(row.ID, "regrouped", fmt.Sprintf("track %d is not on the album now", id), id)
 		}
-		// The revision is the file's now, so a Plan never conflicts with an
-		// unrelated write; Enqueue's job still checks it.
 		abs := m.abs(f.Path)
 		tf, err := cache.reads.Read(abs)
 		if err != nil {
@@ -931,27 +782,23 @@ func (p port) planOne(ctx context.Context, r libraryport.PlanRequest, cache *pla
 	return out, nil
 }
 
-// previewDigest is what a reviewer accepts: each file's changing keys and
-// cover, the folder's cover files, and the warnings. Revisions, track and
-// album IDs and keys that don't change stay out, so an unrelated write
-// leaves it alone.
+type previewDigestFile struct {
+	Path        string                  `json:"path"`
+	Keys        []libraryport.KeyChange `json:"keys"`
+	CoverBefore string                  `json:"cover_before"`
+	CoverAfter  string                  `json:"cover_after"`
+}
+
 type previewDigest struct {
-	Album   libraryport.PreviewAlbum `json:"album"`
-	Members []string                 `json:"members"`
-	Files   []struct {
-		Path        string                  `json:"path"`
-		Keys        []libraryport.KeyChange `json:"keys"`
-		CoverBefore string                  `json:"cover_before"`
-		CoverAfter  string                  `json:"cover_after"`
-	} `json:"files"`
+	Album    libraryport.PreviewAlbum   `json:"album"`
+	Members  []string                   `json:"members"`
+	Files    []previewDigestFile        `json:"files"`
 	Folder   []libraryport.PreviewCover `json:"folder"`
 	Warnings []libraryport.Warning      `json:"warnings"`
 }
 
-// preview is what a planned Save does, as the inbox shows it. A file's
-// cover before and after are "" when the Save leaves its cover alone.
 func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.ReadCache) (libraryport.Preview, error) {
-	trackOf := map[string]int64{}
+	trackOf := make(map[string]int64, len(byID))
 	for _, f := range byID {
 		trackOf[f.Path] = f.ID
 	}
@@ -967,9 +814,9 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 		Folder:   []libraryport.PreviewCover{},
 		Warnings: []libraryport.Warning{},
 	}
-	keptCovers := map[string]bool{}
-	touchStoredCover := func(id string) error {
-		if keptCovers[id] {
+	kept := map[string]bool{}
+	touchCover := func(id string) error {
+		if id == "" || kept[id] {
 			return nil
 		}
 		if !m.covers.exists(id) {
@@ -979,42 +826,38 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 			return err
 		}
 		m.checked(id)
-		keptCovers[id] = true
+		kept[id] = true
+		return nil
+	}
+	keepBytes := func(id string, b []byte) error {
+		if len(b) == 0 || kept[id] {
+			return nil
+		}
+		if err := m.keepPreviewCover(b); err != nil {
+			return err
+		}
+		kept[id] = true
 		return nil
 	}
 	for _, pf := range ps.planned.Files {
 		rel := m.rel(pf.Path)
 		f := libraryport.PreviewFile{TrackID: trackOf[rel], Path: rel, Keys: portKeys(diffKeys(pf.Before, pf.After))}
 		if after, ok := covers[rel]; ok {
-			var (
-				before []byte
-				err    error
-			)
-			if cache != nil {
-				before, err = cache.FrontCover(pf.Path)
-			} else {
-				before, err = tagio.FrontCover(pf.Path)
-			}
+			before, err := cacheFrontCover(cache, pf.Path)
 			if err != nil {
 				return out, err
 			}
 			f.CoverBefore, f.CoverAfter = coverHash(before), after
-			if len(before) > 0 && !keptCovers[f.CoverBefore] {
-				if err := m.keepPreviewCover(before); err != nil {
-					return out, err
-				}
-				keptCovers[f.CoverBefore] = true
+			if err := keepBytes(f.CoverBefore, before); err != nil {
+				return out, err
 			}
-			if after != "" {
-				if err := touchStoredCover(after); err != nil {
-					return out, err
-				}
+			if err := touchCover(after); err != nil {
+				return out, err
 			}
 		}
-		if len(f.Keys) == 0 && f.CoverBefore == f.CoverAfter {
-			continue
+		if len(f.Keys) > 0 || f.CoverBefore != f.CoverAfter {
+			out.Files = append(out.Files, f)
 		}
-		out.Files = append(out.Files, f)
 	}
 	slices.SortFunc(out.Files, func(a, b libraryport.PreviewFile) int { return strings.Compare(a.Path, b.Path) })
 	for _, op := range ps.stored.Folder {
@@ -1026,17 +869,12 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 			if hash != op.Was {
 				return out, fmt.Errorf("%w: artwork changed during preview", tagio.ErrConflict)
 			}
-			if !keptCovers[op.Was] {
-				if err := m.keepPreviewCover(b); err != nil {
-					return out, err
-				}
-				keptCovers[op.Was] = true
-			}
-		}
-		if op.ID != "" {
-			if err := touchStoredCover(op.ID); err != nil {
+			if err := keepBytes(op.Was, b); err != nil {
 				return out, err
 			}
+		}
+		if err := touchCover(op.ID); err != nil {
+			return out, err
 		}
 		out.Folder = append(out.Folder, libraryport.PreviewCover{Path: op.Path, Before: op.Was, After: op.ID})
 	}
@@ -1045,22 +883,16 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 		out.Warnings = append(out.Warnings, libraryport.Warning{Kind: w.Kind, Message: w.Message})
 	}
 	slices.SortStableFunc(out.Warnings, func(a, b libraryport.Warning) int { return strings.Compare(a.Kind, b.Kind) })
-	var d previewDigest
-	d.Album = out.Album
+
+	d := previewDigest{Album: out.Album, Folder: out.Folder, Warnings: out.Warnings}
 	d.Album.ID = 0
 	for _, f := range byID {
 		d.Members = append(d.Members, f.Path)
 	}
 	slices.Sort(d.Members)
 	for _, f := range out.Files {
-		d.Files = append(d.Files, struct {
-			Path        string                  `json:"path"`
-			Keys        []libraryport.KeyChange `json:"keys"`
-			CoverBefore string                  `json:"cover_before"`
-			CoverAfter  string                  `json:"cover_after"`
-		}{f.Path, f.Keys, f.CoverBefore, f.CoverAfter})
+		d.Files = append(d.Files, previewDigestFile{f.Path, f.Keys, f.CoverBefore, f.CoverAfter})
 	}
-	d.Folder, d.Warnings = out.Folder, out.Warnings
 	b, err := json.Marshal(d)
 	if err != nil {
 		return out, err
@@ -1070,8 +902,6 @@ func (m *Module) preview(ps plannedSave, byID map[int64]*file, cache *tagio.Read
 	return out, nil
 }
 
-// Old artwork may be damaged or use another format. Review must preserve
-// those exact bytes, just as the write journal does for undo.
 func (m *Module) keepPreviewCover(b []byte) error {
 	id, err := m.covers.put(b)
 	if err != nil {
@@ -1118,18 +948,12 @@ func (p port) Enqueue(ctx context.Context, tx *sqlx.Tx, pl libraryport.Plan, ori
 		}
 		return 0, nil, err
 	}
-	after := func() {
-		m.jobs.Kick()
-		m.publishChange(context.WithoutCancel(ctx), cr)
-	}
-	return cr.ID, after, nil
+	return cr.ID, func() { m.jobs.Kick(); m.publishChange(context.WithoutCancel(ctx), cr) }, nil
 }
 
-// touch renews a stored cover's time, so the sweep counts its keep from now.
 func (cs coverStore) touch(id string, at time.Time) error {
 	for _, ext := range storeExts {
-		err := os.Chtimes(filepath.Join(cs.dir, id+ext), at, at)
-		if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		if err := os.Chtimes(filepath.Join(cs.dir, id+ext), at, at); err == nil || !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

@@ -1,6 +1,7 @@
 package downloads
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -22,48 +23,43 @@ import (
 	"github.com/tikhonp/shelf/internal/source"
 )
 
-// Notifier gives a download's Telegram status message its final text. The
-// notify step calls it once, when the download came from Telegram.
+// Notifier gives a download's Telegram status message its final text.
 type Notifier interface {
 	Notify(ctx context.Context, d Download) error
 }
 
-// Scanner asks the library to scan soon after downloads end. The library
-// waits for a burst of downloads to finish.
+// Scanner asks the library to scan soon after downloads end.
 type Scanner interface {
 	RequestScan(ctx context.Context) error
 }
 
 // QueueRequest asks for a download, by ref or by link.
 type QueueRequest struct {
-	Ref       source.Ref // or URL
+	Ref       source.Ref
 	URL       string
-	Format    string // empty: the source's default
+	Format    string
 	Force     bool
-	Origin    string // "web", "telegram", "cli"
+	Origin    string
 	OriginRef OriginRef
 }
 
 // Service holds downloads.
 type Service struct {
-	// Now is the clock; tests replace it.
 	Now func() time.Time
 
-	enabled bool
-	cfg     *config.Config
-	db      *db.DB
-	jobs    *jobs.System
-	hub     *hub.Hub
-	sources *source.Registry
-	log     *slog.Logger
-	// lookupWait is defaultLookupWait; tests shorten it.
+	enabled    bool
+	cfg        *config.Config
+	db         *db.DB
+	jobs       *jobs.System
+	hub        *hub.Hub
+	sources    *source.Registry
+	log        *slog.Logger
 	lookupWait time.Duration
 
 	mu       sync.Mutex
 	notifier Notifier
 	scanner  Scanner
-	// working maps a running download to the folders its source writes in.
-	working map[int64][]string
+	working  map[int64][]string
 }
 
 func (s *Service) init(d module.Deps) {
@@ -74,14 +70,14 @@ func (s *Service) init(d module.Deps) {
 
 func (s *Service) now() db.Time { return db.At(s.Now()) }
 
-// SetNotifier wires the bot. Until then the notify step does nothing.
+// SetNotifier wires the bot.
 func (s *Service) SetNotifier(n Notifier) {
 	s.mu.Lock()
 	s.notifier = n
 	s.mu.Unlock()
 }
 
-// SetScanner wires the library. Until then finished downloads start no scan.
+// SetScanner wires the library.
 func (s *Service) SetScanner(sc Scanner) {
 	s.mu.Lock()
 	s.scanner = sc
@@ -94,8 +90,6 @@ func (s *Service) ports() (Notifier, Scanner) {
 	return s.notifier, s.scanner
 }
 
-// target finds the item and the source a request names, and checks that the
-// source is switched on and can download.
 func (s *Service) target(r QueueRequest) (source.Ref, source.Downloader, error) {
 	ref := r.Ref
 	var src source.Source
@@ -126,7 +120,6 @@ func (s *Service) target(r QueueRequest) (source.Ref, source.Downloader, error) 
 	return ref, dl, nil
 }
 
-// format picks the requested format, or the source's default.
 func format(dl source.Downloader, ref source.Ref, id string) (string, error) {
 	formats := dl.Formats()
 	if id == "" {
@@ -145,8 +138,6 @@ func format(dl source.Downloader, ref source.Ref, id string) (string, error) {
 	return id, nil
 }
 
-// defaultLookupWait bounds the lookup behind a skipped download, which the
-// person who queued it is waiting on. Qobuz can hold a call for a minute.
 const defaultLookupWait = 5 * time.Second
 
 // Queue creates a download and its job. An album, playlist or track that is
@@ -179,14 +170,15 @@ func (s *Service) Queue(ctx context.Context, r QueueRequest) (Download, error) {
 			a = identity.Author{ID: "anonymous", Name: "Anonymous"}
 		}
 	}
-	nd := newDownload{author: a, ref: ref, url: r.URL, format: f, force: r.Force, origin: r.Origin, originRef: r.OriginRef,
-		createdBy: identity.Job(ctx, createdBy(r.Origin, r.OriginRef))}
+	nd := newDownload{
+		author: a, ref: ref, url: r.URL, format: f, force: r.Force, origin: r.Origin, originRef: r.OriginRef,
+		createdBy: identity.Job(ctx, createdBy(r.Origin, r.OriginRef)),
+	}
 	var id int64
-	err = s.db.Write(ctx, func(tx *sqlx.Tx) (err error) {
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) (err error) {
 		id, err = s.create(ctx, tx, nd)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return Download{}, err
 	}
 	s.jobs.Kick()
@@ -199,10 +191,6 @@ func (s *Service) Queue(ctx context.Context, r QueueRequest) (Download, error) {
 	return d, nil
 }
 
-// fillSkipped asks the source for what a skipped download doesn't know, such
-// as the cover of an imported album. It runs after the transaction because it
-// reaches the network. The download stays skipped without it, so a failure
-// is only logged.
 func (s *Service) fillSkipped(ctx context.Context, d Download, dl source.Downloader) Download {
 	if d.Status != Skipped || (d.Title != "" && d.Artist != "" && d.CoverURL != "") {
 		return d
@@ -218,13 +206,12 @@ func (s *Service) fillSkipped(ctx context.Context, d Download, dl source.Downloa
 		s.log.Warn("downloads: lookup of a skipped item", "download", d.ID, "error", err)
 		return d
 	}
-	title, artist, cover := first(d.Title, item.Title), first(d.Artist, item.Artist), first(d.CoverURL, item.CoverURL)
-	err = s.db.Write(ctx, func(tx *sqlx.Tx) error {
+	title, artist, cover := cmp.Or(d.Title, item.Title), cmp.Or(d.Artist, item.Artist), cmp.Or(d.CoverURL, item.CoverURL)
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE downloads SET title = ?, artist = ?, cover_url = ? WHERE id = ?`,
 			title, artist, cover, d.ID)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		s.log.Error("downloads: store a skipped item", "download", d.ID, "error", err)
 		return d
 	}
@@ -233,21 +220,17 @@ func (s *Service) fillSkipped(ctx context.Context, d Download, dl source.Downloa
 }
 
 type newDownload struct {
-	author    identity.Author
-	ref       source.Ref
-	url       string
-	format    string
-	force     bool
-	origin    string
-	originRef OriginRef
-	parentID  int64
-	createdBy string
-	// title, artist and cover, when the caller knows them already
+	author               identity.Author
+	ref                  source.Ref
+	url, format          string
+	force                bool
+	origin               string
+	originRef            OriginRef
+	parentID             int64
+	createdBy            string
 	title, artist, cover string
 }
 
-// create inserts a download, and its job unless the item is already in the
-// library. It runs inside the caller's write transaction.
 func (s *Service) create(ctx context.Context, tx *sqlx.Tx, nd newDownload) (int64, error) {
 	if nd.parentID != 0 {
 		var parent struct {
@@ -263,22 +246,14 @@ func (s *Service) create(ctx context.Context, tx *sqlx.Tx, nd newDownload) (int6
 	if err != nil {
 		return 0, err
 	}
-	now := s.now()
-	var parent any
-	if nd.parentID != 0 {
-		parent = nd.parentID
-	}
-
+	now, parent := s.now(), nullable(nd.parentID)
 	if !nd.force && !nd.ref.Kind.Collection() {
 		var have struct {
-			Path   string `db:"path"`
-			Title  string `db:"title"`
-			Artist string `db:"artist"`
+			Path, Title, Artist string
 		}
 		err := tx.GetContext(ctx, &have, `SELECT path, title, artist FROM downloaded_items WHERE source = ? AND kind = ? AND item_id = ?`,
 			nd.ref.Source, nd.ref.Kind, nd.ref.ID)
 		if err == nil {
-			// The last download of the item knows its title and cover.
 			var last struct {
 				Title    string `db:"title"`
 				Artist   string `db:"artist"`
@@ -288,13 +263,12 @@ func (s *Service) create(ctx context.Context, tx *sqlx.Tx, nd newDownload) (int6
 				SELECT title, artist, cover_url FROM downloads
 				WHERE source = ? AND kind = ? AND item_id = ? AND title != '' ORDER BY id DESC LIMIT 1`,
 				nd.ref.Source, nd.ref.Kind, nd.ref.ID)
-			last.Title, last.Artist = first(last.Title, have.Title), first(last.Artist, have.Artist)
-			last.Title, last.Artist, last.CoverURL = first(nd.title, last.Title), first(nd.artist, last.Artist), first(nd.cover, last.CoverURL)
 			res, err := tx.ExecContext(ctx, `
 				INSERT INTO downloads (parent_id, source, kind, item_id, url, format, force, title, artist, cover_url,
 					status, folder, origin, origin_ref, created_at, finished_at, author_id, author)
 				VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?)`,
-				parent, nd.ref.Source, nd.ref.Kind, nd.ref.ID, nd.url, nd.format, last.Title, last.Artist, last.CoverURL,
+				parent, nd.ref.Source, nd.ref.Kind, nd.ref.ID, nd.url, nd.format,
+				cmp.Or(nd.title, last.Title, have.Title), cmp.Or(nd.artist, last.Artist, have.Artist), cmp.Or(nd.cover, last.CoverURL),
 				have.Path, nd.origin, string(oref), now, now, authorID(nd.author.ID), nd.author.Name)
 			if err != nil {
 				return 0, err
@@ -305,7 +279,6 @@ func (s *Service) create(ctx context.Context, tx *sqlx.Tx, nd newDownload) (int6
 			return 0, err
 		}
 	}
-
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO downloads (parent_id, source, kind, item_id, url, format, force, title, artist, cover_url,
 			status, origin, origin_ref, created_at, author_id, author)
@@ -322,14 +295,6 @@ func (s *Service) create(ctx context.Context, tx *sqlx.Tx, nd newDownload) (int6
 	return id, s.enqueue(ctx, tx, id, nd.ref, nd.createdBy)
 }
 
-func first(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
-}
-
-// enqueue starts a job for download id on its source's queue.
 func (s *Service) enqueue(ctx context.Context, tx *sqlx.Tx, id int64, ref source.Ref, by string) error {
 	e, err := s.jobs.Enqueue(ctx, tx, jobs.Request{
 		Type: JobType, Queue: queueFor(ref.Source), Payload: payload{DownloadID: id},
@@ -342,9 +307,6 @@ func (s *Service) enqueue(ctx context.Context, tx *sqlx.Tx, id int64, ref source
 	return err
 }
 
-// queueFor is the queue named after the source, so each source runs one
-// download at a time and two sources run side by side. A source without
-// its own queue, such as the fake one, uses system.
 func queueFor(sourceID string) jobs.Queue {
 	if q := jobs.Queue(sourceID); jobs.Concurrency[q] > 0 && q != jobs.QueueLibrary && q != jobs.QueueTags {
 		return q
@@ -358,31 +320,27 @@ func (s *Service) load(ctx context.Context, id int64) (Download, error) {
 
 func loadWith(ctx context.Context, q sqlx.QueryerContext, id int64) (Download, error) {
 	var r row
-	err := sqlx.GetContext(ctx, q, &r, `SELECT `+columns+` FROM downloads WHERE id = ?`, id)
-	if errors.Is(err, sql.ErrNoRows) {
+	if err := sqlx.GetContext(ctx, q, &r, `SELECT `+columns+` FROM downloads WHERE id = ?`, id); errors.Is(err, sql.ErrNoRows) {
 		return Download{}, ErrNotFound
-	}
-	if err != nil {
+	} else if err != nil {
 		return Download{}, err
 	}
 	return r.download(), nil
 }
 
 func (s *Service) tracks(ctx context.Context, q sqlx.QueryerContext, id int64) ([]Track, error) {
-	var rows []trackRow
-	if err := sqlx.SelectContext(ctx, q, &rows, `SELECT `+trackColumns+` FROM download_tracks WHERE download_id = ? ORDER BY position`, id); err != nil {
-		return nil, err
-	}
-	out := make([]Track, len(rows))
-	for i, r := range rows {
-		out[i] = Track(r)
-	}
-	return out, nil
+	var out []Track
+	err := sqlx.SelectContext(ctx, q, &out, `SELECT `+trackColumns+` FROM download_tracks WHERE download_id = ? ORDER BY position`, id)
+	return out, err
 }
 
 func (s *Service) children(ctx context.Context, id int64) ([]Download, error) {
+	return selectDownloads(ctx, s.db.R, `SELECT `+columns+` FROM downloads WHERE parent_id = ? ORDER BY id`, id)
+}
+
+func selectDownloads(ctx context.Context, q sqlx.QueryerContext, query string, args ...any) ([]Download, error) {
 	var rows []row
-	if err := s.db.R.SelectContext(ctx, &rows, `SELECT `+columns+` FROM downloads WHERE parent_id = ? ORDER BY id`, id); err != nil {
+	if err := sqlx.SelectContext(ctx, q, &rows, query, args...); err != nil {
 		return nil, err
 	}
 	out := make([]Download, len(rows))
@@ -412,51 +370,37 @@ func (s *Service) Get(ctx context.Context, id int64) (Detail, error) {
 }
 
 // List returns top-level downloads, newest first, or with a Folder every
-// download of that folder. An artist's or label's albums are in its Detail.
+// download of that folder.
 func (s *Service) List(ctx context.Context, f Filter) ([]Download, error) {
 	var where []string
 	var args []any
 	if f.Folder != "" {
-		where = append(where, "folder = ?")
-		args = append(args, f.Folder)
+		where, args = append(where, "folder = ?"), append(args, f.Folder)
 	} else {
 		where = append(where, "parent_id IS NULL")
 	}
 	if len(f.Statuses) > 0 {
-		in := make([]string, len(f.Statuses))
-		for i, st := range f.Statuses {
-			in[i] = "?"
+		for _, st := range f.Statuses {
 			args = append(args, string(st))
 		}
-		where = append(where, "status IN ("+strings.Join(in, ",")+")")
+		where = append(where, "status IN ("+strings.TrimSuffix(strings.Repeat("?,", len(f.Statuses)), ",")+")")
 	}
 	if f.Source != "" {
-		where = append(where, "source = ?")
-		args = append(args, f.Source)
+		where, args = append(where, "source = ?"), append(args, f.Source)
 	}
 	if f.Before > 0 {
-		where = append(where, "id < ?")
-		args = append(args, f.Before)
+		where, args = append(where, "id < ?"), append(args, f.Before)
 	}
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-	var rows []row
-	q := `SELECT ` + columns + ` FROM downloads WHERE ` + strings.Join(where, " AND ") + ` ORDER BY id DESC LIMIT ?`
-	if err := s.db.R.SelectContext(ctx, &rows, q, append(args, limit)...); err != nil {
-		return nil, err
-	}
-	out := make([]Download, len(rows))
-	for i, r := range rows {
-		out[i] = r.download()
-	}
-	return out, nil
+	return selectDownloads(ctx, s.db.R,
+		`SELECT `+columns+` FROM downloads WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`,
+		append(args, limit)...)
 }
 
-// Cancel stops a queued or running download. A queued one ends at once; a
-// running one ends when its step sees its context end. An artist or label
-// cancels its albums.
+// Cancel stops a queued or running download. An artist or label cancels its albums.
 func (s *Service) Cancel(ctx context.Context, id int64, by string) error {
 	d, err := s.load(ctx, id)
 	if err != nil {
@@ -477,7 +421,6 @@ func (s *Service) Cancel(ctx context.Context, id int64, by string) error {
 		if t.Status.Final() || t.JobID == 0 {
 			continue
 		}
-		// The parent's own job has often ended already; its albums carry on.
 		if err := s.jobs.Cancel(ctx, t.JobID, by); err != nil && !errors.Is(err, jobs.ErrNotActive) {
 			return err
 		}
@@ -486,14 +429,12 @@ func (s *Service) Cancel(ctx context.Context, id int64, by string) error {
 }
 
 // Retry queues a failed, partial or canceled download again, with a new job.
-// The old job and its log stay. An artist or label retries its albums that
-// did not end done.
 func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, error) {
 	if !s.enabled {
 		return Download{}, ErrDisabled
 	}
 	var touched []int64
-	err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		d, err := loadWith(ctx, tx, id)
 		if err != nil {
 			return err
@@ -504,9 +445,9 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 		if d.ParentID != 0 {
 			return fmt.Errorf("%w: retry the artist or label download %d instead", ErrNotRetryable, d.ParentID)
 		}
-		var kids []row
+		var kids []Download
 		if d.Ref.Kind.Collection() {
-			if err := tx.SelectContext(ctx, &kids, `SELECT `+columns+` FROM downloads WHERE parent_id = ? ORDER BY id`, id); err != nil {
+			if kids, err = selectDownloads(ctx, tx, `SELECT `+columns+` FROM downloads WHERE parent_id = ? ORDER BY id`, id); err != nil {
 				return err
 			}
 		}
@@ -514,8 +455,7 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 			touched = append(touched, id)
 			return s.requeue(ctx, tx, d, by)
 		}
-		for _, k := range kids {
-			kd := k.download()
+		for _, kd := range kids {
 			if !kd.Status.Retryable() {
 				continue
 			}
@@ -525,15 +465,12 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 			}
 		}
 		touched = append(touched, id)
-		_, err = tx.ExecContext(ctx, `
-			UPDATE downloads SET status = 'running', error = '', finished_at = NULL, notified = 0 WHERE id = ?`, id)
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE downloads SET status = 'running', error = '', finished_at = NULL, notified = 0 WHERE id = ?`, id); err != nil {
 			return err
 		}
 		_, err = s.refreshParent(ctx, tx, id, false)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return Download{}, err
 	}
 	s.jobs.Kick()
@@ -545,14 +482,11 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 	return s.load(ctx, id)
 }
 
-// requeue resets d to queued with a fresh job. The tracks stay until resolve
-// plans them again.
 func (s *Service) requeue(ctx context.Context, tx *sqlx.Tx, d Download, by string) error {
-	_, err := tx.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE downloads SET status = 'queued', error = '', tracks_done = 0, tracks_failed = 0, tracks_unavailable = 0, bytes = 0,
 			started_at = NULL, finished_at = NULL, notified = 0
-		WHERE id = ?`, d.ID)
-	if err != nil {
+		WHERE id = ?`, d.ID); err != nil {
 		return err
 	}
 	return s.enqueue(ctx, tx, d.ID, d.Ref, by)
@@ -562,9 +496,7 @@ func (s *Service) publish(d Download, current string) {
 	s.hub.Publish(Topic, d.event(current))
 }
 
-// Ahead counts the downloads of the same source that run or wait before
-// this queued one: the "2 ahead" of the bot's status message. An artist or
-// label waits on its albums, so only albums, playlists and tracks count.
+// Ahead counts the downloads of the same source that run or wait before this queued one.
 func (s *Service) Ahead(ctx context.Context, id int64) (int, error) {
 	d, err := s.load(ctx, id)
 	if err != nil {
@@ -578,8 +510,7 @@ func (s *Service) Ahead(ctx context.Context, id int64) (int, error) {
 	return n, err
 }
 
-// DownloadedAt says when ref went into downloaded_items: what a skipped
-// download's message shows. ErrNotFound when it is not there.
+// DownloadedAt says when ref went into downloaded_items. ErrNotFound when absent.
 func (s *Service) DownloadedAt(ctx context.Context, ref source.Ref) (time.Time, error) {
 	var at db.Time
 	err := s.db.R.GetContext(ctx, &at, `SELECT at FROM downloaded_items WHERE source = ? AND kind = ? AND item_id = ?`,
@@ -595,4 +526,195 @@ func authorID(id string) any {
 		return nil
 	}
 	return id
+}
+
+// Downloaded is a row of downloaded_items that didn't come from a download's finish step.
+type Downloaded struct {
+	Ref           source.Ref
+	Quality       string
+	Path          string
+	Title, Artist string
+}
+
+// IsDownloaded reports whether ref is in downloaded_items at any quality.
+func (s *Service) IsDownloaded(ctx context.Context, ref source.Ref) (bool, error) {
+	var n int
+	err := s.db.R.GetContext(ctx, &n, `SELECT count(*) FROM downloaded_items WHERE source = ? AND kind = ? AND item_id = ?`,
+		ref.Source, string(ref.Kind), ref.ID)
+	return n > 0, err
+}
+
+// RecordDownloaded adds an item a source wrote inside another download.
+func (s *Service) RecordDownloaded(ctx context.Context, d Downloaded) error {
+	_, err := s.addDownloaded(ctx, []Downloaded{d}, false)
+	return err
+}
+
+// ImportDownloaded adds rows from an older tool's history, marked imported.
+func (s *Service) ImportDownloaded(ctx context.Context, rows []Downloaded) (int, error) {
+	return s.addDownloaded(ctx, rows, true)
+}
+
+func (s *Service) addDownloaded(ctx context.Context, rows []Downloaded, imported bool) (int, error) {
+	added := 0
+	err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		now := s.now()
+		for _, d := range rows {
+			res, err := tx.ExecContext(ctx, `
+				INSERT INTO downloaded_items (source, kind, item_id, quality, path, title, artist, imported, at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (source, kind, item_id) DO NOTHING`,
+				d.Ref.Source, string(d.Ref.Kind), d.Ref.ID, d.Quality, d.Path, d.Title, d.Artist, imported, now)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			added += int(n)
+		}
+		return nil
+	})
+	return added, err
+}
+
+// Record is a downloaded item and the release folder it went to.
+type Record struct {
+	Ref        source.Ref
+	Path       string
+	DownloadID int64
+	Quality    string
+	Imported   bool
+	At         time.Time
+}
+
+// Records lists the downloaded items that name a release folder.
+func (s *Service) Records(ctx context.Context) ([]Record, error) {
+	var rows []struct {
+		Source     string  `db:"source"`
+		Kind       string  `db:"kind"`
+		ItemID     string  `db:"item_id"`
+		DownloadID int64   `db:"download_id"`
+		Quality    string  `db:"quality"`
+		Path       string  `db:"path"`
+		Imported   bool    `db:"imported"`
+		At         db.Time `db:"at"`
+	}
+	if err := s.db.R.SelectContext(ctx, &rows, `SELECT source, kind, item_id, COALESCE(download_id, 0) AS download_id, quality, path, imported, at
+		FROM downloaded_items WHERE path <> '' ORDER BY at, source, kind, item_id`); err != nil {
+		return nil, err
+	}
+	out := make([]Record, len(rows))
+	for i, r := range rows {
+		out[i] = Record{
+			Ref:  source.Ref{Source: r.Source, Kind: source.Kind(r.Kind), ID: r.ItemID},
+			Path: r.Path, DownloadID: r.DownloadID, Quality: r.Quality, Imported: r.Imported, At: r.At.Time,
+		}
+	}
+	return out, nil
+}
+
+// Forget drops the downloaded items in folder and under it.
+func (s *Service) Forget(ctx context.Context, folder string) (int64, error) {
+	folder = strings.Trim(folder, "/")
+	if folder == "" || folder == "." {
+		return 0, nil
+	}
+	var n int64
+	err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM downloaded_items WHERE path = ? OR substr(path, 1, ?) = ?`,
+			folder, len(folder)+1, folder+"/")
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
+		return err
+	})
+	return n, err
+}
+
+const statusBatch = 300
+
+// Statuses says what shelf knows of each item's downloads.
+func (s *Service) Statuses(ctx context.Context, refs []source.Ref) (map[source.Ref]source.Status, error) {
+	out := map[source.Ref]source.Status{}
+	seen := make(map[source.Ref]bool, len(refs))
+	uniq := make([]source.Ref, 0, len(refs))
+	for _, r := range refs {
+		if !seen[r] {
+			seen[r] = true
+			uniq = append(uniq, r)
+		}
+	}
+	for len(uniq) > 0 {
+		batch := uniq[:min(statusBatch, len(uniq))]
+		uniq = uniq[len(batch):]
+		if err := s.statuses(ctx, batch, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) statuses(ctx context.Context, refs []source.Ref, out map[source.Ref]source.Status) error {
+	values := strings.TrimSuffix(strings.Repeat("(?, ?, ?),", len(refs)), ",")
+	args := make([]any, 0, 3*len(refs))
+	for _, r := range refs {
+		args = append(args, r.Source, string(r.Kind), r.ID)
+	}
+	var rows []struct {
+		ID                int64  `db:"id"`
+		Source            string `db:"source"`
+		Kind              string `db:"kind"`
+		ItemID            string `db:"item_id"`
+		Status            string `db:"status"`
+		Error             string `db:"error"`
+		TracksDone        int    `db:"tracks_done"`
+		TracksTotal       int    `db:"tracks_total"`
+		TracksFailed      int    `db:"tracks_failed"`
+		TracksUnavailable int    `db:"tracks_unavailable"`
+	}
+	if err := s.db.R.SelectContext(ctx, &rows, `
+		SELECT id, source, kind, item_id, status, error, tracks_done, tracks_total, tracks_failed, tracks_unavailable FROM downloads
+		WHERE (source, kind, item_id) IN (VALUES `+values+`) ORDER BY id`, args...); err != nil {
+		return err
+	}
+	var have []struct {
+		Source     string `db:"source"`
+		Kind       string `db:"kind"`
+		ItemID     string `db:"item_id"`
+		DownloadID int64  `db:"download_id"`
+	}
+	if err := s.db.R.SelectContext(ctx, &have, `
+		SELECT source, kind, item_id, COALESCE(download_id, 0) AS download_id FROM downloaded_items
+		WHERE (source, kind, item_id) IN (VALUES `+values+`)`, args...); err != nil {
+		return err
+	}
+	active, last := map[source.Ref]source.Status{}, map[source.Ref]source.Status{}
+	for _, r := range rows {
+		ref := source.Ref{Source: r.Source, Kind: source.Kind(r.Kind), ID: r.ItemID}
+		st := source.Status{
+			State: r.Status, DownloadID: r.ID, TracksDone: r.TracksDone, TracksTotal: r.TracksTotal,
+			TracksFailed: r.TracksFailed, TracksUnavailable: r.TracksUnavailable, Error: r.Error,
+		}
+		if !Status(r.Status).Final() {
+			active[ref] = st
+		}
+		last[ref] = st
+	}
+	inLibrary := make(map[source.Ref]int64, len(have))
+	for _, h := range have {
+		inLibrary[source.Ref{Source: h.Source, Kind: source.Kind(h.Kind), ID: h.ItemID}] = h.DownloadID
+	}
+	for _, ref := range refs {
+		if st, ok := active[ref]; ok {
+			out[ref] = st
+		} else if id, ok := inLibrary[ref]; ok {
+			out[ref] = source.Status{State: "in_library", DownloadID: id}
+		} else if st, ok := last[ref]; ok && (st.State == string(Failed) || st.State == string(Partial)) {
+			out[ref] = st
+		}
+	}
+	return nil
 }

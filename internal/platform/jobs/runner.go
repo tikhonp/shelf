@@ -23,38 +23,27 @@ const (
 	maxErrorChars = 4000
 )
 
-// errLost means this runner no longer owns the job (another boot or the
-// reaper took it); it stops without writing anything more.
 var errLost = errors.New("jobs: job no longer owned by this runner")
 
-// Start interrupts the orphans of other boots, then runs the pools, the
-// scheduler and the reaper until ctx ends. It shuts down in order: stop
-// claiming, give running steps Grace, mark what still runs interrupted.
 func (s *System) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.started = true
 	s.mu.Unlock()
 	bg := context.WithoutCancel(ctx)
-	if err := s.interruptOrphans(bg); err != nil {
+	if err := s.interruptByBoot(bg, false); err != nil {
 		return fmt.Errorf("jobs: interrupt orphans: %w", err)
 	}
-
 	jobCtx, cancelJobs := context.WithCancel(bg)
 	defer cancelJobs()
 	var loops, work sync.WaitGroup
 	for q, n := range Concurrency {
-		loops.Add(1)
-		go func() {
-			defer loops.Done()
-			s.poolLoop(ctx, jobCtx, &work, q, n)
-		}()
+		loops.Go(func() { s.poolLoop(ctx, jobCtx, &work, q, n) })
 	}
-	loops.Add(2)
-	go func() { defer loops.Done(); s.schedulerLoop(ctx) }()
-	go func() { defer loops.Done(); s.reaperLoop(ctx) }()
+	loops.Go(func() { s.schedulerLoop(ctx) })
+	loops.Go(func() { s.reaperLoop(ctx) })
 
 	<-ctx.Done()
-	loops.Wait() // nothing claims any more
+	loops.Wait()
 
 	done := make(chan struct{})
 	go func() { work.Wait(); close(done) }()
@@ -64,7 +53,7 @@ func (s *System) Start(ctx context.Context) error {
 	}
 	cancelJobs()
 	work.Wait()
-	return s.interruptOwn(bg)
+	return s.interruptByBoot(bg, true)
 }
 
 func (s *System) tick(name string) {
@@ -91,13 +80,11 @@ func (s *System) poolLoop(ctx, jobCtx context.Context, work *sync.WaitGroup, q Q
 				break
 			}
 			sem <- struct{}{}
-			work.Add(1)
-			go func() {
-				defer work.Done()
-				defer s.Kick() // a job waiting for this resource key can start now
+			work.Go(func() {
+				defer s.Kick()
 				defer func() { <-sem }()
 				s.runJob(jobCtx, id)
-			}()
+			})
 		}
 		select {
 		case <-ctx.Done():
@@ -116,7 +103,6 @@ func kickChans() map[Queue]chan struct{} {
 	return m
 }
 
-// Kick wakes the pools after an enqueue, so a job doesn't wait for the poll.
 func (s *System) Kick() {
 	for _, c := range s.kickc {
 		select {
@@ -126,9 +112,6 @@ func (s *System) Kick() {
 	}
 }
 
-// claim takes the oldest due job of the queue whose resource key has no
-// running job, in one statement. An interrupted job is claimed without
-// counting another attempt.
 func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err error) {
 	now := s.now()
 	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
@@ -140,9 +123,7 @@ func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err err
 				WHERE j.queue = ? AND j.state IN ('queued', 'interrupted') AND j.run_after <= ?
 				  AND (j.resource_key = '' OR NOT EXISTS (
 					SELECT 1 FROM jobs r WHERE r.resource_key = j.resource_key AND r.state = 'running'))
-				-- When a deferred job is due in the same 1-second db.At tick as a
-				-- fresh queued job, let the fresh job go first while keeping
-				-- interrupted and retried jobs in ID order.
+				-- Let fresh queued jobs go before deferred jobs due on the same tick while keeping interrupted/retried order.
 				ORDER BY j.run_after, (j.state = 'queued' AND j.started_at IS NOT NULL AND j.attempt = 0), j.id LIMIT 1)
 			RETURNING id`, s.bootID, db.At(s.Now().Add(leaseFor)), now, string(q), now)
 		if errors.Is(e, sql.ErrNoRows) {
@@ -154,7 +135,6 @@ func (s *System) claim(ctx context.Context, q Queue) (id int64, ok bool, err err
 	return id, ok, err
 }
 
-// runJob runs the steps of a claimed job.
 func (s *System) runJob(jobCtx context.Context, id int64) {
 	bg := context.WithoutCancel(jobCtx)
 	row, err := getRow(bg, s.d.R, id)
@@ -162,8 +142,6 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 		s.log.Error("jobs: load claimed job", "id", id, "error", err)
 		return
 	}
-	// stepCtx ends at shutdown with jobCtx, or earlier when someone cancels
-	// the job.
 	stepCtx, stopSteps := context.WithCancel(jobCtx)
 	defer stopSteps()
 	run := &Run{s: s, info: row.info(), payload: []byte(row.Payload), cancel: make(chan struct{}), stop: stopSteps}
@@ -181,25 +159,18 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 		}
 		s.mu.Unlock()
 	}()
-
-	stopFlusher := s.flusher(bg, run)
-	defer stopFlusher()
+	defer s.flusher(bg, run)()
 
 	t, ok := s.typeOf(row.Type)
 	if !ok {
 		s.finishFailed(bg, run, nil, "", Permanent(fmt.Errorf("%w: %q", ErrUnknownType, row.Type)))
 		return
 	}
-	if err := s.ensureSteps(bg, id, t); err != nil {
-		s.log.Error("jobs: steps", "id", id, "error", err)
-		return
-	}
-	states, err := s.stepStates(bg, id)
+	states, err := s.ensureSteps(bg, id, t)
 	if err != nil {
 		s.log.Error("jobs: steps", "id", id, "error", err)
 		return
 	}
-
 	for _, st := range t.Steps {
 		if states[st.Name] == "succeeded" {
 			continue
@@ -208,26 +179,24 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 			s.finishCancelled(bg, run, &t, by)
 			return
 		}
-		if err := s.startStep(bg, run, st.Name); err != nil {
-			if !errors.Is(err, errLost) {
-				s.log.Error("jobs: start step", "id", id, "error", err)
-			}
+		if err := s.owned(bg, run, func(tx *sqlx.Tx) error {
+			_, err := tx.ExecContext(bg, `UPDATE job_steps SET state = 'running', attempt = ?, started_at = ?, finished_at = NULL, error = '' WHERE job_id = ? AND name = ?`,
+				run.info.Attempt, s.now(), id, st.Name)
+			return err
+		}); err != nil {
+			s.logIfOwned("start step", id, err)
 			return
 		}
 		run.log.setStep(st.Name, run.info.Attempt)
 		run.log.add("step", st.Name)
 		err := s.safeStep(stepCtx, st, run)
-		if jobCtx.Err() != nil && err != nil {
-			// Shutdown cut the step: the job is marked interrupted, not failed.
-			_ = run.log.Flush(bg)
-			return
-		}
 		_ = run.log.Flush(bg)
+		if jobCtx.Err() != nil && err != nil {
+			return // shutdown interrupted the step; interruptByBoot handles it
+		}
 		if err == nil {
 			if err := s.endStep(bg, run, st.Name, "succeeded", ""); err != nil {
-				if !errors.Is(err, errLost) {
-					s.log.Error("jobs: end step", "id", id, "error", err)
-				}
+				s.logIfOwned("end step", id, err)
 				return
 			}
 			continue
@@ -236,6 +205,12 @@ func (s *System) runJob(jobCtx context.Context, id int64) {
 		return
 	}
 	s.finishSucceeded(bg, run)
+}
+
+func (s *System) logIfOwned(op string, id int64, err error) {
+	if err != nil && !errors.Is(err, errLost) {
+		s.log.Error("jobs: "+op, "id", id, "error", err)
+	}
 }
 
 func (s *System) safeStep(ctx context.Context, st Step, run *Run) (err error) {
@@ -248,27 +223,7 @@ func (s *System) safeStep(ctx context.Context, st Step, run *Run) (err error) {
 	return st.Run(ctx, run)
 }
 
-func (s *System) ensureSteps(ctx context.Context, id int64, t Type) error {
-	have, err := s.stepStates(ctx, id)
-	if err != nil {
-		return err
-	}
-	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		for _, st := range t.Steps {
-			if _, ok := have[st.Name]; ok {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO job_steps (job_id, idx, name, state)
-				SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, 'pending' FROM job_steps WHERE job_id = ?`, id, st.Name, id); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func (s *System) stepStates(ctx context.Context, id int64) (map[string]string, error) {
+func (s *System) ensureSteps(ctx context.Context, id int64, t Type) (map[string]string, error) {
 	var rows []struct {
 		Name  string `db:"name"`
 		State string `db:"state"`
@@ -276,33 +231,50 @@ func (s *System) stepStates(ctx context.Context, id int64) (map[string]string, e
 	if err := s.d.R.SelectContext(ctx, &rows, `SELECT name, state FROM job_steps WHERE job_id = ?`, id); err != nil {
 		return nil, err
 	}
-	m := make(map[string]string, len(rows))
+	have := make(map[string]string, len(rows))
 	for _, r := range rows {
-		m[r.Name] = r.State
+		have[r.Name] = r.State
 	}
-	return m, nil
+	var missing []string
+	for _, st := range t.Steps {
+		if _, ok := have[st.Name]; !ok {
+			missing = append(missing, st.Name)
+		}
+	}
+	if len(missing) > 0 {
+		if err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
+			for _, name := range missing {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO job_steps (job_id, idx, name, state) SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, 'pending' FROM job_steps WHERE job_id = ?`, id, name, id); err != nil {
+					return err
+				}
+				have[name] = "pending"
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return have, nil
 }
 
-func (s *System) cancelRequested(ctx context.Context, id int64) (by string, yes bool, err error) {
+func (s *System) cancelRequested(ctx context.Context, id int64) (string, bool, error) {
 	var r struct {
 		At sql.NullString `db:"cancel_requested_at"`
 		By sql.NullString `db:"cancel_requested_by"`
 	}
-	if err = s.d.R.GetContext(ctx, &r, `SELECT cancel_requested_at, cancel_requested_by FROM jobs WHERE id = ?`, id); err != nil {
-		return
+	if err := s.d.R.GetContext(ctx, &r, `SELECT cancel_requested_at, cancel_requested_by FROM jobs WHERE id = ?`, id); err != nil {
+		return "", false, err
 	}
 	return r.By.String, r.At.Valid, nil
 }
 
-// owned runs fn in a write transaction if this runner still owns the job.
 func (s *System) owned(ctx context.Context, run *Run, fn func(tx *sqlx.Tx) error) error {
 	return s.d.Write(ctx, func(tx *sqlx.Tx) error {
 		s.mu.Lock()
 		cur := s.running[run.info.ID]
 		s.mu.Unlock()
 		var n int
-		if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM jobs WHERE id = ? AND state = 'running' AND boot_id = ?`,
-			run.info.ID, s.bootID); err != nil {
+		if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM jobs WHERE id = ? AND state = 'running' AND boot_id = ?`, run.info.ID, s.bootID); err != nil {
 			return err
 		}
 		if n == 0 || cur != run {
@@ -312,19 +284,9 @@ func (s *System) owned(ctx context.Context, run *Run, fn func(tx *sqlx.Tx) error
 	})
 }
 
-func (s *System) startStep(ctx context.Context, run *Run, name string) error {
-	return s.owned(ctx, run, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			UPDATE job_steps SET state = 'running', attempt = ?, started_at = ?, finished_at = NULL, error = ''
-			WHERE job_id = ? AND name = ?`, run.info.Attempt, s.now(), run.info.ID, name)
-		return err
-	})
-}
-
 func (s *System) endStep(ctx context.Context, run *Run, name, state, msg string) error {
 	err := s.owned(ctx, run, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			UPDATE job_steps SET state = ?, finished_at = ?, error = ? WHERE job_id = ? AND name = ?`,
+		_, err := tx.ExecContext(ctx, `UPDATE job_steps SET state = ?, finished_at = ?, error = ? WHERE job_id = ? AND name = ?`,
 			state, s.now(), cut(msg, maxErrorChars), run.info.ID, name)
 		return err
 	})
@@ -332,15 +294,11 @@ func (s *System) endStep(ctx context.Context, run *Run, name, state, msg string)
 	return err
 }
 
-// stepFailed decides what a failed step means: cancel, defer, retry or fail.
 func (s *System) stepFailed(ctx context.Context, run *Run, t *Type, step string, err error) {
-	// The cause is stored in the job's and its step's error and by OnFailed:
-	// a tool's output in it may hold a secret.
 	err = run.log.redactErr(err)
 	var def deferral
 	var perm permanent
 	switch {
-	// A cancel ends the step's context, and the step fails with its error.
 	case errors.Is(err, ErrCancelled) || run.cancelled():
 		by, _, _ := s.cancelRequested(ctx, run.info.ID)
 		_ = s.endStep(ctx, run, step, "cancelled", "")
@@ -352,18 +310,14 @@ func (s *System) stepFailed(ctx context.Context, run *Run, t *Type, step string,
 	case errors.As(err, &perm) || run.info.Attempt >= run.info.MaxAttempts:
 		s.finishFailed(ctx, run, t, step, err)
 	default:
-		wait := backoff(t, run.info.Attempt)
+		var wait time.Duration
+		if t != nil && len(t.Backoff) > 0 && run.info.Attempt >= 1 {
+			wait = t.Backoff[min(run.info.Attempt-1, len(t.Backoff)-1)]
+		}
 		run.log.Warn("Attempt %d of %d failed: %v. Next attempt in %s.", run.info.Attempt, run.info.MaxAttempts, err, wait)
 		_ = run.log.Flush(ctx)
 		s.requeue(ctx, run, step, err, wait, false)
 	}
-}
-
-func backoff(t *Type, attempt int) time.Duration {
-	if t == nil || len(t.Backoff) == 0 || attempt < 1 {
-		return 0
-	}
-	return t.Backoff[min(attempt-1, len(t.Backoff)-1)]
 }
 
 func (s *System) requeue(ctx context.Context, run *Run, step string, cause error, wait time.Duration, uncounted bool) {
@@ -372,8 +326,7 @@ func (s *System) requeue(ctx context.Context, run *Run, step string, cause error
 		if uncounted {
 			state = "pending"
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE job_steps SET state = ?, finished_at = ?, error = ? WHERE job_id = ? AND name = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE job_steps SET state = ?, finished_at = ?, error = ? WHERE job_id = ? AND name = ?`,
 			state, s.now(), cut(cause.Error(), maxErrorChars), run.info.ID, step); err != nil {
 			return err
 		}
@@ -382,21 +335,14 @@ func (s *System) requeue(ctx context.Context, run *Run, step string, cause error
 				return err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `
-			UPDATE jobs SET state = 'queued', run_after = ?, lease_until = NULL, boot_id = '',
-				attempt = attempt - ?, error = ?, error_step = ?
-			WHERE id = ?`, db.At(s.Now().Add(wait)), uncounted, cut(cause.Error(), maxErrorChars), step, run.info.ID)
+		_, err := tx.ExecContext(ctx, `UPDATE jobs SET state = 'queued', run_after = ?, lease_until = NULL, boot_id = '', attempt = attempt - ?, error = ?, error_step = ? WHERE id = ?`,
+			db.At(s.Now().Add(wait)), uncounted, cut(cause.Error(), maxErrorChars), step, run.info.ID)
 		return err
 	})
 	s.hub.notify(run.info.ID)
-	if err != nil && !errors.Is(err, errLost) {
-		s.log.Error("jobs: requeue", "id", run.info.ID, "error", err)
-	}
+	s.logIfOwned("requeue", run.info.ID, err)
 }
 
-// absorb takes in a follow-up that coalesced while this job ran. A deferred
-// job goes back to never having started, and only one such job may hold a
-// coalescing key. It does the follow-up's work when it runs again.
 func (s *System) absorb(ctx context.Context, tx *sqlx.Tx, run *Run) error {
 	var twin struct {
 		ID      int64  `db:"id"`
@@ -435,27 +381,20 @@ func (s *System) absorb(ctx context.Context, tx *sqlx.Tx, run *Run) error {
 func (s *System) finishSucceeded(ctx context.Context, run *Run) {
 	_ = run.log.Flush(ctx)
 	err := s.owned(ctx, run, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			UPDATE jobs SET state = 'succeeded', finished_at = ?, lease_until = NULL, error = '', error_step = ''
-			WHERE id = ?`, s.now(), run.info.ID)
+		_, err := tx.ExecContext(ctx, `UPDATE jobs SET state = 'succeeded', finished_at = ?, lease_until = NULL, error = '', error_step = '' WHERE id = ?`, s.now(), run.info.ID)
 		return err
 	})
 	s.hub.notify(run.info.ID)
-	if err != nil && !errors.Is(err, errLost) {
-		s.log.Error("jobs: finish", "id", run.info.ID, "error", err)
-	}
+	s.logIfOwned("finish", run.info.ID, err)
 }
 
-// finishFailed marks the job failed and runs the type's OnFailed, in one
-// transaction. t is nil when the type is unknown.
 func (s *System) finishFailed(ctx context.Context, run *Run, t *Type, step string, cause error) {
 	_ = run.log.Flush(ctx)
 	run.log.Error("Failed: %v", cause)
 	_ = run.log.Flush(ctx)
 	err := s.owned(ctx, run, func(tx *sqlx.Tx) error {
 		if step != "" {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE job_steps SET state = 'failed', finished_at = ?, error = ? WHERE job_id = ? AND name = ?`,
+			if _, err := tx.ExecContext(ctx, `UPDATE job_steps SET state = 'failed', finished_at = ?, error = ? WHERE job_id = ? AND name = ?`,
 				s.now(), cut(cause.Error(), maxErrorChars), run.info.ID, step); err != nil {
 				return err
 			}
@@ -463,16 +402,11 @@ func (s *System) finishFailed(ctx context.Context, run *Run, t *Type, step strin
 		return s.failTx(ctx, tx, run.info, t, step, cause)
 	})
 	s.hub.notify(run.info.ID)
-	if err != nil && !errors.Is(err, errLost) {
-		s.log.Error("jobs: fail", "id", run.info.ID, "error", err)
-	}
+	s.logIfOwned("fail", run.info.ID, err)
 }
 
-// failTx marks job j failed and runs the type's OnFailed inside tx. There
-// is no error reporting service: the failure goes to the log.
 func (s *System) failTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, step string, cause error) error {
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE jobs SET state = 'failed', finished_at = ?, lease_until = NULL, error = ?, error_step = ? WHERE id = ?`,
+	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state = 'failed', finished_at = ?, lease_until = NULL, error = ?, error_step = ? WHERE id = ?`,
 		s.now(), cut(cause.Error(), maxErrorChars), step, j.ID); err != nil {
 		return err
 	}
@@ -488,24 +422,19 @@ func (s *System) finishCancelled(ctx context.Context, run *Run, t *Type, by stri
 		by = ActorSystem
 	}
 	_ = run.log.Flush(ctx)
-	err := s.owned(ctx, run, func(tx *sqlx.Tx) error {
-		return s.cancelTx(ctx, tx, run.info, t, by, "Cancelled by "+by)
-	})
+	err := s.owned(ctx, run, func(tx *sqlx.Tx) error { return s.cancelTx(ctx, tx, run.info, t, by, "Cancelled by "+by) })
 	s.hub.notify(run.info.ID)
-	if err != nil && !errors.Is(err, errLost) {
-		s.log.Error("jobs: cancel", "id", run.info.ID, "error", err)
-	}
+	s.logIfOwned("cancel", run.info.ID, err)
 }
 
 func (s *System) cancelTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, by, line string) error {
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE jobs SET state = 'cancelled', finished_at = ?, lease_until = NULL,
-			cancel_requested_at = COALESCE(cancel_requested_at, ?), cancel_requested_by = COALESCE(cancel_requested_by, ?)
-		WHERE id = ?`, s.now(), s.now(), by, j.ID); err != nil {
+	now := s.now()
+	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state = 'cancelled', finished_at = ?, lease_until = NULL,
+		cancel_requested_at = COALESCE(cancel_requested_at, ?), cancel_requested_by = COALESCE(cancel_requested_by, ?) WHERE id = ?`,
+		now, now, by, j.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE job_steps SET state = 'cancelled' WHERE job_id = ? AND state IN ('pending', 'running')`, j.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE job_steps SET state = 'cancelled' WHERE job_id = ? AND state IN ('pending', 'running')`, j.ID); err != nil {
 		return err
 	}
 	if t != nil && t.OnCancelled != nil {
@@ -516,8 +445,6 @@ func (s *System) cancelTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, by,
 	return s.logSystem(ctx, tx, j.ID, "warn", "", j.Attempt, line)
 }
 
-// Cancel stops a job: at once when it is queued or interrupted, at the next
-// step boundary (or inside a step that watches Cancelling) when it runs.
 func (s *System) Cancel(ctx context.Context, id int64, by string) error {
 	if by == "web" {
 		by = identity.Job(ctx, by)
@@ -529,16 +456,13 @@ func (s *System) Cancel(ctx context.Context, id int64, by string) error {
 		}
 		switch State(r.State) {
 		case Queued, Interrupted:
-			t, _ := s.typeOf(r.Type)
-			tp := &t
-			if t.Name == "" {
-				tp = nil
+			var tp *Type
+			if t, ok := s.typeOf(r.Type); ok {
+				tp = &t
 			}
 			return s.cancelTx(ctx, tx, r.info(), tp, by, "Cancelled by "+by)
 		case Running:
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE jobs SET cancel_requested_at = COALESCE(cancel_requested_at, ?),
-					cancel_requested_by = COALESCE(cancel_requested_by, ?) WHERE id = ?`, s.now(), by, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET cancel_requested_at = COALESCE(cancel_requested_at, ?), cancel_requested_by = COALESCE(cancel_requested_by, ?) WHERE id = ?`, s.now(), by, id); err != nil {
 				return err
 			}
 			return s.logSystem(ctx, tx, id, "warn", "", r.Attempt, "Cancel requested by "+by)
@@ -558,28 +482,18 @@ func (s *System) Cancel(ctx context.Context, id int64, by string) error {
 	return nil
 }
 
-// RetryOptions change what a retry carries over.
 type RetryOptions struct {
-	// Payload keys replace those of the failed job's payload (a shallow patch).
 	Payload map[string]any
 }
 
-// Retry creates a new job linked to a failed or cancelled one. It carries the
-// payload and starts at the step that did not finish.
 func (s *System) Retry(ctx context.Context, id int64, by string) (newID int64, err error) {
-	err = s.d.Write(ctx, func(tx *sqlx.Tx) error {
-		newID, err = s.RetryWithTx(ctx, tx, id, by, RetryOptions{})
-		return err
-	})
+	err = s.d.Write(ctx, func(tx *sqlx.Tx) error { newID, err = s.RetryWithTx(ctx, tx, id, by, RetryOptions{}); return err })
 	if err == nil {
 		s.Kick()
 	}
 	return newID, err
 }
 
-// RetryWithTx is Retry inside the caller's write transaction, so the change
-// that goes with a retry commits with it. The caller calls Kick after the
-// commit. opts patch the payload.
 func (s *System) RetryWithTx(ctx context.Context, tx *sqlx.Tx, id int64, by string, opts RetryOptions) (newID int64, err error) {
 	r, err := getRow(ctx, tx, id)
 	if err != nil {
@@ -605,11 +519,11 @@ func (s *System) RetryWithTx(ctx context.Context, tx *sqlx.Tx, id int64, by stri
 			return 0, ErrPayloadTooLarge
 		}
 	}
+	now := s.now()
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO jobs (queue, type, resource_key, coalescing_key, state, payload,
-			quiet, max_attempts, run_after, created_by, retry_of, created_at)
-		SELECT queue, type, resource_key, coalescing_key, 'queued', ?,
-			quiet, ?, ?, ?, id, ? FROM jobs WHERE id = ?`, string(payload), t.MaxAttempts, s.now(), by, s.now(), id)
+		INSERT INTO jobs (queue, type, resource_key, coalescing_key, state, payload, quiet, max_attempts, run_after, created_by, retry_of, created_at)
+		SELECT queue, type, resource_key, coalescing_key, 'queued', ?, quiet, ?, ?, ?, id, ? FROM jobs WHERE id = ?`,
+		string(payload), t.MaxAttempts, now, by, now, id)
 	if err != nil {
 		return 0, fmt.Errorf("jobs: retry: %w", err)
 	}
@@ -620,18 +534,15 @@ func (s *System) RetryWithTx(ctx context.Context, tx *sqlx.Tx, id int64, by stri
 	if err := tx.SelectContext(ctx, &done, `SELECT name FROM job_steps WHERE job_id = ? AND state = 'succeeded'`, id); err != nil {
 		return 0, err
 	}
-	carried := map[string]bool{}
+	carried := make(map[string]bool, len(done))
 	for _, n := range done {
 		carried[n] = true
 	}
 	for i, st := range t.Steps {
 		if carried[st.Name] {
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO job_steps (job_id, idx, name, state, carried_from) VALUES (?, ?, ?, 'succeeded', ?)`,
-				newID, i, st.Name, id)
+			_, err = tx.ExecContext(ctx, `INSERT INTO job_steps (job_id, idx, name, state, carried_from) VALUES (?, ?, ?, 'succeeded', ?)`, newID, i, st.Name, id)
 		} else {
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO job_steps (job_id, idx, name, state) VALUES (?, ?, ?, 'pending')`, newID, i, st.Name)
+			_, err = tx.ExecContext(ctx, `INSERT INTO job_steps (job_id, idx, name, state) VALUES (?, ?, ?, 'pending')`, newID, i, st.Name)
 		}
 		if err != nil {
 			return 0, err
@@ -640,11 +551,8 @@ func (s *System) RetryWithTx(ctx context.Context, tx *sqlx.Tx, id int64, by stri
 	return newID, s.logSystem(ctx, tx, newID, "info", "", 0, fmt.Sprintf("Retry of job #%d, started by %s", id, by))
 }
 
-// flusher writes the job's log every 250 ms or 100 lines and renews its lease.
-// The returned function stops it after a last flush.
-func (s *System) flusher(ctx context.Context, run *Run) (stop func()) {
-	quit := make(chan struct{})
-	done := make(chan struct{})
+func (s *System) flusher(ctx context.Context, run *Run) func() {
+	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		t := time.NewTicker(flushEvery * time.Millisecond)
@@ -662,38 +570,26 @@ func (s *System) flusher(ctx context.Context, run *Run) (stop func()) {
 			}
 			if time.Since(last) >= leaseRenew {
 				last = time.Now()
-				err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
+				if err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
 					_, err := tx.ExecContext(ctx, `UPDATE jobs SET lease_until = ? WHERE id = ? AND state = 'running' AND boot_id = ?`,
 						db.At(s.Now().Add(leaseFor)), run.info.ID, s.bootID)
 					return err
-				})
-				if err != nil {
+				}); err != nil {
 					s.log.Error("jobs: renew lease", "id", run.info.ID, "error", err)
 				}
 			}
 		}
 	}()
-	return func() {
-		close(quit)
-		<-done
-		_ = run.log.Flush(ctx)
-	}
+	return func() { close(quit); <-done; _ = run.log.Flush(ctx) }
 }
 
-// interruptOrphans marks running jobs of other boots interrupted: one process
-// owns the database, so they cannot still be running.
-func (s *System) interruptOrphans(ctx context.Context) error {
-	var ids []int64
-	if err := s.d.R.SelectContext(ctx, &ids, `SELECT id FROM jobs WHERE state = 'running' AND boot_id != ?`, s.bootID); err != nil {
-		return err
+func (s *System) interruptByBoot(ctx context.Context, own bool) error {
+	op := "!="
+	if own {
+		op = "="
 	}
-	return s.interrupt(ctx, ids, "Interrupted by restart")
-}
-
-// interruptOwn marks this boot's running jobs interrupted at shutdown.
-func (s *System) interruptOwn(ctx context.Context) error {
 	var ids []int64
-	if err := s.d.R.SelectContext(ctx, &ids, `SELECT id FROM jobs WHERE state = 'running' AND boot_id = ?`, s.bootID); err != nil {
+	if err := s.d.R.SelectContext(ctx, &ids, `SELECT id FROM jobs WHERE state = 'running' AND boot_id `+op+` ?`, s.bootID); err != nil {
 		return err
 	}
 	return s.interrupt(ctx, ids, "Interrupted by restart")
@@ -716,8 +612,7 @@ func (s *System) interrupt(ctx context.Context, ids []int64, line string) error 
 				}
 				return s.failTx(ctx, tx, r.info(), &t, "", errors.New("interrupted by restart"))
 			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE jobs SET state = 'interrupted', run_after = ?, lease_until = NULL WHERE id = ?`, s.now(), id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state = 'interrupted', run_after = ?, lease_until = NULL WHERE id = ?`, s.now(), id); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE job_steps SET state = 'pending' WHERE job_id = ? AND state = 'running'`, id); err != nil {
@@ -745,19 +640,14 @@ func (s *System) reaperLoop(ctx context.Context) {
 	}
 }
 
-// Reap interrupts running jobs of this boot whose lease expired: their runner
-// is stuck.
 func (s *System) Reap(ctx context.Context) error {
 	var ids []int64
-	if err := s.d.R.SelectContext(ctx, &ids, `
-		SELECT id FROM jobs WHERE state = 'running' AND boot_id = ? AND lease_until < ?`, s.bootID, s.now()); err != nil {
+	if err := s.d.R.SelectContext(ctx, &ids, `SELECT id FROM jobs WHERE state = 'running' AND boot_id = ? AND lease_until < ?`, s.bootID, s.now()); err != nil {
 		return err
 	}
 	return s.interrupt(ctx, ids, "Interrupted: the runner stopped responding")
 }
 
-// Health is nil while every pool and the scheduler keep looping and no lease
-// has expired.
 func (s *System) Health() error {
 	s.mu.Lock()
 	started := s.started
@@ -777,8 +667,7 @@ func (s *System) Health() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var n int
-	if err := s.d.R.GetContext(ctx, &n, `
-		SELECT count(*) FROM jobs WHERE state = 'running' AND boot_id = ? AND lease_until < ?`, s.bootID, s.now()); err != nil {
+	if err := s.d.R.GetContext(ctx, &n, `SELECT count(*) FROM jobs WHERE state = 'running' AND boot_id = ? AND lease_until < ?`, s.bootID, s.now()); err != nil {
 		return err
 	}
 	if n > 0 {

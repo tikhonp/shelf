@@ -14,63 +14,44 @@ import (
 	"github.com/tikhonp/shelf/internal/source"
 )
 
-// downloadJSON is a download as the API answers it.
 type downloadJSON struct {
-	Author            string  `json:"author"`
-	AuthorID          *string `json:"author_id"`
-	ID                int64   `json:"id"`
-	ParentID          *int64  `json:"parent_id"`
-	Source            string  `json:"source"`
-	Kind              string  `json:"kind"`
-	ItemID            string  `json:"item_id"`
-	URL               string  `json:"url"`
-	Format            string  `json:"format"`
-	Title             string  `json:"title"`
-	Artist            string  `json:"artist"`
-	CoverURL          string  `json:"cover_url"`
-	Status            Status  `json:"status"`
-	Error             string  `json:"error"`
-	TracksTotal       int     `json:"tracks_total"`
-	TracksDone        int     `json:"tracks_done"`
-	TracksFailed      int     `json:"tracks_failed"`
-	TracksUnavailable int     `json:"tracks_unavailable"`
-	Bytes             int64   `json:"bytes"`
-	Folder            string  `json:"folder"`
-	Origin            string  `json:"origin"`
-	// OriginUser is the Telegram user who asked, when the bot knows the name.
-	OriginUser string     `json:"origin_user"`
-	CreatedAt  time.Time  `json:"created_at"`
-	StartedAt  *time.Time `json:"started_at"`
-	FinishedAt *time.Time `json:"finished_at"`
-}
-
-type trackJSON struct {
-	Position   int    `json:"position"`
-	Disc       int    `json:"disc"`
-	ItemID     string `json:"item_id"`
-	Title      string `json:"title"`
-	Artist     string `json:"artist"`
-	ISRC       string `json:"isrc"`
-	Status     string `json:"status"`
-	Path       string `json:"path"`
-	Codec      string `json:"codec"`
-	BitDepth   int    `json:"bit_depth"`
-	SampleRate int    `json:"sample_rate"`
-	Size       int64  `json:"size"`
-	Error      string `json:"error"`
+	Author            string     `json:"author"`
+	AuthorID          *string    `json:"author_id"`
+	ID                int64      `json:"id"`
+	ParentID          *int64     `json:"parent_id"`
+	Source            string     `json:"source"`
+	Kind              string     `json:"kind"`
+	ItemID            string     `json:"item_id"`
+	URL               string     `json:"url"`
+	Format            string     `json:"format"`
+	Title             string     `json:"title"`
+	Artist            string     `json:"artist"`
+	CoverURL          string     `json:"cover_url"`
+	Status            Status     `json:"status"`
+	Error             string     `json:"error"`
+	TracksTotal       int        `json:"tracks_total"`
+	TracksDone        int        `json:"tracks_done"`
+	TracksFailed      int        `json:"tracks_failed"`
+	TracksUnavailable int        `json:"tracks_unavailable"`
+	Bytes             int64      `json:"bytes"`
+	Folder            string     `json:"folder"`
+	Origin            string     `json:"origin"`
+	OriginUser        string     `json:"origin_user"`
+	CreatedAt         time.Time  `json:"created_at"`
+	StartedAt         *time.Time `json:"started_at"`
+	FinishedAt        *time.Time `json:"finished_at"`
 }
 
 type detailJSON struct {
 	downloadJSON
-	Tracks         []trackJSON    `json:"tracks"`
+	Tracks         []Track        `json:"tracks"`
 	Children       []downloadJSON `json:"children"`
 	ProvenancePath string         `json:"provenance_path"`
 }
 
 type listJSON struct {
 	Downloads []downloadJSON `json:"downloads"`
-	// Next is the before cursor of the next page, or null on the last.
-	Next *int64 `json:"next"`
+	Next      *int64         `json:"next"`
 }
 
 func optTime(t time.Time) *time.Time {
@@ -81,12 +62,13 @@ func optTime(t time.Time) *time.Time {
 }
 
 func toJSON(d Download) downloadJSON {
-
-	j := downloadJSON{Author: d.authorName(), AuthorID: d.AuthorID,
-		ID: d.ID, Source: d.Ref.Source, Kind: string(d.Ref.Kind), ItemID: d.Ref.ID, URL: d.URL, Format: d.Format,
+	j := downloadJSON{
+		Author: d.authorName(), AuthorID: d.AuthorID, ID: d.ID,
+		Source: d.Ref.Source, Kind: string(d.Ref.Kind), ItemID: d.Ref.ID, URL: d.URL, Format: d.Format,
 		Title: d.Title, Artist: d.Artist, CoverURL: d.CoverURL, Status: d.Status, Error: d.Error,
-		TracksTotal: d.TracksTotal, TracksDone: d.TracksDone, TracksFailed: d.TracksFailed, TracksUnavailable: d.TracksUnavailable, Bytes: d.Bytes,
-		Folder: d.Folder, Origin: d.Origin, OriginUser: d.OriginRef.Username, CreatedAt: d.CreatedAt,
+		TracksTotal: d.TracksTotal, TracksDone: d.TracksDone, TracksFailed: d.TracksFailed,
+		TracksUnavailable: d.TracksUnavailable, Bytes: d.Bytes, Folder: d.Folder, Origin: d.Origin,
+		OriginUser: d.OriginRef.Username, CreatedAt: d.CreatedAt,
 		StartedAt: optTime(d.StartedAt), FinishedAt: optTime(d.FinishedAt),
 	}
 	if d.ParentID != 0 {
@@ -97,19 +79,17 @@ func toJSON(d Download) downloadJSON {
 }
 
 func detailToJSON(det Detail) detailJSON {
-	j := detailJSON{downloadJSON: toJSON(det.Download), Tracks: []trackJSON{}, Children: []downloadJSON{},
-		ProvenancePath: det.ProvenancePath}
-	for _, t := range det.Tracks {
-		j.Tracks = append(j.Tracks, trackJSON(t))
+	tracks := det.Tracks
+	if tracks == nil {
+		tracks = []Track{}
 	}
-	for _, c := range det.Children {
-		j.Children = append(j.Children, toJSON(c))
+	children := make([]downloadJSON, len(det.Children))
+	for i, c := range det.Children {
+		children[i] = toJSON(c)
 	}
-	return j
+	return detailJSON{downloadJSON: toJSON(det.Download), Tracks: tracks, Children: children, ProvenancePath: det.ProvenancePath}
 }
 
-// apiError maps the service's errors to answers. Their texts are shelf's
-// own, so the client may read them.
 func apiError(err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
@@ -143,15 +123,13 @@ func idParam(c *echo.Context) (int64, error) {
 	return id, nil
 }
 
-type queueBody struct {
-	Ref    *source.Ref `json:"ref"`
-	URL    string      `json:"url"`
-	Format string      `json:"format"`
-	Force  bool        `json:"force"`
-}
-
 func (m *Module) queue(c *echo.Context) error {
-	var b queueBody
+	var b struct {
+		Ref    *source.Ref `json:"ref"`
+		URL    string      `json:"url"`
+		Format string      `json:"format"`
+		Force  bool        `json:"force"`
+	}
 	if err := json.NewDecoder(c.Request().Body).Decode(&b); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "the body is not JSON with ref or url")
 	}
@@ -171,9 +149,9 @@ func (m *Module) queue(c *echo.Context) error {
 }
 
 func (m *Module) list(c *echo.Context) error {
-	var f Filter
+	f := Filter{Source: c.QueryParam("source"), Folder: c.QueryParam("folder"), Limit: 50}
 	if v := c.QueryParam("status"); v != "" {
-		for _, st := range strings.Split(v, ",") {
+		for st := range strings.SplitSeq(v, ",") {
 			switch s := Status(strings.TrimSpace(st)); s {
 			case Queued, Running, Done, Partial, Failed, Canceled, Skipped:
 				f.Statuses = append(f.Statuses, s)
@@ -182,8 +160,6 @@ func (m *Module) list(c *echo.Context) error {
 			}
 		}
 	}
-	f.Source = c.QueryParam("source")
-	f.Folder = c.QueryParam("folder")
 	if v := c.QueryParam("before"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
@@ -191,7 +167,6 @@ func (m *Module) list(c *echo.Context) error {
 		}
 		f.Before = n
 	}
-	f.Limit = 50
 	if v := c.QueryParam("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 200 {
@@ -264,11 +239,6 @@ type LogLine struct {
 
 const logPage = 200
 
-// logStream sends the latest job's log lines with their row IDs as event
-// IDs, so a reconnecting client resumes after Last-Event-ID, or after
-// ?after= on a fresh connection. When the job has ended and every line is
-// sent, it sends a done event; the client closes then, or EventSource would
-// reconnect.
 func (m *Module) logStream(c *echo.Context) error {
 	id, err := idParam(c)
 	if err != nil {
@@ -298,15 +268,12 @@ func (m *Module) logStream(c *echo.Context) error {
 	for {
 		j, err := m.svc.jobs.Job(ctx, d.JobID)
 		if errors.Is(err, jobs.ErrNotFound) {
-			// Pruned by retention.
 			_ = st.Send("done", "", map[string]string{"state": string(d.Status)})
 			return nil
 		}
 		if err != nil {
 			return nil
 		}
-		// The lines are read after the state: a job that ended had flushed
-		// its last lines before it changed state.
 		for {
 			lines, err := m.svc.jobs.LogAfter(ctx, d.JobID, after, logPage)
 			if err != nil {

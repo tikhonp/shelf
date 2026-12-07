@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,6 +31,7 @@ func (s *Service) keys(c *echo.Context, id int64) ([]passkey, error) {
 	err := s.DB.R.SelectContext(c.Request().Context(), &rows, `SELECT id,name,credential,created_at,last_used_at FROM account_passkeys WHERE account_id=? ORDER BY created_at,id`, id)
 	return rows, err
 }
+
 func (s *Service) loadCredentials(c *echo.Context, a *Account) error {
 	keys, err := s.keys(c, a.ID)
 	if err != nil {
@@ -44,14 +46,16 @@ func (s *Service) loadCredentials(c *echo.Context, a *Account) error {
 	}
 	return nil
 }
+
 func (s *Service) listPasskeys(c *echo.Context) error {
 	keys, err := s.keys(c, current(c).ID)
 	if err != nil {
 		return err
 	}
-	return c.JSON(200, map[string]any{"passkeys": keys})
+	return c.JSON(http.StatusOK, map[string]any{"passkeys": keys})
 }
-func (s *Service) saveCeremony(c *echo.Context, v ceremony) (string, error) {
+
+func (s *Service) saveCeremony(c *echo.Context, v ceremony) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -61,7 +65,7 @@ func (s *Service) saveCeremony(c *echo.Context, v ceremony) (string, error) {
 		}
 	}
 	if len(s.ceremonies) >= 256 {
-		return "", ErrLimited
+		return ErrLimited
 	}
 	// One pending ceremony per browser prevents replacing its cookie from leaving unbounded entries.
 	if old, err := c.Cookie(ceremonyCookie); err == nil {
@@ -71,16 +75,18 @@ func (s *Service) saveCeremony(c *echo.Context, v ceremony) (string, error) {
 	v.Expires = now.Add(proofLife)
 	s.ceremonies[tokenHash(token)] = v
 	setCookie(c, ceremonyCookie, token, proofLife)
-	return token, nil
+	return nil
 }
+
 func (s *Service) takeCeremony(c *echo.Context, kind string) (ceremony, error) {
 	cookie, err := c.Cookie(ceremonyCookie)
 	if err != nil {
 		return ceremony{}, ErrCredentials
 	}
 	s.mu.Lock()
-	v, ok := s.ceremonies[tokenHash(cookie.Value)]
-	delete(s.ceremonies, tokenHash(cookie.Value))
+	h := tokenHash(cookie.Value)
+	v, ok := s.ceremonies[h]
+	delete(s.ceremonies, h)
 	s.mu.Unlock()
 	setCookie(c, ceremonyCookie, "", -time.Hour)
 	if !ok || v.Kind != kind || !v.Expires.After(s.now()) {
@@ -91,6 +97,12 @@ func (s *Service) takeCeremony(c *echo.Context, kind string) (ceremony, error) {
 	}
 	return v, nil
 }
+
+func validKeyName(name string) bool {
+	n := utf8.RuneCountInString(name)
+	return utf8.ValidString(name) && n >= 1 && n <= 64
+}
+
 func (s *Service) registerBegin(c *echo.Context) error {
 	if err := s.recent(c); err != nil {
 		return err
@@ -99,7 +111,7 @@ func (s *Service) registerBegin(c *echo.Context) error {
 	if err := s.loadCredentials(c, &a); err != nil {
 		return err
 	}
-	exclude := []protocol.CredentialDescriptor{}
+	exclude := make([]protocol.CredentialDescriptor, 0, len(a.credentials))
 	for _, cred := range a.credentials {
 		exclude = append(exclude, cred.Descriptor())
 	}
@@ -107,18 +119,17 @@ func (s *Service) registerBegin(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.saveCeremony(c, ceremony{Data: *data, AccountID: a.ID, Gen: a.Gen, SessionHash: current(c).TokenHash, Kind: "register"})
-	if err != nil {
+	if err = s.saveCeremony(c, ceremony{Data: *data, AccountID: a.ID, Gen: a.Gen, SessionHash: current(c).TokenHash, Kind: "register"}); err != nil {
 		return authError(err)
 	}
-	return c.JSON(200, options)
+	return c.JSON(http.StatusOK, options)
 }
 
 // The credential name travels in the query so the library can parse the standard WebAuthn response body.
 func (s *Service) registerFinish(c *echo.Context) error {
 	name := strings.TrimSpace(c.QueryParam("name"))
 	if !validKeyName(name) {
-		return echo.NewHTTPError(400, "Passkey name must contain 1 to 64 characters")
+		return echo.NewHTTPError(http.StatusBadRequest, "Passkey name must contain 1 to 64 characters")
 	}
 	v, err := s.takeCeremony(c, "register")
 	if err != nil {
@@ -130,29 +141,23 @@ func (s *Service) registerFinish(c *echo.Context) error {
 	}
 	cred, err := s.webauthn.FinishRegistration(a, v.Data, c.Request())
 	if err != nil {
-		return echo.NewHTTPError(400, "Passkey registration failed; start again")
+		return echo.NewHTTPError(http.StatusBadRequest, "Passkey registration failed; start again")
 	}
 	raw, err := json.Marshal(cred)
 	if err != nil {
 		return err
 	}
-	id := base64.RawURLEncoding.EncodeToString(cred.ID)
 	ctx := c.Request().Context()
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := checkGeneration(ctx, tx, a); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO account_passkeys(id,account_id,name,credential,created_at) VALUES(?,?,?,?,?)`, id, a.ID, name, string(raw), db.At(s.now()))
+	if err = s.writeAccount(ctx, a, func(tx *sqlx.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO account_passkeys(id,account_id,name,credential,created_at) VALUES(?,?,?,?,?)`,
+			base64.RawURLEncoding.EncodeToString(cred.ID), a.ID, name, string(raw), db.At(s.now()))
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return authError(err)
 	}
-	return c.JSON(200, map[string]bool{"ok": true})
+	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
 }
-func validKeyName(name string) bool {
-	return utf8.ValidString(name) && utf8.RuneCountInString(name) >= 1 && utf8.RuneCountInString(name) <= 64
-}
+
 func (s *Service) renamePasskey(c *echo.Context) error {
 	if err := s.recent(c); err != nil {
 		return err
@@ -165,57 +170,47 @@ func (s *Service) renamePasskey(c *echo.Context) error {
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	if !validKeyName(req.Name) {
-		return echo.NewHTTPError(400, "Passkey name must contain 1 to 64 characters")
+		return echo.NewHTTPError(http.StatusBadRequest, "Passkey name must contain 1 to 64 characters")
 	}
-	v := current(c)
-	ctx := c.Request().Context()
-	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := checkGeneration(ctx, tx, v.Account); err != nil {
-			return err
-		}
+	v, ctx := current(c), c.Request().Context()
+	if err := s.writeAccount(ctx, v.Account, func(tx *sqlx.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE account_passkeys SET name=? WHERE id=? AND account_id=?`, req.Name, c.Param("id"), v.ID)
 		if err != nil {
 			return err
 		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
+		if n, _ := res.RowsAffected(); n != 1 {
 			return echo.ErrNotFound
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return authError(err)
 	}
-	return c.JSON(200, map[string]bool{"ok": true})
+	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
 }
+
 func (s *Service) removePasskey(c *echo.Context) error {
 	if err := s.recent(c); err != nil {
 		return err
 	}
-	v := current(c)
-	ctx := c.Request().Context()
-	err := s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := checkGeneration(ctx, tx, v.Account); err != nil {
-			return err
-		}
+	v, ctx := current(c), c.Request().Context()
+	if err := s.writeAccount(ctx, v.Account, func(tx *sqlx.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM account_passkeys WHERE id=? AND account_id=?`, c.Param("id"), v.ID)
 		if err != nil {
 			return err
 		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
+		if n, _ := res.RowsAffected(); n != 1 {
 			return echo.ErrNotFound
 		}
 		return revokeAccount(ctx, tx, v.ID)
-	})
-	if err != nil {
+	}); err != nil {
 		return authError(err)
 	}
 	setCookie(c, cookieName, "", -time.Hour)
-	err = c.JSON(200, map[string]bool{"ok": true})
-	s.cancelAccount(v.ID)
+	err := c.JSON(http.StatusOK, map[string]bool{"ok": true})
+	s.cancelActive(func(r *activeRequest) bool { return r.account == v.ID })
 	return err
 }
+
 func (s *Service) loginBegin(c *echo.Context) error {
 	if !s.passkeyLimit.AllowN(s.now(), 1) {
 		return authError(ErrLimited)
@@ -229,16 +224,16 @@ func (s *Service) loginBegin(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	gens := map[int64]int64{}
+	gens := make(map[int64]int64, len(rows))
 	for _, a := range rows {
 		gens[a.ID] = a.Gen
 	}
-	_, err = s.saveCeremony(c, ceremony{Data: *data, Kind: "login", Generations: gens})
-	if err != nil {
+	if err = s.saveCeremony(c, ceremony{Data: *data, Kind: "login", Generations: gens}); err != nil {
 		return authError(err)
 	}
-	return c.JSON(200, options)
+	return c.JSON(http.StatusOK, options)
 }
+
 func (s *Service) loginFinish(c *echo.Context) error {
 	v, err := s.takeCeremony(c, "login")
 	if err != nil {
@@ -246,15 +241,18 @@ func (s *Service) loginFinish(c *echo.Context) error {
 	}
 	var a Account
 	var stored string
+	ctx := c.Request().Context()
 	_, cred, err := s.webauthn.FinishPasskeyLogin(func(rawID, handle []byte) (webauthn.User, error) {
 		id := base64.RawURLEncoding.EncodeToString(rawID)
-		var accountID int64
-		if err := s.DB.R.GetContext(c.Request().Context(), &accountID, `SELECT account_id FROM account_passkeys WHERE id=?`, id); err != nil {
+		var row struct {
+			AccountID  int64  `db:"account_id"`
+			Credential string `db:"credential"`
+		}
+		if err := s.DB.R.GetContext(ctx, &row, `SELECT account_id, credential FROM account_passkeys WHERE id=?`, id); err != nil {
 			return nil, ErrCredentials
 		}
 		var err error
-		a, err = s.accountID(c.Request().Context(), accountID)
-		if err != nil {
+		if a, err = s.findAccount(ctx, "id = ?", row.AccountID); err != nil {
 			return nil, err
 		}
 		if !bytes.Equal(handle, a.Handle) || v.Generations[a.ID] != a.Gen {
@@ -263,9 +261,7 @@ func (s *Service) loginFinish(c *echo.Context) error {
 		if err := s.loadCredentials(c, &a); err != nil {
 			return nil, err
 		}
-		if err := s.DB.R.GetContext(c.Request().Context(), &stored, `SELECT credential FROM account_passkeys WHERE id=? AND account_id=?`, id, a.ID); err != nil {
-			return nil, err
-		}
+		stored = row.Credential
 		return a, nil
 	}, v.Data, c.Request())
 	if err != nil || cred == nil || cred.Authenticator.CloneWarning {
@@ -276,22 +272,17 @@ func (s *Service) loginFinish(c *echo.Context) error {
 		return err
 	}
 	token := randomToken()
-	ctx := c.Request().Context()
-	err = s.DB.Write(ctx, func(tx *sqlx.Tx) error {
-		if err := checkGeneration(ctx, tx, a); err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, `UPDATE account_passkeys SET credential=?,last_used_at=? WHERE id=? AND account_id=? AND credential=?`, string(raw), db.At(s.now()), base64.RawURLEncoding.EncodeToString(cred.ID), a.ID, stored)
+	if err = s.writeAccount(ctx, a, func(tx *sqlx.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE account_passkeys SET credential=?,last_used_at=? WHERE id=? AND account_id=? AND credential=?`,
+			string(raw), db.At(s.now()), base64.RawURLEncoding.EncodeToString(cred.ID), a.ID, stored)
 		if err != nil {
 			return err
 		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
+		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrCredentials
 		}
 		return s.createSession(ctx, tx, a, token)
-	})
-	if err != nil {
+	}); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = ErrCredentials
 		}

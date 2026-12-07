@@ -29,6 +29,7 @@ func tone(t *testing.T, name, filter string) string {
 }
 
 func TestIntegratedGates(t *testing.T) {
+	t.Parallel()
 	b := Blocks{}
 	for range 100 {
 		b.add(-20)
@@ -51,6 +52,7 @@ func TestIntegratedGates(t *testing.T) {
 }
 
 func TestPoolMatchesOneDecode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	loud := tone(t, "a.flac", "sine=frequency=1000:duration=6:sample_rate=44100")
 	quiet := tone(t, "b.flac", "sine=frequency=1000:duration=6:sample_rate=44100,volume=-6dB")
@@ -86,6 +88,7 @@ func TestPoolMatchesOneDecode(t *testing.T) {
 }
 
 func TestAnalyzeReportsAFileItCantRead(t *testing.T) {
+	t.Parallel()
 	needFFmpeg(t)
 	if _, err := Analyze(context.Background(), "ffmpeg", filepath.Join(t.TempDir(), "gone.flac")); err == nil {
 		t.Fatal("no error")
@@ -93,6 +96,7 @@ func TestAnalyzeReportsAFileItCantRead(t *testing.T) {
 }
 
 func TestAnalyzeStopsWithItsContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := Analyze(ctx, "ffmpeg", tone(t, "a.flac", "sine=frequency=1000:duration=1")); err == nil {
@@ -101,6 +105,7 @@ func TestAnalyzeStopsWithItsContext(t *testing.T) {
 }
 
 func TestParseKeepsThePeakAndSkipsNoSignal(t *testing.T) {
+	t.Parallel()
 	got, err := parse(strings.NewReader(`frame:0
 lavfi.r128.M=-inf
 lavfi.r128.sample_peak=0.100
@@ -120,6 +125,7 @@ lavfi.r128.sample_peak=0.500
 }
 
 func TestFormats(t *testing.T) {
+	t.Parallel()
 	if g := FormatGain(Gain(-21.214)); g != "+3.21 dB" {
 		t.Fatal(g)
 	}

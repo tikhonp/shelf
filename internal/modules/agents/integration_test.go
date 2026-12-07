@@ -36,33 +36,45 @@ func until(t *testing.T, ready func() bool) {
 	}
 	t.Fatal("timed out waiting for background work")
 }
-func TestRealLibraryProposalAcceptAndArtwork(t *testing.T) {
+
+func makePNG(t *testing.T, size int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	for y := range size {
+		for x := range size {
+			img.Set(x, y, c)
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+type realRig struct {
+	*testRig
+	t     *testing.T
+	ctx   context.Context
+	music string
+	lib   *library.Module
+	album libraryport.Album
+}
+
+func newRealRig(t *testing.T, wantTracks int, prepare func(music string)) *realRig {
+	t.Helper()
 	music := t.TempDir()
-	dir := filepath.Join(music, "source", "Album")
-	if e := os.MkdirAll(dir, 0755); e != nil {
-		t.Fatal(e)
-	}
-	audio := filepath.Join(dir, "1.flac")
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track.flac"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = os.WriteFile(audio, fixture, 0644); e != nil {
-		t.Fatal(e)
-	}
-	if e = taglib.WriteTags(audio, map[string][]string{"TITLE": {"Track"}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}}, 0); e != nil {
-		t.Fatal(e)
-	}
+	prepare(music)
 	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
 	lib := library.New()
 	m := New()
 	m.SetLibrary(lib.Port())
-	app, e := platform.Open(cfg, dbtest.Discard, lib, m)
-	if e != nil {
-		t.Fatal(e)
+	app, err := platform.Open(cfg, dbtest.Discard, lib, m)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if e = app.Migrate(context.Background()); e != nil {
-		t.Fatal(e)
+	if err := app.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	libDone := make(chan error, 1)
@@ -72,26 +84,26 @@ func TestRealLibraryProposalAcceptAndArtwork(t *testing.T) {
 	go func() { jobDone <- app.Jobs.Start(ctx) }()
 	t.Cleanup(func() {
 		cancel()
-		if e := <-libDone; e != nil {
-			t.Error(e)
+		if err := <-libDone; err != nil {
+			t.Error(err)
 		}
-		if e := <-jobDone; e != nil {
-			t.Error(e)
+		if err := <-jobDone; err != nil {
+			t.Error(err)
 		}
 		_ = app.Close()
 	})
 	var album libraryport.Album
 	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		if e != nil || len(page.Albums) != 1 {
+		page, err := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
+		if err != nil || len(page.Albums) != 1 {
 			return false
 		}
-		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
-		return e == nil && len(album.Tracks) == 1
+		album, err = lib.Port().Album(ctx, page.Albums[0].ID)
+		return err == nil && len(album.Tracks) == wantTracks
 	})
-	_, token, e := m.AddConnection(ctx, "Real agent", nil)
-	if e != nil {
-		t.Fatal(e)
+	_, token, err := m.AddConnection(ctx, "Real agent", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	r := &testRig{m: m, app: app, token: token, handler: app.HTTP()}
 	res := r.call(t, "POST", "/api/agent/v1/runs", nil, true)
@@ -101,24 +113,120 @@ func TestRealLibraryProposalAcceptAndArtwork(t *testing.T) {
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &boot)
 	r.run = boot.Run
-	before, e := os.ReadFile(audio)
-	if e != nil {
-		t.Fatal(e)
+	return &realRig{testRig: r, t: t, ctx: ctx, music: music, lib: lib, album: album}
+}
+
+func writeFixtureTrack(t *testing.T, ext, dst string, tags map[string][]string) []byte {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	body := map[string]any{"run_id": r.run, "album_id": album.ID, "title": "Specific genre", "reason": "More precise genre", "base": []BaseTrack{{TrackID: album.Tracks[0].ID, Revision: album.Tracks[0].Revision}}, "ops": []Op{{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: album.Tracks[0].ID, Values: []string{"Art Rock"}}}}, {ID: "mood", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: album.Tracks[0].ID, Values: []string{"Calm"}}}}}}
-	res = r.call(t, "POST", "/api/agent/v1/proposals", body, true)
-	want(t, res, 201)
-	var proposal struct {
-		ID int64 `json:"id"`
+	fx, err := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track."+ext))
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	after, _ := os.ReadFile(audio)
-	if !bytes.Equal(before, after) {
+	if err := os.WriteFile(dst, fx, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := taglib.WriteTags(dst, tags, 0); err != nil {
+		t.Fatal(err)
+	}
+	return fx
+}
+
+func (r *realRig) base() []BaseTrack {
+	out := make([]BaseTrack, len(r.album.Tracks))
+	for i, tr := range r.album.Tracks {
+		out[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
+	}
+	return out
+}
+
+func (r *realRig) trackID(base string) int64 {
+	for _, tr := range r.album.Tracks {
+		if filepath.Base(tr.Path) == base {
+			return tr.ID
+		}
+	}
+	r.t.Fatalf("track %s not found", base)
+	return 0
+}
+
+func (r *realRig) propose(title, reason string, base []BaseTrack, ops []Op) int64 {
+	r.t.Helper()
+	res := r.call(r.t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": r.album.ID, "title": title, "reason": reason, "base": base, "ops": ops,
+	}, true)
+	want(r.t, res, 201)
+	var p struct{ ID int64 }
+	_ = json.Unmarshal(res.Body.Bytes(), &p)
+	return p.ID
+}
+
+func (r *realRig) acceptAndWait(propID int64, ops []string, reqID string) int64 {
+	r.t.Helper()
+	pv := preview(r.t, r.testRig, propID, ops)
+	res := r.call(r.t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/accept", propID), map[string]any{
+		"revision": 1, "ops": ops, "digest": pv.Digest, "request_id": reqID,
+	}, false)
+	want(r.t, res, 202)
+	var out struct {
+		Acceptance struct {
+			Change int64 `json:"change_id"`
+		} `json:"acceptance"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &out)
+	r.waitChangeDone(out.Acceptance.Change)
+	return out.Acceptance.Change
+}
+
+func (r *realRig) waitChangeDone(id int64) {
+	r.t.Helper()
+	until(r.t, func() bool {
+		st, err := r.lib.Port().Changes(r.ctx, []int64{id})
+		if err != nil {
+			return false
+		}
+		if st[id].State == "failed" {
+			r.t.Fatalf("change %d failed: %s", id, st[id].Error)
+		}
+		return st[id].State == "done"
+	})
+}
+
+func (r *realRig) markPartial(changeID int64, errMsg, pathLike string) {
+	r.t.Helper()
+	if _, err := r.app.DB.W.ExecContext(r.ctx, `UPDATE library_changes SET state='partial', error=? WHERE id=?`, errMsg, changeID); err != nil {
+		r.t.Fatal(err)
+	}
+	if pathLike != "" {
+		if _, err := r.app.DB.W.ExecContext(r.ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path LIKE ?`, changeID, pathLike); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	if err := r.m.reconcile(r.ctx); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func TestRealLibraryProposalAcceptAndArtwork(t *testing.T) {
+	var dir, audio string
+	r := newRealRig(t, 1, func(music string) {
+		dir = filepath.Join(music, "source", "Album")
+		audio = filepath.Join(dir, "1.flac")
+		writeFixtureTrack(t, "flac", audio, map[string][]string{"TITLE": {"Track"}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}})
+	})
+	before, _ := os.ReadFile(audio)
+	tr0 := r.album.Tracks[0]
+	propID := r.propose("Specific genre", "More precise genre", r.base(), []Op{
+		{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: tr0.ID, Values: []string{"Art Rock"}}}},
+		{ID: "mood", Type: "tag", TagKey: "MOOD", Tracks: []OpTrack{{TrackID: tr0.ID, Values: []string{"Calm"}}}},
+	})
+	if after, _ := os.ReadFile(audio); !bytes.Equal(before, after) {
 		t.Fatal("proposal changed real file")
 	}
-	// The detail tells the Inbox what each field holds now: the key that
-	// feeds a field, a raw key, and [] for a tag the file lacks.
-	res = r.call(t, "GET", fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID), nil, false)
+
+	res := r.call(t, "GET", fmt.Sprintf("/api/inbox/proposals/%d", propID), nil, false)
 	want(t, res, 200)
 	var shown struct {
 		Live struct {
@@ -126,451 +234,151 @@ func TestRealLibraryProposalAcceptAndArtwork(t *testing.T) {
 		} `json:"live"`
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &shown)
-	track := fmt.Sprint(album.Tracks[0].ID)
-	if g, md := shown.Live.Before["genre"][track], shown.Live.Before["mood"][track]; len(g) != 1 || g[0] != "Rock" || md == nil || len(md) != 0 {
+	tid := fmt.Sprint(tr0.ID)
+	if g, md := shown.Live.Before["genre"][tid], shown.Live.Before["mood"][tid]; !slices.Equal(g, []string{"Rock"}) || md == nil || len(md) != 0 {
 		t.Fatalf("values now %+v", shown.Live.Before)
 	}
-	pv := preview(t, r, proposal.ID, []string{"genre"})
-	res = r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/accept", proposal.ID), map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": pv.Digest, "request_id": "real-write"}, false)
+
+	r.acceptAndWait(propID, []string{"genre"}, "real-write")
+	tags, err := taglib.ReadTags(audio)
+	if err != nil || !slices.Equal(tags["GENRE"], []string{"Art Rock"}) || len(tags["MOOD"]) != 0 {
+		t.Fatalf("selected field write %v %v", tags, err)
+	}
+	if err := r.m.reconcile(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	want(t, r.call(t, "GET", fmt.Sprintf("/api/inbox/proposals/%d", propID), nil, false), 200)
+
+	album, err := r.lib.Port().Album(r.ctx, r.album.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = r.call(t, "POST", fmt.Sprintf("/api/library/albums/%d/save", album.ID), map[string]any{
+		"tracks": []map[string]any{{"id": album.Tracks[0].ID, "revision": album.Tracks[0].Revision, "edits": []map[string]any{{"key": "MOOD", "values": []string{"Calm"}}}}},
+	}, false)
 	want(t, res, 202)
-	var accepted struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &accepted)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{accepted.Acceptance.Change})
-		return e == nil && st[accepted.Acceptance.Change].State == "done"
-	})
-	tags, e := taglib.ReadTags(audio)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if !slices.Equal(tags["GENRE"], []string{"Art Rock"}) || len(tags["MOOD"]) != 0 {
-		t.Fatalf("selected field write %v", tags)
-	}
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
-	want(t, r.call(t, "GET", fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID), nil, false), 200)
-	album, e = lib.Port().Album(ctx, album.ID)
-	if e != nil {
-		t.Fatal(e)
-	}
-	res = r.call(t, "POST", fmt.Sprintf("/api/library/albums/%d/save", album.ID), map[string]any{"tracks": []map[string]any{{"id": album.Tracks[0].ID, "revision": album.Tracks[0].Revision, "edits": []map[string]any{{"key": "MOOD", "values": []string{"Calm"}}}}}}, false)
-	want(t, res, 202)
-	var ordinary struct {
-		ID int64 `json:"id"`
-	}
+	var ordinary struct{ ID int64 }
 	_ = json.Unmarshal(res.Body.Bytes(), &ordinary)
-	until(t, func() bool {
-		statuses, err := lib.Port().Changes(ctx, []int64{ordinary.ID})
-		return err == nil && statuses[ordinary.ID].State == "done"
-	})
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
+	r.waitChangeDone(ordinary.ID)
+	if err := r.m.reconcile(r.ctx); err != nil {
+		t.Fatal(err)
 	}
-	acceptances, e := getAcceptances(ctx, m.db.R, proposal.ID)
-	if e != nil || len(acceptances) != 2 || acceptances[1].ChangeID != ordinary.ID || !acceptances[1].ViaSave || acceptances[1].outcome().State != "done" {
-		t.Fatalf("Save acceptances %+v %v", acceptances, e)
+	if as, err := getAcceptances(r.ctx, r.m.db.R, propID); err != nil || len(as) != 2 || as[1].ChangeID != ordinary.ID || !as[1].ViaSave || as[1].outcome().State != "done" {
+		t.Fatalf("Save acceptances %+v %v", as, err)
 	}
-	// A fresh run can learn the manual and accepted change through retained history.
 	want(t, r.call(t, "GET", "/api/agent/v1/history?after=0", nil, true), 200)
-	// Use a validated image byte upload, then propose a cover by its hash.
-	pic := image.NewNRGBA(image.Rect(0, 0, 8, 8))
-	pic.Set(0, 0, color.NRGBA{R: 255, A: 255})
-	var imageBytes bytes.Buffer
-	if e = png.Encode(&imageBytes, pic); e != nil {
-		t.Fatal(e)
+
+	imgBytes := makePNG(t, 8, color.RGBA{R: 255, A: 255})
+	img, err := r.lib.Port().PutCover(r.ctx, imgBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
-	img, e := lib.Port().PutCover(ctx, imageBytes.Bytes())
-	if e != nil {
-		t.Fatal(e)
+	album, _ = r.lib.Port().Album(r.ctx, r.album.ID)
+	covProp := r.propose("Artwork", "More precise genre", []BaseTrack{{TrackID: album.Tracks[0].ID, Revision: album.Tracks[0].Revision}},
+		[]Op{{ID: "cover", Type: "cover", Action: "replace", Image: img.ID}})
+	r.acceptAndWait(covProp, []string{"cover"}, "real-cover")
+	if stored, err := os.ReadFile(filepath.Join(dir, "cover.png")); err != nil || !bytes.Equal(stored, imgBytes) {
+		t.Fatalf("accepted artwork missing: %v", err)
 	}
-	album, e = lib.Port().Album(ctx, album.ID)
-	if e != nil {
-		t.Fatal(e)
-	}
-	body["title"] = "Artwork"
-	body["base"] = []BaseTrack{{TrackID: album.Tracks[0].ID, Revision: album.Tracks[0].Revision}}
-	body["ops"] = []Op{{ID: "cover", Type: "cover", Action: "replace", Image: img.ID}}
-	res = r.call(t, "POST", "/api/agent/v1/proposals", body, true)
-	want(t, res, 201)
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	pv = preview(t, r, proposal.ID, []string{"cover"})
-	res = r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/accept", proposal.ID), map[string]any{"revision": 1, "ops": []string{"cover"}, "digest": pv.Digest, "request_id": "real-cover"}, false)
-	want(t, res, 202)
-	_ = json.Unmarshal(res.Body.Bytes(), &accepted)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{accepted.Acceptance.Change})
-		return e == nil && st[accepted.Acceptance.Change].State == "done"
-	})
-	stored, e := os.ReadFile(filepath.Join(dir, "cover.png"))
-	if e != nil || !bytes.Equal(stored, imageBytes.Bytes()) {
-		t.Fatalf("accepted artwork missing: %v", e)
-	}
-	// The machine credential cannot call the human approval path, even here.
-	want(t, r.call(t, http.MethodPost, fmt.Sprintf("/api/inbox/proposals/%d/accept", proposal.ID), map[string]any{}, true), 401)
+	want(t, r.call(t, http.MethodPost, fmt.Sprintf("/api/inbox/proposals/%d/accept", covProp), map[string]any{}, true), 401)
 }
 
 func TestRealLibraryPartialAcceptanceRetry(t *testing.T) {
-	music := t.TempDir()
-	dir := filepath.Join(music, "source", "Album")
-	if e := os.MkdirAll(dir, 0755); e != nil {
-		t.Fatal(e)
-	}
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track.flac"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	tracks := []string{filepath.Join(dir, "1.flac"), filepath.Join(dir, "2.flac")}
-	for i, audio := range tracks {
-		if e = os.WriteFile(audio, fixture, 0644); e != nil {
-			t.Fatal(e)
+	var tracks []string
+	r := newRealRig(t, 2, func(music string) {
+		dir := filepath.Join(music, "source", "Album")
+		tracks = []string{filepath.Join(dir, "1.flac"), filepath.Join(dir, "2.flac")}
+		for i, p := range tracks {
+			writeFixtureTrack(t, "flac", p, map[string][]string{
+				"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
+			})
 		}
-		if e = taglib.WriteTags(audio, map[string][]string{
-			"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
-		}, 0); e != nil {
-			t.Fatal(e)
-		}
-	}
-	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
-	lib := library.New()
-	m := New()
-	m.SetLibrary(lib.Port())
-	app, e := platform.Open(cfg, dbtest.Discard, lib, m)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = app.Migrate(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	libDone := make(chan error, 1)
-	go func() { libDone <- lib.Run(ctx) }()
-	app.Jobs.Poll = 5 * time.Millisecond
-	jobDone := make(chan error, 1)
-	go func() { jobDone <- app.Jobs.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if e := <-libDone; e != nil {
-			t.Error(e)
-		}
-		if e := <-jobDone; e != nil {
-			t.Error(e)
-		}
-		_ = app.Close()
 	})
-	var album libraryport.Album
-	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		if e != nil || len(page.Albums) != 1 {
-			return false
-		}
-		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
-		return e == nil && len(album.Tracks) == 2
-	})
-	_, token, e := m.AddConnection(ctx, "Real agent", nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	r := &testRig{m: m, app: app, token: token, handler: app.HTTP()}
-	res := r.call(t, "POST", "/api/agent/v1/runs", nil, true)
-	want(t, res, 201)
-	var boot struct {
-		Run int64 `json:"run_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &boot)
-	r.run = boot.Run
-
-	base := make([]BaseTrack, len(album.Tracks))
-	opTracks := make([]OpTrack, len(album.Tracks))
-	for i, tr := range album.Tracks {
-		base[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
+	opTracks := make([]OpTrack, len(r.album.Tracks))
+	for i, tr := range r.album.Tracks {
 		opTracks[i] = OpTrack{TrackID: tr.ID, Values: []string{"Art Rock"}}
 	}
-	res = r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
-		"run_id": r.run, "album_id": album.ID, "title": "Genre", "reason": "Update genre",
-		"base": base, "ops": []Op{{ID: "genre", Type: "tag", Field: "genre", Tracks: opTracks}},
-	}, true)
-	want(t, res, 201)
-	var proposal struct {
-		ID int64 `json:"id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	path := fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID)
+	propID := r.propose("Genre", "Update genre", r.base(), []Op{{ID: "genre", Type: "tag", Field: "genre", Tracks: opTracks}})
+	change1 := r.acceptAndWait(propID, []string{"genre"}, "first")
 
-	// Accept genre; once the real job finishes writing both files, roll back track 2 and mark the change partial
-	// so the files and library_changes match a real mid-write failure on track 2.
-	pv := preview(t, r, proposal.ID, []string{"genre"})
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": pv.Digest, "request_id": "first"}, false)
-	want(t, res, 202)
-	var first struct {
-		Acceptance struct {
-			ID     int64 `json:"id"`
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
+	if err := taglib.WriteTags(tracks[1], map[string][]string{"GENRE": {"Rock"}}, 0); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(res.Body.Bytes(), &first)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{first.Acceptance.Change})
-		return e == nil && st[first.Acceptance.Change].State == "done"
-	})
-	if e = taglib.WriteTags(tracks[1], map[string][]string{"GENRE": {"Rock"}}, 0); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='source/Album/2.flac: locked' WHERE id=?`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path='source/Album/2.flac'`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
+	r.markPartial(change1, "source/Album/2.flac: locked", "source/Album/2.flac")
 
-	// Retry preview must plan only track 2, skipping already-written track 1.
-	track1Before, e := os.ReadFile(tracks[0])
-	if e != nil {
-		t.Fatal(e)
+	track1Before, _ := os.ReadFile(tracks[0])
+	if retryPv := preview(t, r.testRig, propID, []string{"genre"}); len(retryPv.Files) != 1 || retryPv.Files[0].Path != "source/Album/2.flac" {
+		t.Fatalf("retry preview files = %+v", retryPv.Files)
 	}
-	retryPv := preview(t, r, proposal.ID, []string{"genre"})
-	if len(retryPv.Files) != 1 || retryPv.Files[0].Path != "source/Album/2.flac" {
-		t.Fatalf("retry preview files = %+v, want only source/Album/2.flac", retryPv.Files)
+	r.acceptAndWait(propID, []string{"genre"}, "retry")
+	if err := r.m.reconcile(r.ctx); err != nil {
+		t.Fatal(err)
 	}
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": retryPv.Digest, "request_id": "retry"}, false)
-	want(t, res, 202)
-	var second struct {
-		Acceptance struct {
-			ID     int64 `json:"id"`
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &second)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{second.Acceptance.Change})
-		return e == nil && st[second.Acceptance.Change].State == "done"
-	})
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
-	track1After, e := os.ReadFile(tracks[0])
-	if e != nil {
-		t.Fatal(e)
-	}
-	if !bytes.Equal(track1Before, track1After) {
+	if track1After, _ := os.ReadFile(tracks[0]); !bytes.Equal(track1Before, track1After) {
 		t.Fatal("retry rewrote already-written track 1")
 	}
-	tags2, e := taglib.ReadTags(tracks[1])
-	if e != nil {
-		t.Fatal(e)
+	if tags2, err := taglib.ReadTags(tracks[1]); err != nil || !slices.Equal(tags2["GENRE"], []string{"Art Rock"}) {
+		t.Fatalf("track 2 tags = %v %v", tags2, err)
 	}
-	if !slices.Equal(tags2["GENRE"], []string{"Art Rock"}) {
-		t.Fatalf("track 2 tags after retry = %v", tags2)
-	}
-	acceptances, e := getAcceptances(ctx, m.db.R, proposal.ID)
-	if e != nil || len(acceptances) != 2 || acceptances[0].outcome().State != "partial" || acceptances[1].outcome().State != "done" || acceptances[1].outcome().Files != 1 || acceptances[1].outcome().Written != 1 {
-		t.Fatalf("acceptances after retry = %+v %v", acceptances, e)
+	if as, err := getAcceptances(r.ctx, r.m.db.R, propID); err != nil || len(as) != 2 || as[0].outcome().State != "partial" || as[1].outcome().State != "done" || as[1].outcome().Files != 1 || as[1].outcome().Written != 1 {
+		t.Fatalf("acceptances = %+v %v", as, err)
 	}
 }
 
 func TestRealLibraryArtworkPartialRetryAndRequires(t *testing.T) {
-	music := t.TempDir()
-	dir := filepath.Join(music, "source", "Album")
-	if e := os.MkdirAll(dir, 0755); e != nil {
-		t.Fatal(e)
-	}
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track.flac"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	tracks := []string{filepath.Join(dir, "1.flac"), filepath.Join(dir, "2.flac")}
-	for i, file := range tracks {
-		if e = os.WriteFile(file, fixture, 0644); e != nil {
-			t.Fatal(e)
+	var dir string
+	var tracks []string
+	var fx []byte
+	r := newRealRig(t, 2, func(music string) {
+		dir = filepath.Join(music, "source", "Album")
+		tracks = []string{filepath.Join(dir, "1.flac"), filepath.Join(dir, "2.flac")}
+		for i, p := range tracks {
+			fx = writeFixtureTrack(t, "flac", p, map[string][]string{
+				"TITLE": {fmt.Sprintf("Track %d", i+1)}, "TRACKNUMBER": {fmt.Sprintf("%d", i+1)},
+				"ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
+			})
 		}
-		if e = taglib.WriteTags(file, map[string][]string{
-			"TITLE": {fmt.Sprintf("Track %d", i+1)}, "TRACKNUMBER": {fmt.Sprintf("%d", i+1)},
-			"ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
-		}, 0); e != nil {
-			t.Fatal(e)
-		}
-	}
-	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
-	lib := library.New()
-	m := New()
-	m.SetLibrary(lib.Port())
-	app, e := platform.Open(cfg, dbtest.Discard, lib, m)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = app.Migrate(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	libDone := make(chan error, 1)
-	go func() { libDone <- lib.Run(ctx) }()
-	app.Jobs.Poll = 5 * time.Millisecond
-	jobDone := make(chan error, 1)
-	go func() { jobDone <- app.Jobs.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if e := <-libDone; e != nil {
-			t.Error(e)
-		}
-		if e := <-jobDone; e != nil {
-			t.Error(e)
-		}
-		_ = app.Close()
 	})
-	var album libraryport.Album
-	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		if e != nil || len(page.Albums) != 1 {
-			return false
-		}
-		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
-		return e == nil && len(album.Tracks) == 2
+	cover, err := r.lib.Port().PutCover(r.ctx, makePNG(t, 16, color.RGBA{R: 30, G: 120, B: 200, A: 255}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	propID := r.propose("Cover", "Add cover", r.base(), []Op{
+		{ID: "cover", Type: "cover", Action: "replace", Image: cover.ID, EveryTrack: true},
+		{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: r.album.Tracks[0].ID, Values: []string{"Jazz"}}}, Requires: []string{"cover"}},
 	})
-	_, token, e := m.AddConnection(ctx, "Real agent", nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	r := &testRig{m: m, app: app, token: token, handler: app.HTTP()}
-	res := r.call(t, "POST", "/api/agent/v1/runs", nil, true)
-	want(t, res, 201)
-	var boot struct {
-		Run int64 `json:"run_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &boot)
-	r.run = boot.Run
+	path := fmt.Sprintf("/api/inbox/proposals/%d", propID)
+	change1 := r.acceptAndWait(propID, []string{"cover"}, "first")
 
-	var buf bytes.Buffer
-	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 16; x++ {
-			img.Set(x, y, color.RGBA{R: 30, G: 120, B: 200, A: 255})
-		}
-	}
-	if e = png.Encode(&buf, img); e != nil {
-		t.Fatal(e)
-	}
-	cover, e := lib.Port().PutCover(ctx, buf.Bytes())
-	if e != nil {
-		t.Fatal(e)
-	}
-
-	base := make([]BaseTrack, len(album.Tracks))
-	for i, tr := range album.Tracks {
-		base[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
-	}
-	res = r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
-		"run_id": r.run, "album_id": album.ID, "title": "Cover", "reason": "Add cover",
-		"base": base,
-		"ops": []Op{
-			{ID: "cover", Type: "cover", Action: "replace", Image: cover.ID, EveryTrack: true},
-			{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: album.Tracks[0].ID, Values: []string{"Jazz"}}}, Requires: []string{"cover"}},
-		},
-	}, true)
-	want(t, res, 201)
-	var proposal struct {
-		ID int64 `json:"id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	path := fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID)
-
-	// Accept cover; once it finishes, restore track 2 to its original cover-free copy and mark the change partial.
-	pv := preview(t, r, proposal.ID, []string{"cover"})
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"cover"}, "digest": pv.Digest, "request_id": "first"}, false)
-	want(t, res, 202)
-	var first struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &first)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{first.Acceptance.Change})
-		return e == nil && st[first.Acceptance.Change].State == "done"
-	})
-	track1Before, e := os.ReadFile(tracks[0])
-	if e != nil {
-		t.Fatal(e)
-	}
-	albumAfterFirst, e := lib.Port().Album(ctx, album.ID)
-	if e != nil {
-		t.Fatal(e)
-	}
+	track1Before, _ := os.ReadFile(tracks[0])
+	albumAfterFirst, _ := r.lib.Port().Album(r.ctx, r.album.ID)
 	track1RevBefore := albumAfterFirst.Tracks[0].Revision
 
-	// Roll back track 2's embedded cover atomically so a background index walk
-	// never observes an untagged fixture between writes.
 	rollback := filepath.Join(dir, ".rollback.tmp")
-	if e = os.WriteFile(rollback, fixture, 0644); e != nil {
-		t.Fatal(e)
+	_ = os.WriteFile(rollback, fx, 0o644)
+	_ = taglib.WriteTags(rollback, map[string][]string{"TITLE": {"Track 2"}, "TRACKNUMBER": {"2"}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}}, 0)
+	if err := os.Rename(rollback, tracks[1]); err != nil {
+		t.Fatal(err)
 	}
-	if e = taglib.WriteTags(rollback, map[string][]string{
-		"TITLE": {"Track 2"}, "TRACKNUMBER": {"2"},
-		"ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
-	}, 0); e != nil {
-		t.Fatal(e)
-	}
-	if e = os.Rename(rollback, tracks[1]); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='source/Album/2.flac: locked' WHERE id=?`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path='source/Album/2.flac'`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
+	r.markPartial(change1, "source/Album/2.flac: locked", "source/Album/2.flac")
 
-	// Cover is incomplete, so dependent genre alone is refused.
 	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"genre"}}, false), 422)
-
-	// Retry preview targets only track 2 and leaves track 1 and the folder cover alone.
-	retryPv := preview(t, r, proposal.ID, []string{"cover"})
-	if len(retryPv.Files) != 1 || retryPv.Files[0].Path != "source/Album/2.flac" || len(retryPv.Folder) != 0 {
-		t.Fatalf("cover retry preview = %+v, want only track 2 and no folder ops", retryPv)
+	if retryPv := preview(t, r.testRig, propID, []string{"cover"}); len(retryPv.Files) != 1 || retryPv.Files[0].Path != "source/Album/2.flac" || len(retryPv.Folder) != 0 {
+		t.Fatalf("cover retry preview = %+v", retryPv)
 	}
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"cover"}, "digest": retryPv.Digest, "request_id": "retry"}, false)
-	want(t, res, 202)
-	var second struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
+	r.acceptAndWait(propID, []string{"cover"}, "retry")
+	if track1After, _ := os.ReadFile(tracks[0]); !bytes.Equal(track1Before, track1After) {
+		t.Fatal("artwork retry rewrote track 1")
 	}
-	_ = json.Unmarshal(res.Body.Bytes(), &second)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{second.Acceptance.Change})
-		return e == nil && st[second.Acceptance.Change].State == "done"
-	})
-	track1After, e := os.ReadFile(tracks[0])
-	if e != nil {
-		t.Fatal(e)
-	}
-	if !bytes.Equal(track1Before, track1After) {
-		t.Fatal("artwork retry rewrote already-matching track 1")
-	}
-	albumAfterRetry, e := lib.Port().Album(ctx, album.ID)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if albumAfterRetry.Tracks[0].Revision != track1RevBefore {
-		t.Fatalf("track 1 revision changed from %q to %q", track1RevBefore, albumAfterRetry.Tracks[0].Revision)
+	if albumAfterRetry, _ := r.lib.Port().Album(r.ctx, r.album.ID); albumAfterRetry.Tracks[0].Revision != track1RevBefore {
+		t.Fatalf("track 1 revision moved: %q -> %q", track1RevBefore, albumAfterRetry.Tracks[0].Revision)
 	}
 
-	// Now simulate the partial acceptance still being linked to cover while every file holds the cover:
-	// cover is unchanged and satisfies requires for genre.
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE agents_ops SET acceptance_id=1 WHERE proposal_id=? AND op_id='cover'`, proposal.ID); e != nil {
-		t.Fatal(e)
+	if _, err := r.app.DB.W.ExecContext(r.ctx, `UPDATE agents_ops SET acceptance_id=1 WHERE proposal_id=? AND op_id='cover'`, propID); err != nil {
+		t.Fatal(err)
 	}
 	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"cover"}}, false), 422)
-	depPv := preview(t, r, proposal.ID, []string{"genre"})
+	depPv := preview(t, r.testRig, propID, []string{"genre"})
 	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": depPv.Digest, "request_id": "dep"}, false), 202)
 }
 
@@ -578,142 +386,37 @@ func TestRealLibraryReadOnlyPrerequisiteSatisfiesDependency(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses directory write permissions")
 	}
-	music := t.TempDir()
-	disc1 := filepath.Join(music, "source", "Album", "Disc 1")
-	disc2 := filepath.Join(music, "source", "Album", "Disc 2")
-	for _, d := range []string{disc1, disc2} {
-		if e := os.MkdirAll(d, 0755); e != nil {
-			t.Fatal(e)
+	var disc1, t2 string
+	r := newRealRig(t, 2, func(music string) {
+		disc1 = filepath.Join(music, "source", "Album", "Disc 1")
+		disc2 := filepath.Join(music, "source", "Album", "Disc 2")
+		t1 := filepath.Join(disc1, "1.flac")
+		t2 = filepath.Join(disc2, "2.flac")
+		for i, p := range []string{t1, t2} {
+			writeFixtureTrack(t, "flac", p, map[string][]string{
+				"TITLE": {fmt.Sprintf("Track %d", i+1)}, "TRACKNUMBER": {fmt.Sprintf("%d", i+1)}, "DISCNUMBER": {fmt.Sprintf("%d", i+1)},
+				"ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
+			})
 		}
-	}
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track.flac"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	t1 := filepath.Join(disc1, "1.flac")
-	t2 := filepath.Join(disc2, "2.flac")
-	for i, file := range []string{t1, t2} {
-		if e = os.WriteFile(file, fixture, 0644); e != nil {
-			t.Fatal(e)
-		}
-		if e = taglib.WriteTags(file, map[string][]string{
-			"TITLE": {fmt.Sprintf("Track %d", i+1)}, "TRACKNUMBER": {fmt.Sprintf("%d", i+1)},
-			"DISCNUMBER": {fmt.Sprintf("%d", i+1)},
-			"ALBUM":      {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"},
-		}, 0); e != nil {
-			t.Fatal(e)
-		}
-	}
-	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
-	lib := library.New()
-	m := New()
-	m.SetLibrary(lib.Port())
-	app, e := platform.Open(cfg, dbtest.Discard, lib, m)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = app.Migrate(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	libDone := make(chan error, 1)
-	go func() { libDone <- lib.Run(ctx) }()
-	app.Jobs.Poll = 5 * time.Millisecond
-	jobDone := make(chan error, 1)
-	go func() { jobDone <- app.Jobs.Start(ctx) }()
-	t.Cleanup(func() {
-		_ = os.Chmod(disc1, 0755)
-		cancel()
-		if e := <-libDone; e != nil {
-			t.Error(e)
-		}
-		if e := <-jobDone; e != nil {
-			t.Error(e)
-		}
-		_ = app.Close()
 	})
-	var album libraryport.Album
-	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		if e != nil || len(page.Albums) != 1 {
-			return false
-		}
-		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
-		return e == nil && len(album.Tracks) == 2
+	t.Cleanup(func() { _ = os.Chmod(disc1, 0o755) })
+
+	id1, id2 := r.trackID("1.flac"), r.trackID("2.flac")
+	propID := r.propose("Multi-disc", "Tag both discs", r.base(), []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: id1, Values: []string{"Jazz"}}}},
+		{ID: "b", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: id2, Values: []string{"Jazz"}}}},
+		{ID: "both", Type: "tag", Field: "comment", Tracks: []OpTrack{{TrackID: id1, Values: []string{"Remastered"}}, {TrackID: id2, Values: []string{"Remastered"}}}},
+		{ID: "c", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: id2, Values: []string{"Calm"}}}, Requires: []string{"a"}},
 	})
-	var track1ID, track2ID int64
-	base := make([]BaseTrack, len(album.Tracks))
-	for i, tr := range album.Tracks {
-		base[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
-		if filepath.Base(tr.Path) == "1.flac" {
-			track1ID = tr.ID
-		} else {
-			track2ID = tr.ID
-		}
-	}
-	_, token, e := m.AddConnection(ctx, "Real agent", nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	r := &testRig{m: m, app: app, token: token, handler: app.HTTP()}
-	res := r.call(t, "POST", "/api/agent/v1/runs", nil, true)
-	want(t, res, 201)
-	var boot struct {
-		Run int64 `json:"run_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &boot)
-	r.run = boot.Run
+	path := fmt.Sprintf("/api/inbox/proposals/%d", propID)
+	change1 := r.acceptAndWait(propID, []string{"a", "b", "both"}, "first")
+	_ = taglib.WriteTags(t2, map[string][]string{"GENRE": {"Rock"}, "COMMENT": nil}, 0)
+	r.markPartial(change1, "disc2: locked", "%2.flac")
 
-	res = r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
-		"run_id": r.run, "album_id": album.ID, "title": "Multi-disc", "reason": "Tag both discs",
-		"base": base,
-		"ops": []Op{
-			{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: track1ID, Values: []string{"Jazz"}}}},
-			{ID: "b", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: track2ID, Values: []string{"Jazz"}}}},
-			{ID: "both", Type: "tag", Field: "comment", Tracks: []OpTrack{{TrackID: track1ID, Values: []string{"Remastered"}}, {TrackID: track2ID, Values: []string{"Remastered"}}}},
-			{ID: "c", Type: "tag", Field: "mood", Tracks: []OpTrack{{TrackID: track2ID, Values: []string{"Calm"}}}, Requires: []string{"a"}},
-		},
-	}, true)
-	want(t, res, 201)
-	var proposal struct {
-		ID int64 `json:"id"`
+	if err := os.Chmod(disc1, 0o555); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	path := fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID)
-
-	// Accept a, b, and multi-file op both; roll back disc 2 and mark the change partial.
-	pv := preview(t, r, proposal.ID, []string{"a", "b", "both"})
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"a", "b", "both"}, "digest": pv.Digest, "request_id": "first"}, false)
-	want(t, res, 202)
-	var first struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &first)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{first.Acceptance.Change})
-		return e == nil && st[first.Acceptance.Change].State == "done"
-	})
-	if e = taglib.WriteTags(t2, map[string][]string{"GENRE": {"Rock"}, "COMMENT": nil}, 0); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='disc2: locked' WHERE id=?`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path LIKE '%2.flac'`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
-
-	// Make Disc 1 read-only. Op a already holds its accepted value, so detail marks it unchanged,
-	// dependent c on writable Disc 2 can be accepted, and retrying multi-file op both writes only Disc 2.
-	if e = os.Chmod(disc1, 0555); e != nil {
-		t.Fatal(e)
-	}
-	res = r.call(t, "GET", path, nil, false)
+	res := r.call(t, "GET", path, nil, false)
 	want(t, res, 200)
 	var detail struct {
 		Live struct {
@@ -722,406 +425,120 @@ func TestRealLibraryReadOnlyPrerequisiteSatisfiesDependency(t *testing.T) {
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &detail)
 	if !detail.Live.Unchanged["a"] || detail.Live.Unchanged["b"] || detail.Live.Unchanged["both"] {
-		t.Fatalf("live.op_unchanged with read-only Disc 1 = %+v, want a=true b=false both=false", detail.Live.Unchanged)
+		t.Fatalf("live.op_unchanged = %+v", detail.Live.Unchanged)
 	}
-	depPv := preview(t, r, proposal.ID, []string{"c"})
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"c"}, "digest": depPv.Digest, "request_id": "dep-ro"}, false)
-	want(t, res, 202)
-	var depAcc struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
+	r.acceptAndWait(propID, []string{"c"}, "dep-ro")
+	if bothPv := preview(t, r.testRig, propID, []string{"both"}); len(bothPv.Files) != 1 || filepath.Base(bothPv.Files[0].Path) != "2.flac" {
+		t.Fatalf("multi-file retry preview = %+v", bothPv.Files)
 	}
-	_ = json.Unmarshal(res.Body.Bytes(), &depAcc)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{depAcc.Acceptance.Change})
-		return e == nil && st[depAcc.Acceptance.Change].State == "done"
-	})
-
-	bothPv := preview(t, r, proposal.ID, []string{"both"})
-	if len(bothPv.Files) != 1 || filepath.Base(bothPv.Files[0].Path) != "2.flac" {
-		t.Fatalf("multi-file retry preview with read-only Disc 1 = %+v, want only 2.flac", bothPv.Files)
-	}
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"both"}, "digest": bothPv.Digest, "request_id": "retry-both-ro"}, false)
-	want(t, res, 202)
-	var retryBoth struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &retryBoth)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{retryBoth.Acceptance.Change})
-		return e == nil && st[retryBoth.Acceptance.Change].State == "done"
-	})
-	tags2, e := taglib.ReadTags(t2)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if !slices.Equal(tags2["COMMENT"], []string{"Remastered"}) {
-		t.Fatalf("disc 2 tags after multi-file retry = %v", tags2)
+	r.acceptAndWait(propID, []string{"both"}, "retry-both-ro")
+	if tags2, err := taglib.ReadTags(t2); err != nil || !slices.Equal(tags2["COMMENT"], []string{"Remastered"}) {
+		t.Fatalf("disc 2 tags = %v %v", tags2, err)
 	}
 }
 
-func needFFmpeg(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg is not installed")
-	}
-}
-
-func waitChangeDone(t *testing.T, ctx context.Context, lib *library.Module, id int64) {
-	t.Helper()
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{id})
-		if e != nil {
-			return false
-		}
-		if st[id].State == "failed" {
-			t.Fatalf("change %d failed: %s", id, st[id].Error)
-		}
-		return st[id].State == "done"
-	})
-}
-
-func TestPartialCoverRemovalFLACMultiPictureAndQueuedUndo(t *testing.T) {
-	testPartialCoverRemovalMultiPictureAndQueuedUndo(t, "flac", "Front Cover")
-}
-
-func TestPartialCoverRemovalM4AMultiPictureAndQueuedUndo(t *testing.T) {
-	// Tag writes to non-FLAC formats hash audio through ffmpeg.
-	needFFmpeg(t)
-	testPartialCoverRemovalMultiPictureAndQueuedUndo(t, "m4a", "")
-}
-
-func testPartialCoverRemovalMultiPictureAndQueuedUndo(t *testing.T, ext, picType string) {
-	music := t.TempDir()
-	dir := filepath.Join(music, "source", "Album")
-	if e := os.MkdirAll(dir, 0755); e != nil {
-		t.Fatal(e)
-	}
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track."+ext))
-	if e != nil {
-		t.Fatal(e)
-	}
-	t1 := filepath.Join(dir, "1."+ext)
-	t2 := filepath.Join(dir, "2."+ext)
-	if e = os.WriteFile(t1, fixture, 0644); e != nil {
-		t.Fatal(e)
-	}
-	if e = os.WriteFile(t2, fixture, 0644); e != nil {
-		t.Fatal(e)
-	}
-	makePNG := func(c color.RGBA) []byte {
-		img := image.NewRGBA(image.Rect(0, 0, 16, 16))
-		for y := range 16 {
-			for x := range 16 {
-				img.Set(x, y, c)
+func TestPartialCoverRemovalMultiPictureAndQueuedUndo(t *testing.T) {
+	for _, tc := range []struct{ ext, picType string }{
+		{"flac", "Front Cover"},
+		{"m4a", ""},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			if tc.ext != "flac" {
+				if _, err := exec.LookPath("ffmpeg"); err != nil {
+					t.Skip("ffmpeg is not installed")
+				}
 			}
-		}
-		var b bytes.Buffer
-		if err := png.Encode(&b, img); err != nil {
-			t.Fatal(err)
-		}
-		return b.Bytes()
-	}
-	pic1 := makePNG(color.RGBA{R: 200, A: 255})
-	pic2 := makePNG(color.RGBA{B: 200, A: 255})
-	for i, f := range []string{t1, t2} {
-		if e = taglib.WriteTags(f, map[string][]string{"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}}, 0); e != nil {
-			t.Fatal(e)
-		}
-		if e = taglib.WriteImageOptions(f, pic1, 0, picType, "", "image/png"); e != nil {
-			t.Fatal(e)
-		}
-	}
-	// Track 1 has a second front-matching picture that must survive retrying cover removal.
-	if e = taglib.WriteImageOptions(t1, pic2, 1, picType, "", "image/png"); e != nil {
-		t.Fatal(e)
-	}
-	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
-	lib := library.New()
-	m := New()
-	m.SetLibrary(lib.Port())
-	app, e := platform.Open(cfg, dbtest.Discard, lib, m)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = app.Migrate(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	libDone := make(chan error, 1)
-	go func() { libDone <- lib.Run(ctx) }()
-	app.Jobs.Poll = 5 * time.Millisecond
-	jobDone := make(chan error, 1)
-	go func() { jobDone <- app.Jobs.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if e := <-libDone; e != nil {
-			t.Error(e)
-		}
-		if e := <-jobDone; e != nil {
-			t.Error(e)
-		}
-		_ = app.Close()
-	})
-	var album libraryport.Album
-	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		if e != nil || len(page.Albums) != 1 {
-			return false
-		}
-		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
-		return e == nil && len(album.Tracks) == 2
-	})
-	track2Name := "2." + ext
-	var track2ID int64
-	base := make([]BaseTrack, len(album.Tracks))
-	for i, tr := range album.Tracks {
-		base[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
-		if filepath.Base(tr.Path) == track2Name {
-			track2ID = tr.ID
-		}
-	}
-	_, token, e := m.AddConnection(ctx, "Real agent", nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	r := &testRig{m: m, app: app, token: token, handler: app.HTTP()}
-	res := r.call(t, "POST", "/api/agent/v1/runs", nil, true)
-	want(t, res, 201)
-	var boot struct {
-		Run int64 `json:"run_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &boot)
-	r.run = boot.Run
+			pic1 := makePNG(t, 16, color.RGBA{R: 200, A: 255})
+			pic2 := makePNG(t, 16, color.RGBA{B: 200, A: 255})
+			var t1, t2 string
+			r := newRealRig(t, 2, func(music string) {
+				dir := filepath.Join(music, "source", "Album")
+				t1, t2 = filepath.Join(dir, "1."+tc.ext), filepath.Join(dir, "2."+tc.ext)
+				for i, p := range []string{t1, t2} {
+					writeFixtureTrack(t, tc.ext, p, map[string][]string{"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}})
+					if err := taglib.WriteImageOptions(p, pic1, 0, tc.picType, "", "image/png"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := taglib.WriteImageOptions(t1, pic2, 1, tc.picType, "", "image/png"); err != nil {
+					t.Fatal(err)
+				}
+			})
+			track2Name := "2." + tc.ext
+			propID := r.propose("Remove cover", "Remove embedded cover", r.base(), []Op{
+				{ID: "cover", Type: "cover", Action: "remove"},
+				{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: r.trackID(track2Name), Values: []string{"Jazz"}}}, Requires: []string{"cover"}},
+			})
+			path := fmt.Sprintf("/api/inbox/proposals/%d", propID)
+			change1 := r.acceptAndWait(propID, []string{"cover"}, "cover-1")
 
-	res = r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
-		"run_id": r.run, "album_id": album.ID, "title": "Remove cover", "reason": "Remove embedded cover",
-		"base": base,
-		"ops": []Op{
-			{ID: "cover", Type: "cover", Action: "remove"},
-			{ID: "genre", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: track2ID, Values: []string{"Jazz"}}}, Requires: []string{"cover"}},
-		},
-	}, true)
-	want(t, res, 201)
-	var proposal struct {
-		ID int64 `json:"id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	path := fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID)
+			if err := taglib.WriteImageOptions(t2, pic1, 0, tc.picType, "", "image/png"); err != nil {
+				t.Fatal(err)
+			}
+			r.markPartial(change1, track2Name+": locked", "%"+track2Name)
 
-	pv := preview(t, r, proposal.ID, []string{"cover"})
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"cover"}, "digest": pv.Digest, "request_id": "cover-1"}, false)
-	want(t, res, 202)
-	var first struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &first)
-	waitChangeDone(t, ctx, lib, first.Acceptance.Change)
+			if retryPv := preview(t, r.testRig, propID, []string{"cover"}); len(retryPv.Files) != 1 || filepath.Base(retryPv.Files[0].Path) != track2Name {
+				t.Fatalf("cover retry preview = %+v", retryPv.Files)
+			}
+			change2 := r.acceptAndWait(propID, []string{"cover"}, "cover-2")
 
-	// Simulate partial outcome: track 1 already lost pic1 (keeping pic2), while track 2 failed and still has pic1.
-	if e = taglib.WriteImageOptions(t2, pic1, 0, picType, "", "image/png"); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error=? WHERE id=?`, track2Name+": locked", first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path LIKE ?`, first.Acceptance.Change, "%"+track2Name); e != nil {
-		t.Fatal(e)
-	}
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
+			if gotPic1, err := taglib.ReadImageOptions(t1, 0); err != nil || !bytes.Equal(gotPic1, pic2) {
+				t.Fatalf("1.%s remaining picture mismatch: err=%v len=%d", tc.ext, err, len(gotPic1))
+			}
+			if props2, err := taglib.ReadProperties(t2); err != nil || len(props2.Images) != 0 {
+				t.Fatalf("2.%s pictures = %+v %v", tc.ext, props2.Images, err)
+			}
 
-	// Retry preview must plan only track 2 and leave track 1's second picture alone.
-	retryPv := preview(t, r, proposal.ID, []string{"cover"})
-	if len(retryPv.Files) != 1 || filepath.Base(retryPv.Files[0].Path) != track2Name {
-		t.Fatalf("cover retry preview files = %+v, want only %s", retryPv.Files, track2Name)
+			r.markPartial(change2, "simulated", "")
+			res := r.call(t, "GET", path, nil, false)
+			want(t, res, 200)
+			var detail struct {
+				Live struct {
+					Unchanged map[string]bool `json:"op_unchanged"`
+				} `json:"live"`
+			}
+			_ = json.Unmarshal(res.Body.Bytes(), &detail)
+			if !detail.Live.Unchanged["cover"] {
+				t.Fatalf("live.op_unchanged[cover] = false for %s", tc.ext)
+			}
+			depPv := preview(t, r.testRig, propID, []string{"genre"})
+			if _, err := r.app.DB.W.ExecContext(r.ctx, `INSERT INTO library_changes(kind, target, album_id, folder, title, artist, state, request, conflicts, created_at, author) VALUES('undo', ?, ?, 'source/Album', 'Album', 'Artist', 'queued', '{}', '[]', '2026-12-02T00:00:00Z', 'web')`, change2, r.album.ID); err != nil {
+				t.Fatal(err)
+			}
+			want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": depPv.Digest, "request_id": "dep-undoing"}, false), 422)
+		})
 	}
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"cover"}, "digest": retryPv.Digest, "request_id": "cover-2"}, false)
-	want(t, res, 202)
-	var second struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &second)
-	waitChangeDone(t, ctx, lib, second.Acceptance.Change)
-
-	// Verify track 1 kept pic2 and track 2 has no pictures left.
-	gotPic1, e := taglib.ReadImageOptions(t1, 0)
-	if e != nil || !bytes.Equal(gotPic1, pic2) {
-		t.Fatalf("1.%s remaining picture mismatch: err=%v len=%d", ext, e, len(gotPic1))
-	}
-	if props2, e := taglib.ReadProperties(t2); e != nil || len(props2.Images) != 0 {
-		t.Fatalf("2.%s pictures after retry: %+v %v", ext, props2.Images, e)
-	}
-
-	// Even if the retry change were marked partial after track 2 landed, cover still matches
-	// (because track 1's earlier cover deletion is recorded) and unblocks dependent genre.
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='simulated' WHERE id=?`, second.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
-	}
-	res = r.call(t, "GET", path, nil, false)
-	want(t, res, 200)
-	var detail struct {
-		Live struct {
-			Unchanged map[string]bool `json:"op_unchanged"`
-		} `json:"live"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &detail)
-	if !detail.Live.Unchanged["cover"] {
-		t.Fatalf("live.op_unchanged[cover] = false with 1.%s's second picture remaining, want true", ext)
-	}
-	// Dependent genre is allowed now, but a queued undo of second.Acceptance.Change blocks it.
-	depPv := preview(t, r, proposal.ID, []string{"genre"})
-	if _, e = app.DB.W.ExecContext(ctx, `INSERT INTO library_changes(kind, target, album_id, folder, title, artist, state, request, conflicts, created_at, author) VALUES('undo', ?, ?, 'source/Album', 'Album', 'Artist', 'queued', '{}', '[]', '2026-12-02T00:00:00Z', 'web')`, second.Acceptance.Change, album.ID); e != nil {
-		t.Fatal(e)
-	}
-	want(t, r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"genre"}, "digest": depPv.Digest, "request_id": "dep-undoing"}, false), 422)
 }
 
 func TestDetailEvaluatesRetryMatchesWhenProposalRegrouped(t *testing.T) {
-	music := t.TempDir()
-	dir := filepath.Join(music, "source", "Album")
-	if e := os.MkdirAll(dir, 0755); e != nil {
-		t.Fatal(e)
-	}
-	fixture, e := os.ReadFile(filepath.Join("..", "library", "tagio", "testdata", "track.flac"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	t1 := filepath.Join(dir, "1.flac")
-	t2 := filepath.Join(dir, "2.flac")
-	if e = os.WriteFile(t1, fixture, 0644); e != nil {
-		t.Fatal(e)
-	}
-	if e = os.WriteFile(t2, fixture, 0644); e != nil {
-		t.Fatal(e)
-	}
-	for i, f := range []string{t1, t2} {
-		if e = taglib.WriteTags(f, map[string][]string{"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}}, 0); e != nil {
-			t.Fatal(e)
+	var t1, t2 string
+	r := newRealRig(t, 2, func(music string) {
+		dir := filepath.Join(music, "source", "Album")
+		t1, t2 = filepath.Join(dir, "1.flac"), filepath.Join(dir, "2.flac")
+		for i, p := range []string{t1, t2} {
+			writeFixtureTrack(t, "flac", p, map[string][]string{"TITLE": {fmt.Sprintf("Track %d", i+1)}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"}, "GENRE": {"Rock"}})
 		}
-	}
-	cfg := &config.Config{DataDir: t.TempDir(), MusicDir: music, AuthProvider: "none", AgentEnabled: true, TZ: time.UTC}
-	lib := library.New()
-	m := New()
-	m.SetLibrary(lib.Port())
-	app, e := platform.Open(cfg, dbtest.Discard, lib, m)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = app.Migrate(context.Background()); e != nil {
-		t.Fatal(e)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	libDone := make(chan error, 1)
-	go func() { libDone <- lib.Run(ctx) }()
-	app.Jobs.Poll = 5 * time.Millisecond
-	jobDone := make(chan error, 1)
-	go func() { jobDone <- app.Jobs.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if e := <-libDone; e != nil {
-			t.Error(e)
-		}
-		if e := <-jobDone; e != nil {
-			t.Error(e)
-		}
-		_ = app.Close()
 	})
-	var album libraryport.Album
-	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		if e != nil || len(page.Albums) != 1 {
-			return false
-		}
-		album, e = lib.Port().Album(ctx, page.Albums[0].ID)
-		return e == nil && len(album.Tracks) == 2
+	propID := r.propose("Split retry", "Test regrouped detail", r.base(), []Op{
+		{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: r.trackID("1.flac"), Values: []string{"Jazz"}}}},
+		{ID: "b", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: r.trackID("2.flac"), Values: []string{"Blues"}}}},
 	})
-	var track1ID, track2ID int64
-	base := make([]BaseTrack, len(album.Tracks))
-	for i, tr := range album.Tracks {
-		base[i] = BaseTrack{TrackID: tr.ID, Revision: tr.Revision}
-		if filepath.Base(tr.Path) == "1.flac" {
-			track1ID = tr.ID
-		} else {
-			track2ID = tr.ID
-		}
-	}
-	_, token, e := m.AddConnection(ctx, "Real agent", nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	r := &testRig{m: m, app: app, token: token, handler: app.HTTP()}
-	res := r.call(t, "POST", "/api/agent/v1/runs", nil, true)
-	want(t, res, 201)
-	var boot struct {
-		Run int64 `json:"run_id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &boot)
-	r.run = boot.Run
+	path := fmt.Sprintf("/api/inbox/proposals/%d", propID)
+	change1 := r.acceptAndWait(propID, []string{"a", "b"}, "split-1")
 
-	res = r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
-		"run_id": r.run, "album_id": album.ID, "title": "Split retry", "reason": "Test regrouped detail",
-		"base": base,
-		"ops": []Op{
-			{ID: "a", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: track1ID, Values: []string{"Jazz"}}}},
-			{ID: "b", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: track2ID, Values: []string{"Blues"}}}},
-		},
-	}, true)
-	want(t, res, 201)
-	var proposal struct {
-		ID int64 `json:"id"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &proposal)
-	path := fmt.Sprintf("/api/inbox/proposals/%d", proposal.ID)
-
-	pv := preview(t, r, proposal.ID, []string{"a", "b"})
-	res = r.call(t, "POST", path+"/accept", map[string]any{"revision": 1, "ops": []string{"a", "b"}, "digest": pv.Digest, "request_id": "split-1"}, false)
-	want(t, res, 202)
-	var first struct {
-		Acceptance struct {
-			Change int64 `json:"change_id"`
-		} `json:"acceptance"`
-	}
-	_ = json.Unmarshal(res.Body.Bytes(), &first)
-	until(t, func() bool {
-		st, e := lib.Port().Changes(ctx, []int64{first.Acceptance.Change})
-		return e == nil && st[first.Acceptance.Change].State == "done"
-	})
-
-	// Roll back track 2, split track 1 onto a different album, and re-index so proposal current_id == 0.
-	if e = taglib.WriteTags(t1, map[string][]string{"ALBUM": {"Album Split"}}, 0); e != nil {
-		t.Fatal(e)
-	}
-	if e = taglib.WriteTags(t2, map[string][]string{"GENRE": {"Rock"}}, 0); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_changes SET state='partial', error='2.flac: locked' WHERE id=?`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = app.DB.W.ExecContext(ctx, `UPDATE library_change_files SET written=0 WHERE change_id=? AND path LIKE '%2.flac'`, first.Acceptance.Change); e != nil {
-		t.Fatal(e)
-	}
+	_ = taglib.WriteTags(t1, map[string][]string{"ALBUM": {"Album Split"}}, 0)
+	_ = taglib.WriteTags(t2, map[string][]string{"GENRE": {"Rock"}}, 0)
+	r.markPartial(change1, "2.flac: locked", "%2.flac")
 	want(t, r.call(t, "POST", "/api/library/index", nil, false), 202)
 	until(t, func() bool {
-		page, e := lib.Port().Albums(ctx, libraryport.AlbumQuery{})
-		return e == nil && len(page.Albums) == 2
+		page, err := r.lib.Port().Albums(r.ctx, libraryport.AlbumQuery{})
+		return err == nil && len(page.Albums) == 2
 	})
-	if e = m.reconcile(ctx); e != nil {
-		t.Fatal(e)
+	if err := r.m.reconcile(r.ctx); err != nil {
+		t.Fatal(err)
 	}
 
-	res = r.call(t, "GET", path, nil, false)
+	res := r.call(t, "GET", path, nil, false)
 	want(t, res, 200)
 	var detail struct {
 		Album struct {
@@ -1133,14 +550,9 @@ func TestDetailEvaluatesRetryMatchesWhenProposalRegrouped(t *testing.T) {
 		} `json:"live"`
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &detail)
-	if detail.Album.CurrentID != 0 {
-		t.Fatalf("album.current_id = %d, want 0 after split", detail.Album.CurrentID)
-	}
-	if detail.Live.Refusal == nil || detail.Live.Refusal.Reason != "regrouped" {
-		t.Fatalf("live.refusal = %+v, want regrouped", detail.Live.Refusal)
-	}
-	if !detail.Live.Unchanged["a"] || detail.Live.Unchanged["b"] {
-		t.Fatalf("live.op_unchanged = %+v, want a=true b=false", detail.Live.Unchanged)
+	if detail.Album.CurrentID != 0 || detail.Live.Refusal == nil || detail.Live.Refusal.Reason != "regrouped" ||
+		!detail.Live.Unchanged["a"] || detail.Live.Unchanged["b"] {
+		t.Fatalf("detail = %+v", detail)
 	}
 	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"a"}}, false), 422)
 }

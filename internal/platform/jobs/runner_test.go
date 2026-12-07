@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,7 +139,7 @@ func TestCancelRunningJobStopsAtStepBoundary(t *testing.T) {
 	if second.Load() != 0 || onCancelled.Load() != 1 || by != "admin" {
 		t.Fatalf("second=%d onCancelled=%d by=%q", second.Load(), onCancelled.Load(), by)
 	}
-	if !contains(logs(t, h, e.ID), "Cancelled by admin") {
+	if !slices.Contains(logs(t, h, e.ID), "Cancelled by admin") {
 		t.Fatalf("log: %q", logs(t, h, e.ID))
 	}
 }
@@ -200,7 +202,7 @@ func TestRestartInterruptsAndResumes(t *testing.T) {
 		t.Fatalf("prepare ran %d times, push %d", first.Load(), second.Load())
 	}
 	lines := logs(t, h, e.ID)
-	if !contains(lines, "Interrupted by restart") || !contains(lines, "pushed") {
+	if !slices.Contains(lines, "Interrupted by restart") || !slices.Contains(lines, "pushed") {
 		t.Fatalf("log: %q", lines)
 	}
 	if j, _ := h.Sys.Job(bg, e.ID); j.Attempt != 1 {
@@ -462,7 +464,7 @@ func TestShutdownInterruptsRunningJobs(t *testing.T) {
 	if st := h.State(e.ID); st != jobs.Interrupted {
 		t.Fatalf("state %s", st)
 	}
-	if !contains(logs(t, h, e.ID), "Interrupted by restart") {
+	if !slices.Contains(logs(t, h, e.ID), "Interrupted by restart") {
 		t.Fatal(logs(t, h, e.ID))
 	}
 }
@@ -506,7 +508,7 @@ func TestStuckRunnerIsReaped(t *testing.T) {
 	if err := h.Sys.Reap(bg); err != nil {
 		t.Fatal(err)
 	}
-	if !contains(logs(t, h, e.ID), "Interrupted: the runner stopped responding") {
+	if !slices.Contains(logs(t, h, e.ID), "Interrupted: the runner stopped responding") {
 		t.Fatal(logs(t, h, e.ID))
 	}
 	// The job is claimed again with a fresh lease; the stuck runner is ignored.
@@ -598,7 +600,7 @@ func TestRetryWithPatchesPayload(t *testing.T) {
 			if err := r.Payload(&p); err != nil {
 				return err
 			}
-			seen.Store(r.Info().ID, p.A+"|"+boolString(p.B))
+			seen.Store(r.Info().ID, p.A+"|"+strconv.FormatBool(p.B))
 			if fail.Load() {
 				return errors.New("no")
 			}
@@ -642,15 +644,6 @@ func TestRetryWithPatchesPayload(t *testing.T) {
 	}
 }
 
-func boolString(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
-}
-
-// With a poll that never fires, only kicks start jobs: an enqueue must wake
-// the pool of every queue, and a finished job the one waiting for its key.
 func TestKickWakesEveryPoolAndKeyWaiters(t *testing.T) {
 	h := newH(t)
 	h.Sys.Poll = time.Hour

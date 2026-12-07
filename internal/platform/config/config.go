@@ -1,6 +1,6 @@
 // Package config reads shelf's SHELF_* variables, listed in
-// docs/architecture.md#configuration. Load reports every problem at once, so
-// a broken deployment takes one round to fix, and nothing here prints a value.
+// docs/architecture.md#configuration. Load reports every problem at once and
+// never logs a value.
 package config
 
 import (
@@ -16,54 +16,48 @@ import (
 	"time"
 )
 
-// IP header modes accepted by SHELF_IP_HEADER.
 const (
 	IPHeaderXFF    = "x-forwarded-for"
 	IPHeaderRealIP = "x-real-ip"
 	IPHeaderNone   = "none"
+	redacted       = "[redacted]"
 )
 
-// Config is the parsed environment. It prints as a placeholder with any
-// verb, because the proxy URL may carry a password and the tokens are
-// secrets.
+// Secret is a token or password from the environment that never leaks to logs,
+// fmt, JSON, or text marshaling; Reveal returns the raw value.
+type Secret string
+
+func (s Secret) Reveal() string               { return string(s) }
+func (s Secret) String() string               { return redacted }
+func (s Secret) Format(f fmt.State, _ rune)   { _, _ = f.Write([]byte(redacted)) }
+func (s Secret) LogValue() slog.Value         { return slog.StringValue(redacted) }
+func (s Secret) MarshalJSON() ([]byte, error) { return []byte(`"` + redacted + `"`), nil }
+func (s Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
+
+// Config is the parsed environment. It prints as a placeholder because Proxy
+// may carry credentials.
 type Config struct {
-	AuthProvider string
-	// AuthSetupUI lets the web UI create the first account while none
-	// exists. False leaves only shelf manage users add.
-	AuthSetupUI bool
-	DataDir     string
-	MusicDir    string
-	HTTPAddr    string
-	// IPHeader names where the client's address comes from behind a proxy:
-	// IPHeaderXFF, IPHeaderRealIP, or IPHeaderNone (the TCP peer).
-	IPHeader string
-	// PublicURL is nil when unset.
-	PublicURL *url.URL
-	TZ        *time.Location
-	// Proxy is nil when unset. It may hold credentials.
-	Proxy *url.URL
-
-	Qobuz     Qobuz
-	Apple     Apple
-	Navidrome Navidrome
-	Telegram  Telegram
-	// AcoustIDKey lets the library identify an album by its audio. Empty
-	// leaves AcoustID out of the suggestions.
-	AcoustIDKey Secret
-	// AgentEnabled turns on the library agent's API, the review inbox and
-	// the agents runner.
-	AgentEnabled bool
-	// AgentLimits holds the rate, pending, and daily limits for the agents module.
-	AgentLimits AgentLimits
-	// DownloadsEnabled turns on downloads, catalog search, sources and the
-	// Telegram bot.
+	AuthProvider     string
+	AuthSetupUI      bool
+	DataDir          string
+	MusicDir         string
+	HTTPAddr         string
+	IPHeader         string
+	PublicURL        *url.URL
+	TZ               *time.Location
+	Proxy            *url.URL
+	Qobuz            Qobuz
+	Apple            Apple
+	Navidrome        Navidrome
+	Telegram         Telegram
+	AcoustIDKey      Secret
+	AgentEnabled     bool
+	AgentLimits      AgentLimits
 	DownloadsEnabled bool
-
-	DevFakeSource bool
-	LogLevel      slog.Level
+	DevFakeSource    bool
+	LogLevel         slog.Level
 }
 
-// Qobuz configures the Qobuz source.
 type Qobuz struct {
 	Token    Secret
 	Dir      string
@@ -74,10 +68,8 @@ type Qobuz struct {
 	UseProxy bool
 }
 
-// Enabled reports whether a token was given.
 func (q Qobuz) Enabled() bool { return q.Token != "" }
 
-// Apple configures the Apple Music source and its wrapper.
 type Apple struct {
 	AMDLConfig        string
 	AMDLTimeout       time.Duration
@@ -87,33 +79,25 @@ type Apple struct {
 	WrapperToken      Secret
 }
 
-// Enabled reports whether an amdl config was given.
 func (a Apple) Enabled() bool { return a.AMDLConfig != "" }
 
-// Navidrome configures library scans.
 type Navidrome struct {
-	// URL is nil when scans are off.
 	URL       *url.URL
 	User      string
 	Password  Secret
 	ScanDelay time.Duration
 }
 
-// Enabled reports whether a URL was given.
 func (n Navidrome) Enabled() bool { return n.URL != nil }
 
-// Telegram configures the bot.
 type Telegram struct {
 	Token    Secret
 	Users    []int64
 	UseProxy bool
 }
 
-// Enabled reports whether a token was given.
 func (t Telegram) Enabled() bool { return t.Token != "" }
 
-// AgentLimits holds the rate, pending, and daily limits enforced by the agents
-// module.
 type AgentLimits struct {
 	DailyProposals int64
 	DailyLookups   int64
@@ -121,86 +105,61 @@ type AgentLimits struct {
 	RateLimit      int
 }
 
-// DefaultAgentLimits returns the default limits for the agents module.
 func DefaultAgentLimits() AgentLimits {
-	return AgentLimits{
-		DailyProposals: 200,
-		DailyLookups:   300,
-		MaxPending:     200,
-		RateLimit:      10,
-	}
+	return AgentLimits{DailyProposals: 200, DailyLookups: 300, MaxPending: 200, RateLimit: 10}
 }
 
-// WithDefaults replaces any non-positive field with its default.
 func (l AgentLimits) WithDefaults() AgentLimits {
 	d := DefaultAgentLimits()
 	return AgentLimits{
-		DailyProposals: orDefault(l.DailyProposals, d.DailyProposals),
-		DailyLookups:   orDefault(l.DailyLookups, d.DailyLookups),
-		MaxPending:     orDefault(l.MaxPending, d.MaxPending),
-		RateLimit:      orDefault(l.RateLimit, d.RateLimit),
+		DailyProposals: orPos(l.DailyProposals, d.DailyProposals),
+		DailyLookups:   orPos(l.DailyLookups, d.DailyLookups),
+		MaxPending:     orPos(l.MaxPending, d.MaxPending),
+		RateLimit:      orPos(l.RateLimit, d.RateLimit),
 	}
 }
 
-func orDefault[T ~int | ~int64](v, def T) T {
+func orPos[T ~int | ~int64](v, def T) T {
 	if v > 0 {
 		return v
 	}
 	return def
 }
 
-// DatabasePath is the SQLite file inside the data directory.
-func (c *Config) DatabasePath() string { return filepath.Join(c.DataDir, "shelf.db") }
-
-// Format keeps every value out of fmt output, whatever the verb.
+func (c *Config) DatabasePath() string      { return filepath.Join(c.DataDir, "shelf.db") }
 func (c Config) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("config.Config{redacted}")) }
+func (c Config) LogValue() slog.Value       { return slog.StringValue("redacted") }
 
-// LogValue keeps every value out of slog output.
-func (c Config) LogValue() slog.Value { return slog.StringValue("redacted") }
-
-// LoadFromEnv reads the process environment.
 func LoadFromEnv() (*Config, error) { return Load(os.LookupEnv) }
 
-// Load parses the variables that lookup returns. An unset variable takes its
-// default. A variable set to an empty value is empty. That is how
-// SHELF_AMDL_CONFIG and SHELF_NAVIDROME_URL turn a part off despite their
-// defaults, and it is an error for a variable that needs a value. While
-// SHELF_DOWNLOADS_ENABLED is false, Load ignores proxy, Qobuz, Apple Music,
-// Telegram, and fake-source settings, but still reads valid SHELF_QOBUZ_DIR
-// and SHELF_APPLE_DIR values for library folder attribution. While
-// SHELF_AGENT_ENABLED is false, Load ignores agent limit variables.
+// Load parses SHELF_* variables. Unset uses the default; explicit empty clears
+// optional settings or fails required ones. Disabled feature flags ignore their
+// own settings, except valid SHELF_QOBUZ_DIR and SHELF_APPLE_DIR for library
+// folder attribution.
 func Load(lookup func(string) (string, bool)) (*Config, error) {
 	p := &parser{lookup: lookup}
-	downloadsOn := p.strictBoolean("SHELF_DOWNLOADS_ENABLED", false)
-	agentOn := p.strictBoolean("SHELF_AGENT_ENABLED", false)
-	agentLimits := DefaultAgentLimits()
+	downloadsOn := p.strictBool("SHELF_DOWNLOADS_ENABLED", false)
+	agentOn := p.strictBool("SHELF_AGENT_ENABLED", false)
+	limits := DefaultAgentLimits()
 	if agentOn {
-		agentLimits = AgentLimits{
-			DailyProposals: p.positive64("SHELF_AGENT_DAILY_PROPOSALS", agentLimits.DailyProposals),
-			DailyLookups:   p.positive64("SHELF_AGENT_DAILY_LOOKUPS", agentLimits.DailyLookups),
-			MaxPending:     p.positive64("SHELF_AGENT_MAX_PENDING", agentLimits.MaxPending),
-			RateLimit:      p.positive("SHELF_AGENT_RATE_LIMIT", agentLimits.RateLimit),
+		limits = AgentLimits{
+			DailyProposals: positive(p, "SHELF_AGENT_DAILY_PROPOSALS", limits.DailyProposals),
+			DailyLookups:   positive(p, "SHELF_AGENT_DAILY_LOOKUPS", limits.DailyLookups),
+			MaxPending:     positive(p, "SHELF_AGENT_MAX_PENDING", limits.MaxPending),
+			RateLimit:      positive(p, "SHELF_AGENT_RATE_LIMIT", limits.RateLimit),
 		}
 	}
 	c := &Config{
 		AuthProvider: p.required("SHELF_AUTH_PROVIDER", "none"),
-		AuthSetupUI:  p.strictBoolean("SHELF_AUTH_SETUP_UI", true),
+		AuthSetupUI:  p.strictBool("SHELF_AUTH_SETUP_UI", true),
 		DataDir:      p.required("SHELF_DATA_DIR", "/data"),
 		MusicDir:     p.required("SHELF_MUSIC_DIR", "/music"),
 		HTTPAddr:     p.required("SHELF_HTTP_ADDR", ":8080"),
 		IPHeader:     p.ipHeader("SHELF_IP_HEADER", IPHeaderXFF),
 		PublicURL:    p.url("SHELF_PUBLIC_URL", "", false, "http", "https"),
 		TZ:           p.timeZone("SHELF_TIMEZONE", "UTC"),
-		Qobuz: Qobuz{
-			Dir:      p.optionalFolder("SHELF_QOBUZ_DIR", "qobuz"),
-			Quality:  27,
-			Fallback: true,
-			Workers:  3,
-		},
-		Apple: Apple{
-			AMDLTimeout: 2 * time.Hour,
-			Dir:         p.optionalFolder("SHELF_APPLE_DIR", "apple-music"),
-		},
+		Qobuz:        Qobuz{Dir: p.optFolder("SHELF_QOBUZ_DIR", "qobuz"), Quality: 27, Fallback: true, Workers: 3},
+		Apple:        Apple{AMDLTimeout: 2 * time.Hour, Dir: p.optFolder("SHELF_APPLE_DIR", "apple-music")},
 		Navidrome: Navidrome{
 			URL:       p.url("SHELF_NAVIDROME_URL", "http://navidrome:4533", false, "http", "https"),
 			User:      p.str("SHELF_NAVIDROME_USER", ""),
@@ -209,7 +168,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		},
 		AcoustIDKey:      Secret(p.str("SHELF_ACOUSTID_KEY", "")),
 		AgentEnabled:     agentOn,
-		AgentLimits:      agentLimits,
+		AgentLimits:      limits,
 		DownloadsEnabled: downloadsOn,
 		LogLevel:         p.level("SHELF_LOG_LEVEL", "info"),
 	}
@@ -220,7 +179,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 			Dir:      p.folder("SHELF_QOBUZ_DIR", "qobuz"),
 			Quality:  p.oneOf("SHELF_QOBUZ_QUALITY", 27, 5, 6, 7, 27),
 			Fallback: p.boolean("SHELF_QOBUZ_FALLBACK", true),
-			Workers:  p.positive("SHELF_QOBUZ_WORKERS", 3),
+			Workers:  positive(p, "SHELF_QOBUZ_WORKERS", 3),
 			Delay:    p.duration("SHELF_QOBUZ_DELAY", 0, false),
 			UseProxy: p.boolean("SHELF_QOBUZ_USE_PROXY", false),
 		}
@@ -228,8 +187,8 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 			AMDLConfig:        p.str("SHELF_AMDL_CONFIG", "/config/amdl.yaml"),
 			AMDLTimeout:       p.duration("SHELF_AMDL_TIMEOUT", 2*time.Hour, true),
 			Dir:               p.folder("SHELF_APPLE_DIR", "apple-music"),
-			WrapperURL:        p.requiredURL("SHELF_WRAPPER_URL", "http://shelf-wrapper:12340"),
-			WrapperControlURL: p.requiredURL("SHELF_WRAPPER_CONTROL_URL", "http://shelf-wrapper:12341"),
+			WrapperURL:        p.reqURL("SHELF_WRAPPER_URL", "http://shelf-wrapper:12340"),
+			WrapperControlURL: p.reqURL("SHELF_WRAPPER_CONTROL_URL", "http://shelf-wrapper:12341"),
 			WrapperToken:      Secret(p.str("SHELF_WRAPPER_TOKEN", "")),
 		}
 		c.Telegram = Telegram{
@@ -259,7 +218,6 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 	return c, nil
 }
 
-// Warnings lists settings that are valid but leave a part unable to work.
 func (c *Config) Warnings() []string {
 	var w []string
 	if c.DownloadsEnabled && c.Telegram.Enabled() && len(c.Telegram.Users) == 0 {
@@ -282,11 +240,10 @@ type parser struct {
 func (p *parser) fail(format string, a ...any) { p.errs = append(p.errs, fmt.Errorf(format, a...)) }
 
 func (p *parser) str(name, def string) string {
-	v, ok := p.lookup(name)
-	if !ok {
-		return def
+	if v, ok := p.lookup(name); ok {
+		return strings.TrimSpace(v)
 	}
-	return strings.TrimSpace(v)
+	return def
 }
 
 func (p *parser) required(name, def string) string {
@@ -306,36 +263,27 @@ func (p *parser) boolean(name string, def bool) bool {
 	return b
 }
 
-// strictBoolean takes only true or false, for a switch whose typo must not
-// pass as one of strconv's other spellings.
-func (p *parser) strictBoolean(name string, def bool) bool {
-	v := p.str(name, strconv.FormatBool(def))
-	switch v {
+// strictBool accepts only "true" or "false" so feature-switch typos fail fast.
+func (p *parser) strictBool(name string, def bool) bool {
+	switch v := p.str(name, strconv.FormatBool(def)); v {
 	case "true":
 		return true
 	case "false":
 		return false
+	default:
+		p.fail("%s: %q is not true or false", name, v)
+		return def
 	}
-	p.fail("%s: %q is not true or false", name, v)
-	return def
 }
 
-func (p *parser) positive(name string, def int) int {
-	v := p.str(name, strconv.Itoa(def))
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 1 {
-		p.fail("%s: %q is not a whole number of 1 or more", name, v)
-	}
-	return n
-}
-
-func (p *parser) positive64(name string, def int64) int64 {
-	v := p.str(name, strconv.FormatInt(def, 10))
+func positive[T ~int | ~int64](p *parser, name string, def T) T {
+	v := p.str(name, strconv.FormatInt(int64(def), 10))
 	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n < 1 {
+	if err != nil || n < 1 || int64(T(n)) != n {
 		p.fail("%s: %q is not a whole number of 1 or more", name, v)
+		return 0
 	}
-	return n
+	return T(n)
 }
 
 func (p *parser) oneOf(name string, def int, allowed ...int) int {
@@ -347,15 +295,13 @@ func (p *parser) oneOf(name string, def int, allowed ...int) int {
 	return n
 }
 
-// duration needs a value above zero when positive is set, and zero or more
-// otherwise.
-func (p *parser) duration(name string, def time.Duration, positive bool) time.Duration {
+func (p *parser) duration(name string, def time.Duration, pos bool) time.Duration {
 	v := p.str(name, def.String())
 	d, err := time.ParseDuration(v)
 	switch {
 	case err != nil:
 		p.fail("%s: %q is not a duration such as 30s or 2h", name, v)
-	case positive && d <= 0:
+	case pos && d <= 0:
 		p.fail("%s: %q must be above zero", name, v)
 	case d < 0:
 		p.fail("%s: %q must not be negative", name, v)
@@ -363,26 +309,25 @@ func (p *parser) duration(name string, def time.Duration, positive bool) time.Du
 	return d
 }
 
-// url returns nil for an empty value. It never echoes a secret value in an
-// error, since a proxy URL may hold a password.
+// url returns nil for empty and never echoes a secret value (such as Proxy).
 func (p *parser) url(name, def string, secret bool, schemes ...string) *url.URL {
 	v := p.str(name, def)
 	if v == "" {
 		return nil
 	}
-	shown := strconv.Quote(v)
-	if secret {
-		shown = "the value"
-	}
 	u, err := url.Parse(v)
 	if err != nil || !slices.Contains(schemes, u.Scheme) || u.Host == "" {
+		shown := strconv.Quote(v)
+		if secret {
+			shown = "the value"
+		}
 		p.fail("%s: %s is not a URL starting with %s://", name, shown, strings.Join(schemes, ":// or "))
 		return nil
 	}
 	return u
 }
 
-func (p *parser) requiredURL(name, def string) *url.URL {
+func (p *parser) reqURL(name, def string) *url.URL {
 	if p.str(name, def) == "" {
 		p.fail("%s is empty", name)
 		return nil
@@ -390,7 +335,6 @@ func (p *parser) requiredURL(name, def string) *url.URL {
 	return p.url(name, def, false, "http", "https")
 }
 
-// folder is a path under the music root, which it must not leave.
 func (p *parser) folder(name, def string) string {
 	v := p.required(name, def)
 	if v != "" && !filepath.IsLocal(v) {
@@ -399,14 +343,11 @@ func (p *parser) folder(name, def string) string {
 	return filepath.Clean(v)
 }
 
-// optionalFolder reads a local folder path for provenance matching while
-// downloads are off, falling back to def on empty or invalid values.
-func (p *parser) optionalFolder(name, def string) string {
-	v := p.str(name, def)
-	if v == "" || !filepath.IsLocal(v) {
-		return def
+func (p *parser) optFolder(name, def string) string {
+	if v := p.str(name, def); v != "" && filepath.IsLocal(v) {
+		return filepath.Clean(v)
 	}
-	return filepath.Clean(v)
+	return def
 }
 
 func (p *parser) timeZone(name, def string) *time.Location {
@@ -424,28 +365,26 @@ func (p *parser) timeZone(name, def string) *time.Location {
 func (p *parser) userIDs(name string) []int64 {
 	var ids []int64
 	for item := range strings.SplitSeq(p.str(name, ""), ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
+		if item = strings.TrimSpace(item); item == "" {
 			continue
 		}
-		id, err := strconv.ParseInt(item, 10, 64)
-		if err != nil || id <= 0 {
+		if id, err := strconv.ParseInt(item, 10, 64); err != nil || id <= 0 {
 			p.fail("%s: %q is not a Telegram user ID", name, item)
-			continue
+		} else {
+			ids = append(ids, id)
 		}
-		ids = append(ids, id)
 	}
 	return ids
 }
 
 func (p *parser) ipHeader(name, def string) string {
-	v := strings.ToLower(p.str(name, def))
-	switch v {
+	switch v := strings.ToLower(p.str(name, def)); v {
 	case IPHeaderXFF, IPHeaderRealIP, IPHeaderNone:
 		return v
+	default:
+		p.fail("%s: %q is not one of %s, %s, %s", name, v, IPHeaderXFF, IPHeaderRealIP, IPHeaderNone)
+		return def
 	}
-	p.fail("%s: %q is not one of %s, %s, %s", name, v, IPHeaderXFF, IPHeaderRealIP, IPHeaderNone)
-	return def
 }
 
 func (p *parser) level(name, def string) slog.Level {
@@ -459,7 +398,8 @@ func (p *parser) level(name, def string) slog.Level {
 		return slog.LevelWarn
 	case "error":
 		return slog.LevelError
+	default:
+		p.fail("%s: %q is not one of debug, info, warn, error", name, v)
+		return slog.LevelInfo
 	}
-	p.fail("%s: %q is not one of debug, info, warn, error", name, v)
-	return slog.LevelInfo
 }

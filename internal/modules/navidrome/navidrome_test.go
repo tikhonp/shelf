@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -517,4 +518,100 @@ func TestScanRequestNamesWhoAsked(t *testing.T) {
 	if list := r.scanJobs(); len(list) != 1 || list[0].CreatedBy != "library" {
 		t.Fatalf("scan jobs %+v", list)
 	}
+}
+
+func TestConfigAndRemoveMissing(t *testing.T) {
+	startNative := func(t *testing.T, admin bool, purge string, missing []map[string]string) (*url.URL, *string, *[]string) {
+		t.Helper()
+		var mu sync.Mutex
+		var asked string
+		var deleted []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			if r.URL.Path != "/auth/login" && r.Header.Get("X-ND-Authorization") != "Bearer tok" {
+				http.Error(w, "no", http.StatusUnauthorized)
+				return
+			}
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/auth/login":
+				var b map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				if b["username"] != user || b["password"] != password {
+					http.Error(w, `{"error":"Invalid username or password"}`, http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok", "isAdmin": admin})
+			case r.URL.Path == "/api/config/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "config", "configFile": "/etc/navidrome/navidrome.toml",
+					"config": map[string]any{
+						"Tags":             map[string]any{"genre": map[string]any{"Split": []string{";"}}, "mood": map[string]any{"Ignore": true}},
+						"Scanner":          map[string]any{"ArtistJoiner": " / ", "ArtistSplitExceptions": []string{"AC/DC"}, "GenreSeparators": "", "PurgeMissing": purge},
+						"PID":              map[string]any{"Album": "musicbrainz_albumid|albumartistid,album", "Track": "x"},
+						"CoverArtPriority": "embedded, cover.*",
+						"Spotify":          map[string]any{"Secret": "must not be kept"},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/missing":
+				asked = r.URL.Query().Get("path")
+				_ = json.NewEncoder(w).Encode(missing)
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/missing/":
+				ids := r.URL.Query()["id"]
+				deleted = append(deleted, ids...)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ids": ids})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		u, _ := url.Parse(srv.URL)
+		return u, &asked, &deleted
+	}
+
+	t.Run("config reads tag settings and refuses bad auth", func(t *testing.T) {
+		u, _, _ := startNative(t, true, "", nil)
+		got, err := NewClient(u, user, password, http.DefaultClient).Config(bg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Tags["genre"].Split, []string{";"}) || !got.Tags["mood"].Ignore ||
+			got.ArtistJoiner != " / " || !slices.Equal(got.ArtistSplitExceptions, []string{"AC/DC"}) ||
+			got.AlbumPID != "musicbrainz_albumid|albumartistid,album" || got.CoverArtPriority != "embedded, cover.*" {
+			t.Errorf("got %+v", got)
+		}
+		u2, _, _ := startNative(t, false, "", nil)
+		if _, err := NewClient(u2, user, password, http.DefaultClient).Config(bg); err == nil || !strings.Contains(err.Error(), "not an admin") {
+			t.Errorf("non-admin: %v", err)
+		}
+		if _, err := NewClient(u, user, "wrong-pass", http.DefaultClient).Config(bg); err == nil || strings.Contains(err.Error(), "wrong-pass") {
+			t.Errorf("wrong password: %v", err)
+		}
+		if _, err := New().Config(bg); err != ErrOff {
+			t.Errorf("without Navidrome: %v", err)
+		}
+	})
+
+	t.Run("remove missing", func(t *testing.T) {
+		u, asked, deleted := startNative(t, true, "", []map[string]string{
+			{"id": "a", "path": "qobuz/Album 50%/01.flac"},
+			{"id": "b", "path": "qobuz/Album 50%/CD 2/01.flac"},
+			{"id": "c", "path": "qobuz/Album 50% Off/01.flac"},
+		})
+		got, err := NewClient(u, user, password, http.DefaultClient).RemoveMissing(bg, "qobuz/Album 50%")
+		if err != nil || got.Removed != 2 || got.Purges || *asked != "qobuz/Album 50%/" || !slices.Equal(*deleted, []string{"a", "b"}) {
+			t.Errorf("got %+v err=%v asked=%q deleted=%v", got, err, *asked, *deleted)
+		}
+		u2, _, _ := startNative(t, true, "", nil)
+		if got, err := NewClient(u2, user, password, http.DefaultClient).RemoveMissing(bg, "qobuz/Gone"); err != nil || got.Removed != 0 {
+			t.Errorf("nothing missing: %+v, %v", got, err)
+		}
+		u3, _, del3 := startNative(t, true, "always", []map[string]string{{"id": "a", "path": "qobuz/Gone/01.flac"}})
+		if got, err := NewClient(u3, user, password, http.DefaultClient).RemoveMissing(bg, "qobuz/Gone"); err != nil || !got.Purges || len(*del3) > 0 {
+			t.Errorf("auto-purge: %+v, %v, deleted=%v", got, err, *del3)
+		}
+		if _, err := New().RemoveMissing(bg, "qobuz/Gone"); err != ErrOff {
+			t.Errorf("without Navidrome: %v", err)
+		}
+	})
 }

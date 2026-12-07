@@ -1,10 +1,9 @@
-// Package musicbrainz reads releases from MusicBrainz and their covers from
-// the Cover Art Archive, for the editor's suggestions. Every MusicBrainz
-// call waits for the shared limiter, and answers go through a cache, so an
-// album opened again costs no request.
+// Package musicbrainz reads releases from MusicBrainz and covers from the Cover
+// Art Archive through a shared rate limiter and cache.
 package musicbrainz
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,66 +15,128 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Where the services live.
 const (
 	DefaultBase      = "https://musicbrainz.org/ws/2"
 	DefaultCoverBase = "https://coverartarchive.org"
-	// VariousArtists is MusicBrainz's ID of Various Artists.
-	VariousArtists = "89ad4ac3-39f7-470e-963a-56509c546377"
-)
+	VariousArtists   = "89ad4ac3-39f7-470e-963a-56509c546377"
 
-const (
 	callTimeout   = 20 * time.Second
 	maxAnswer     = 16 << 20
 	maxRetryAfter = 6 * time.Second
 	maxJitter     = 500 * time.Millisecond
+
+	releaseInc   = "artist-credits+labels+recordings+release-groups+isrcs+genres"
+	classicalInc = releaseInc + "+recording-level-rels+work-rels+work-level-rels+artist-rels"
 )
 
-// ErrNotFound is an ID or a search the service has nothing for.
-var ErrNotFound = errors.New("musicbrainz: not found")
+var (
+	ErrNotFound = errors.New("musicbrainz: not found")
+	ErrBusy     = errors.New("musicbrainz: busy")
 
-// ErrBusy is a 503, which MusicBrainz sends when it turns requests away.
-var ErrBusy = errors.New("musicbrainz: busy")
+	uuidRx      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	releaseLink = regexp.MustCompile(`(?i)^(?:https?://)?(?:[a-z]+\.)?musicbrainz\.org/release/([0-9a-f-]{36})(?:[/?#].*)?$`)
+	phraseEsc   = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+)
 
-// Cache keeps answers by request. Only 200 and 404 answers are kept.
+type Priority int
+
+const (
+	Interactive Priority = iota
+	Bulk
+)
+
+type priorityKey struct{}
+
+func WithPriority(ctx context.Context, p Priority) context.Context {
+	return context.WithValue(ctx, priorityKey{}, p)
+}
+
+func priorityOf(ctx context.Context) Priority {
+	p, _ := ctx.Value(priorityKey{}).(Priority)
+	return p
+}
+
+// Limiter hands out one slot per Every and yields Bulk callers to waiting Interactive ones.
+type Limiter struct {
+	Every       time.Duration
+	now         func() time.Time
+	sleep       func(ctx context.Context, d time.Duration) error
+	mu          sync.Mutex
+	next        time.Time
+	interactive int
+}
+
+func NewLimiter(every time.Duration) *Limiter {
+	return &Limiter{Every: every, now: time.Now, sleep: sleepCtx}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (l *Limiter) Wait(ctx context.Context) error {
+	p := priorityOf(ctx)
+	l.mu.Lock()
+	if p == Interactive {
+		l.interactive++
+		defer func() {
+			l.mu.Lock()
+			l.interactive--
+			l.mu.Unlock()
+		}()
+	}
+	for p == Bulk && l.interactive > 0 {
+		l.mu.Unlock()
+		if err := l.sleep(ctx, l.Every); err != nil {
+			return err
+		}
+		l.mu.Lock()
+	}
+	now := l.now()
+	slot := l.next
+	if slot.Before(now) {
+		slot = now
+	}
+	l.next = slot.Add(l.Every)
+	l.mu.Unlock()
+	return l.sleep(ctx, slot.Sub(now))
+}
+
 type Cache interface {
 	Get(ctx context.Context, key string) (status int, body []byte, ok bool)
 	Put(ctx context.Context, key string, status int, body []byte)
 }
 
-// Client calls MusicBrainz and the Cover Art Archive.
 type Client struct {
-	Base      string
-	CoverBase string
-	// UserAgent names shelf, its version and a contact URL, as MusicBrainz
-	// asks.
-	UserAgent string
-	HTTP      *http.Client
-	Limit     *Limiter
-	Cache     Cache
-	// Retry are the base pauses before asking MusicBrainz again after a 503.
-	// They avoid multiples of two seconds because MusicBrainz's global rate
-	// limit resets every two seconds; jitter and Retry-After apply on top.
-	Retry []time.Duration
-	// CoverRetry are the base pauses before asking the Cover Art Archive again
-	// after a 503, kept shorter so archive overload does not hold up tag
-	// suggestions.
+	Base       string
+	CoverBase  string
+	UserAgent  string
+	HTTP       *http.Client
+	Limit      *Limiter
+	Cache      Cache
+	Retry      []time.Duration
 	CoverRetry []time.Duration
-	// PingRetry are the base pauses before asking again after a 503 during
-	// Ping, so one busy reply from MusicBrainz's global window does not mark
-	// it down while sustained overload still returns ErrBusy.
-	PingRetry []time.Duration
+	PingRetry  []time.Duration
 
-	// now, sleep, and jitter are the clock and randomness. Tests replace them.
 	now    func() time.Time
 	sleep  func(ctx context.Context, d time.Duration) error
 	jitter func(spread time.Duration) time.Duration
 }
 
-// New returns a client of the public services.
 func New(userAgent string, cache Cache) *Client {
 	return &Client{
 		Base: DefaultBase, CoverBase: DefaultCoverBase, UserAgent: userAgent, HTTP: &http.Client{},
@@ -146,8 +207,38 @@ func parseRetryAfter(h string, now time.Time) time.Duration {
 	return 0
 }
 
-// get reads base+path into out, through the cache. limited calls wait for
-// the limiter.
+func (c *Client) doRetry(ctx context.Context, u string, limited bool, retries []time.Duration) (response, time.Duration, error) {
+	var took time.Duration
+	for attempt := 0; ; attempt++ {
+		if limited && c.Limit != nil {
+			if err := c.Limit.Wait(ctx); err != nil {
+				if attempt > 0 {
+					return response{}, took, fmt.Errorf("%w: %w", ErrBusy, err)
+				}
+				return response{}, 0, err
+			}
+		}
+		start := time.Now()
+		resp, err := c.do(ctx, u)
+		took = time.Since(start)
+		if err != nil {
+			if attempt > 0 && ctx.Err() != nil {
+				return response{}, took, fmt.Errorf("%w: %w", ErrBusy, err)
+			}
+			return response{}, took, err
+		}
+		if resp.status != http.StatusServiceUnavailable {
+			return resp, took, nil
+		}
+		if attempt >= len(retries) {
+			return response{}, took, ErrBusy
+		}
+		if err := c.pause(ctx, c.retryWait(retries[attempt], resp.retryAfter)); err != nil {
+			return response{}, took, fmt.Errorf("%w: %w", ErrBusy, err)
+		}
+	}
+}
+
 func (c *Client) get(ctx context.Context, base, path string, q url.Values, limited bool, retries []time.Duration, out any) error {
 	u := base + path
 	if len(q) > 0 {
@@ -158,50 +249,34 @@ func (c *Client) get(ctx context.Context, base, path string, q url.Values, limit
 			if status == http.StatusNotFound {
 				return ErrNotFound
 			}
-			if err := json.Unmarshal(body, out); err == nil {
+			if json.Unmarshal(body, out) == nil {
 				return nil
 			}
 		}
 	}
-	for attempt := 0; ; attempt++ {
-		if limited && c.Limit != nil {
-			if err := c.Limit.Wait(ctx); err != nil {
-				if attempt > 0 {
-					return fmt.Errorf("musicbrainz: %s: %w: %w", path, ErrBusy, err)
-				}
-				return err
-			}
+	resp, _, err := c.doRetry(ctx, u, limited, retries)
+	if err != nil {
+		if errors.Is(err, ErrBusy) {
+			return fmt.Errorf("musicbrainz: %s: %w", path, err)
 		}
-		resp, err := c.do(ctx, u)
-		if err != nil {
-			if attempt > 0 && ctx.Err() != nil {
-				return fmt.Errorf("musicbrainz: %s: %w: %w", path, ErrBusy, err)
-			}
-			return err
+		return err
+	}
+	switch {
+	case resp.status == http.StatusOK:
+		if err := json.Unmarshal(resp.body, out); err != nil {
+			return fmt.Errorf("musicbrainz: the answer to %s: %w", path, err)
 		}
-		switch {
-		case resp.status == http.StatusOK:
-			if err := json.Unmarshal(resp.body, out); err != nil {
-				return fmt.Errorf("musicbrainz: the answer to %s: %w", path, err)
-			}
-			if c.Cache != nil {
-				c.Cache.Put(ctx, u, resp.status, resp.body)
-			}
-			return nil
-		case resp.status == http.StatusNotFound || resp.status == http.StatusBadRequest && strings.Contains(string(resp.body), "Invalid mbid"):
-			if c.Cache != nil {
-				c.Cache.Put(ctx, u, http.StatusNotFound, nil)
-			}
-			return ErrNotFound
-		case resp.status == http.StatusServiceUnavailable && attempt < len(retries):
-			if err := c.pause(ctx, c.retryWait(retries[attempt], resp.retryAfter)); err != nil {
-				return fmt.Errorf("musicbrainz: %s: %w: %w", path, ErrBusy, err)
-			}
-		case resp.status == http.StatusServiceUnavailable:
-			return fmt.Errorf("musicbrainz: %s: %w", path, ErrBusy)
-		default:
-			return fmt.Errorf("musicbrainz: %s answered %d", path, resp.status)
+		if c.Cache != nil {
+			c.Cache.Put(ctx, u, resp.status, resp.body)
 		}
+		return nil
+	case resp.status == http.StatusNotFound || resp.status == http.StatusBadRequest && strings.Contains(string(resp.body), "Invalid mbid"):
+		if c.Cache != nil {
+			c.Cache.Put(ctx, u, http.StatusNotFound, nil)
+		}
+		return ErrNotFound
+	default:
+		return fmt.Errorf("musicbrainz: %s answered %d", path, resp.status)
 	}
 }
 
@@ -214,11 +289,7 @@ func (c *Client) do(ctx context.Context, u string) (response, error) {
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
 	req.Header.Set("Accept", "application/json")
-	hc := c.HTTP
-	if hc == nil {
-		hc = http.DefaultClient
-	}
-	resp, err := hc.Do(req)
+	resp, err := cmp.Or(c.HTTP, http.DefaultClient).Do(req)
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
@@ -231,67 +302,24 @@ func (c *Client) do(ctx context.Context, u string) (response, error) {
 	if err != nil {
 		return response{}, fmt.Errorf("musicbrainz: %w", err)
 	}
-	return response{
-		status:     resp.StatusCode,
-		body:       body,
-		retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.nowTime()),
-	}, nil
+	return response{status: resp.StatusCode, body: body, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.nowTime())}, nil
 }
 
-// Ping looks up Various Artists, an artist that always exists and has a
-// small answer, and says how long MusicBrainz took. It skips the cache,
-// which would answer even while the service is down, and retries a 503
-// according to PingRetry. The time leaves out the wait for the limiter
-// and any retry pauses.
 func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
-	u := c.Base + "/artist/" + VariousArtists + "?fmt=json"
-	var took time.Duration
-	for attempt := 0; ; attempt++ {
-		if c.Limit != nil {
-			if err := c.Limit.Wait(ctx); err != nil {
-				if attempt > 0 {
-					return took, fmt.Errorf("%w: %w", ErrBusy, err)
-				}
-				return 0, err
-			}
-		}
-		start := time.Now()
-		resp, err := c.do(ctx, u)
-		took = time.Since(start)
-		switch {
-		case err != nil:
-			if attempt > 0 && ctx.Err() != nil {
-				return took, fmt.Errorf("%w: %w", ErrBusy, err)
-			}
-			return took, err
-		case resp.status == http.StatusOK:
-			return took, nil
-		case resp.status == http.StatusServiceUnavailable && attempt < len(c.PingRetry):
-			if err := c.pause(ctx, c.retryWait(c.PingRetry[attempt], resp.retryAfter)); err != nil {
-				return took, fmt.Errorf("%w: %w", ErrBusy, err)
-			}
-		case resp.status == http.StatusServiceUnavailable:
-			return took, ErrBusy
-		default:
-			return took, &StatusError{Code: resp.status}
-		}
+	resp, took, err := c.doRetry(ctx, c.Base+"/artist/"+VariousArtists+"?fmt=json", true, c.PingRetry)
+	if err != nil {
+		return took, err
 	}
+	if resp.status == http.StatusOK {
+		return took, nil
+	}
+	return took, &StatusError{Code: resp.status}
 }
 
-// StatusError is an answer Ping doesn't expect.
 type StatusError struct{ Code int }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("musicbrainz: answered %d", e.Code) }
 
-// releaseInc is what a release lookup includes. Classical releases also
-// ask for the works and their composers.
-const (
-	releaseInc   = "artist-credits+labels+recordings+release-groups+isrcs+genres"
-	classicalInc = releaseInc + "+recording-level-rels+work-rels+work-level-rels+artist-rels"
-)
-
-// Release reads one release with its tracks. works adds each recording's
-// works and their composers.
 func (c *Client) Release(ctx context.Context, id string, works bool) (Release, error) {
 	if !uuidRx.MatchString(id) {
 		return Release{}, ErrNotFound
@@ -305,29 +333,24 @@ func (c *Client) Release(ctx context.Context, id string, works bool) (Release, e
 	return r, err
 }
 
-// SearchReleases runs a release search in MusicBrainz's query syntax.
 func (c *Client) SearchReleases(ctx context.Context, query string, limit int) ([]Hit, error) {
 	var out struct {
 		Releases []Hit `json:"releases"`
 	}
-	err := c.get(ctx, c.Base, "/release", url.Values{"query": {query}, "limit": {fmt.Sprint(limit)}, "fmt": {"json"}}, true, c.Retry, &out)
+	err := c.get(ctx, c.Base, "/release", url.Values{"query": {query}, "limit": {strconv.Itoa(limit)}, "fmt": {"json"}}, true, c.Retry, &out)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
 	return out.Releases, err
 }
 
-// ISRC lists the releases of every recording with the code. The ISRC
-// lookup leaves releases out of its JSON, so this is a recording search,
-// whose answer lists each recording's releases with their track counts.
 func (c *Client) ISRC(ctx context.Context, isrc string) ([]Hit, error) {
 	var out struct {
 		Recordings []struct {
 			Releases []Hit `json:"releases"`
 		} `json:"recordings"`
 	}
-	q := url.Values{"query": {"isrc:" + Phrase(isrc)}, "limit": {"10"}, "fmt": {"json"}}
-	err := c.get(ctx, c.Base, "/recording", q, true, c.Retry, &out)
+	err := c.get(ctx, c.Base, "/recording", url.Values{"query": {"isrc:" + Phrase(isrc)}, "limit": {"10"}, "fmt": {"json"}}, true, c.Retry, &out)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -338,14 +361,11 @@ func (c *Client) ISRC(ctx context.Context, isrc string) ([]Hit, error) {
 	return hits, err
 }
 
-// Cover is a release's front cover in the Cover Art Archive.
 type Cover struct {
-	// Image is the full image, Preview a 500 pixel thumbnail.
 	Image   string
 	Preview string
 }
 
-// FrontCover finds a release's front cover.
 func (c *Client) FrontCover(ctx context.Context, release string) (Cover, error) {
 	if !uuidRx.MatchString(release) {
 		return Cover{}, ErrNotFound
@@ -362,20 +382,13 @@ func (c *Client) FrontCover(ctx context.Context, release string) (Cover, error) 
 	}
 	for _, im := range out.Images {
 		if im.Front && im.Image != "" {
-			p := im.Thumbnails["500"]
-			if p == "" {
-				p = im.Thumbnails["large"]
-			}
-			if p == "" {
-				p = im.Image
-			}
+			p := cmp.Or(im.Thumbnails["500"], im.Thumbnails["large"], im.Image)
 			return Cover{Image: https(im.Image), Preview: https(p)}, nil
 		}
 	}
 	return Cover{}, ErrNotFound
 }
 
-// https upgrades the archive's plain links, which redirect anyway.
 func https(u string) string {
 	if rest, ok := strings.CutPrefix(u, "http://coverartarchive.org/"); ok {
 		return "https://coverartarchive.org/" + rest
@@ -383,11 +396,6 @@ func https(u string) string {
 	return u
 }
 
-var uuidRx = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-
-var releaseLink = regexp.MustCompile(`(?i)^(?:https?://)?(?:[a-z]+\.)?musicbrainz\.org/release/([0-9a-f-]{36})(?:[/?#].*)?$`)
-
-// ParseRelease reads a release ID, bare or in a MusicBrainz link.
 func ParseRelease(s string) (string, bool) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if uuidRx.MatchString(s) {
@@ -399,12 +407,5 @@ func ParseRelease(s string) (string, bool) {
 	return "", false
 }
 
-// IsID reports whether s is a MusicBrainz ID.
-func IsID(s string) bool { return uuidRx.MatchString(s) }
-
-// Phrase quotes s for a search, escaping what the query syntax reads
-// inside quotes.
-func Phrase(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
-	return `"` + r.Replace(s) + `"`
-}
+func IsID(s string) bool     { return uuidRx.MatchString(s) }
+func Phrase(s string) string { return `"` + phraseEsc.Replace(s) + `"` }

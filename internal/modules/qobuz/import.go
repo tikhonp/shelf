@@ -8,55 +8,91 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	qobuzdl "github.com/tikhonp/qobuz-dl-go"
 	"github.com/tikhonp/shelf/internal/modules/downloads"
 	"github.com/tikhonp/shelf/internal/platform/config"
 	"github.com/tikhonp/shelf/internal/source"
 )
 
-// oldRoot is where the old bot's container mounted music/qobuz, so its rows
-// say /downloads/<folder> for what shelf sees as <SHELF_QOBUZ_DIR>/<folder>.
 const oldRoot = "/downloads"
 
-// Importer takes the rows, keeps those already there, and says how many it
-// added.
+// History is shelf's record of what it has downloaded.
+type History interface {
+	IsDownloaded(ctx context.Context, ref source.Ref) (bool, error)
+	RecordDownloaded(ctx context.Context, d downloads.Downloaded) error
+}
+
+type downloadsDB struct {
+	history History
+	root    string
+}
+
+func (d downloadsDB) Has(ctx context.Context, mediaType, id string, _ int) (bool, error) {
+	return d.history.IsDownloaded(ctx, ref(source.Kind(mediaType), id))
+}
+
+func (d downloadsDB) Add(ctx context.Context, rec qobuzdl.DownloadRecord) error {
+	p, err := filepath.Rel(d.root, rec.SavedPath)
+	if err != nil || !filepath.IsLocal(p) {
+		p = rec.SavedPath
+	}
+	return d.history.RecordDownloaded(ctx, downloads.Downloaded{
+		Ref:     ref(source.Kind(rec.MediaType), rec.ID),
+		Quality: qualityText(rec.FileFormat, rec.BitDepth, rec.SamplingRate),
+		Path:    p,
+	})
+}
+
+func qualityText(format string, bits, khz *string) string {
+	q := source.Quality{Codec: strings.ToLower(format)}
+	switch q.Codec {
+	case "mp3":
+		return q.Short()
+	case "flac":
+	default:
+		return ""
+	}
+	if bits != nil && khz != nil {
+		b, berr := strconv.ParseFloat(*bits, 64)
+		k, kerr := strconv.ParseFloat(*khz, 64)
+		if berr == nil && kerr == nil {
+			q.BitDepth, q.SampleRate = int(b), hz(k)
+		}
+	}
+	return q.Short()
+}
+
 type Importer interface {
 	ImportDownloaded(ctx context.Context, rows []downloads.Downloaded) (int, error)
 }
 
-// ImportResult counts what an import did with the file's rows.
 type ImportResult struct {
-	Rows  int
-	Added int
-	// Kept are rows shelf had already, and second rows of one item: qobuz-dl
-	// keeps a row per quality.
-	Kept int
-	// OtherKinds are rows that are neither album nor track.
-	OtherKinds int
-	// Outside are rows whose path stayed as it was. They count as added or
-	// kept too.
-	Outside int
+	Rows, Added, Kept, OtherKinds, Outside int
 }
 
-// Import reads the old bot's qobuz_dl.db into the history. The best quality
-// of an item comes first, so its row wins.
+// Import reads the old bot's qobuz_dl.db into the history.
 func Import(ctx context.Context, file string, cfg *config.Config, to Importer, log *slog.Logger) (ImportResult, error) {
 	var res ImportResult
 	abs, err := filepath.Abs(file)
 	if err != nil {
 		return res, err
 	}
-	// Read only, and not through db.Open, which would turn the file to WAL.
 	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro"}
 	conn, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return res, err
 	}
 	defer func() { _ = conn.Close() }()
-	names, err := nameColumns(ctx, conn)
-	if err != nil {
+	var nameCols int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('downloads') WHERE name IN ('artist', 'album')`).Scan(&nameCols); err != nil {
 		return res, fmt.Errorf("read %s: %w", file, err)
+	}
+	names := `'', ''`
+	if nameCols >= 2 {
+		names = `artist, album`
 	}
 	rows, err := conn.QueryContext(ctx, `
 		SELECT id, media_type, file_format, bit_depth, sampling_rate, saved_path, `+names+`
@@ -90,7 +126,6 @@ func Import(ctx context.Context, file string, cfg *config.Config, to Importer, l
 		it := downloads.Downloaded{
 			Ref: ref(source.Kind(kind), id), Quality: qualityText(format, nullable(bits), nullable(khz)), Path: p, Artist: artist,
 		}
-		// A track's row names its album, which isn't the track's title.
 		if kind == string(source.KindAlbum) {
 			it.Title = album
 		}
@@ -107,21 +142,6 @@ func Import(ctx context.Context, file string, cfg *config.Config, to Importer, l
 	return res, nil
 }
 
-// nameColumns is the select list for the artist and the album. qobuz-dl added
-// both columns late, and only on a file it opened again, which a read-only
-// import can't do.
-func nameColumns(ctx context.Context, conn *sql.DB) (string, error) {
-	var n int
-	err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('downloads') WHERE name IN ('artist', 'album')`).Scan(&n)
-	if err != nil {
-		return "", err
-	}
-	if n < 2 {
-		return `'', ''`, nil
-	}
-	return `artist, album`, nil
-}
-
 func nullable(s sql.NullString) *string {
 	if !s.Valid {
 		return nil
@@ -129,9 +149,7 @@ func nullable(s sql.NullString) *string {
 	return &s.String
 }
 
-// importPath makes a saved path relative to the music root. inside is false
-// for a path under neither root.
-func importPath(saved, music, dir string) (p string, inside bool) {
+func importPath(saved, music, dir string) (string, bool) {
 	if saved == "" {
 		return "", true
 	}

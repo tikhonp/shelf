@@ -7,10 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/tikhonp/shelf/internal/platform/db/dbtest"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 	"github.com/tikhonp/shelf/internal/modules/library"
 	"github.com/tikhonp/shelf/internal/platform"
 	"github.com/tikhonp/shelf/internal/platform/config"
+	"github.com/tikhonp/shelf/internal/platform/db"
+	"github.com/tikhonp/shelf/internal/platform/db/dbtest"
 	"github.com/tikhonp/shelf/internal/platform/identity"
 	"github.com/tikhonp/shelf/internal/platform/module"
 )
@@ -1142,4 +1145,202 @@ func TestInboxPendingCountsProposals(t *testing.T) {
 	// Declining all pending ops on the first proposal drops the count to 0.
 	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/decline", p1.ID), map[string]any{"revision": 1, "remaining": true}, false), 201)
 	checkPending(0)
+}
+
+func jsonFields(t reflect.Type) []string {
+	var out []string
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.Anonymous {
+			out = append(out, jsonFields(f.Type)...)
+			continue
+		}
+		if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); name != "" && name != "-" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func TestPromptsAPIRootAndRunOutstanding(t *testing.T) {
+	r := rig(t, true, nil)
+
+	// Setup prompt fills addresses and holds no token.
+	res := r.call(t, "GET", "/api/inbox/setup", nil, false)
+	want(t, res, 200)
+	var setup struct{ Prompt string }
+	_ = json.Unmarshal(res.Body.Bytes(), &setup)
+	for _, s := range []string{"http://example.com/api/agent/v1", "http://example.com/inbox/<id>", "$SHELF_AGENT_TOKEN",
+		"https://www.navidrome.org/docs/usage/library/tagging/", "https://www.navidrome.org/docs/usage/customtags/",
+		`"artists" lists the track's individual artists`, "GET /history", "Memory and rules",
+		"Keep working until the user's task is finished or the user stops you", "every 10 minutes", "reset_at"} {
+		if !strings.Contains(setup.Prompt, s) {
+			t.Errorf("prompt lacks %q", s)
+		}
+	}
+	for _, s := range []string{"{base}", "{review}", r.token, "RateYourMusic", "Confirm a genre", "even for a single artist"} {
+		if strings.Contains(setup.Prompt, s) {
+			t.Errorf("prompt holds %q", s)
+		}
+	}
+
+	// New connection prompt holds its token and requires PublicURL.
+	p := prompt("https://shelf.test/api/agent/v1", "https://shelf.test/inbox/", "tok123")
+	if !strings.Contains(p, `Bearer tok123"`) || strings.Contains(p, "$SHELF_AGENT_TOKEN") || strings.Contains(p, "{auth}") {
+		t.Fatalf("prompt:\n%s", p)
+	}
+	m := New()
+	if _, ok := m.Prompt("tok123"); ok {
+		t.Fatal("prompt without PublicURL")
+	}
+	m.public, _ = url.Parse("https://shelf.test/")
+	if p, ok := m.Prompt("tok123"); !ok || !strings.Contains(p, "https://shelf.test/api/agent/v1.") || !strings.Contains(p, "https://shelf.test/inbox/<id>") || !strings.Contains(p, "tok123") {
+		t.Fatalf("prompt:\n%s", p)
+	}
+
+	// API root documents fields and every JSON request body.
+	res = r.call(t, "GET", "/api/agent/v1", nil, true)
+	want(t, res, 200)
+	var root struct {
+		Fields []libraryport.Field          `json:"fields"`
+		Bodies map[string]map[string]string `json:"bodies"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &root)
+	if len(root.Fields) != 2 || root.Fields[1].Name != "albumartists" || !root.Fields[1].Album {
+		t.Fatalf("fields %+v", root.Fields)
+	}
+	for name, v := range map[string]any{
+		"op": Op{}, "proposal evidence": Evidence{}, "memory evidence": memEvidence{}, "memory write": memoryWrite{}, "learning write": learningWrite{},
+		"POST /proposals": createBody{}, "POST /proposals/:id/revisions": reviseBody{}, "POST /proposals/:id/comments": commentBody{}, "POST /proposals/:id/withdraw": withdrawBody{},
+	} {
+		doc, ok := root.Bodies[name]
+		if !ok {
+			t.Errorf("no body %q", name)
+			continue
+		}
+		for _, f := range jsonFields(reflect.TypeOf(v)) {
+			if _, ok := doc[f]; !ok {
+				t.Errorf("body %q lacks %q", name, f)
+			}
+		}
+	}
+
+	// Run start lists own outstanding work and hides it from other connections.
+	id := create(t, r)
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/request-changes", id), map[string]any{"revision": 1, "comment": "Use Art Pop"}, false), 201)
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/inbox/proposals/%d/comments", id), map[string]any{"body": "Why this genre?"}, false), 201)
+	ctx := context.Background()
+	if err := r.app.DB.Write(ctx, func(tx *sqlx.Tx) error {
+		_, err := r.m.insertEvent(ctx, tx, event{Kind: "outcome", Proposal: id, ActorKind: "system", ActorID: "system", Actor: "Shelf", Data: map[string]any{"state": "done", "undone": true}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startRun := func(token string) map[string]any {
+		req := httptest.NewRequest("POST", "/api/agent/v1/runs", strings.NewReader(`{"client":"test"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		r.handler.ServeHTTP(rec, req)
+		want(t, rec, 201)
+		var b map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &b)
+		return b
+	}
+	b := startRun(r.token)
+	out, _ := json.Marshal(b["outstanding"])
+	var o struct {
+		Proposals []int64 `json:"proposals"`
+		Pending   int     `json:"pending"`
+		Changes   []struct {
+			Proposal int64  `json:"proposal"`
+			URL      string `json:"url"`
+			Event    int64  `json:"comment_event"`
+		} `json:"changes_requested"`
+		Comments []struct{ Proposal int64 } `json:"unanswered_comments"`
+		Outcomes []struct {
+			Proposal int64  `json:"proposal"`
+			State    string `json:"state"`
+			Undone   bool   `json:"undone"`
+		} `json:"outcomes"`
+	}
+	_ = json.Unmarshal(out, &o)
+	if !slices.Equal(o.Proposals, []int64{id}) || o.Pending != 1 || len(o.Changes) != 1 || o.Changes[0].Event == 0 ||
+		!strings.HasSuffix(o.Changes[0].URL, fmt.Sprintf("/inbox/%d", id)) || len(o.Comments) != 1 || len(o.Outcomes) != 1 || !o.Outcomes[0].Undone {
+		t.Fatalf("outstanding %+v", o)
+	}
+	if n, _ := b["learning"].(map[string]any)["unprocessed_events"].(float64); n < 3 {
+		t.Fatalf("unprocessed events %v", n)
+	}
+	want(t, r.call(t, "POST", fmt.Sprintf("/api/agent/v1/proposals/%d/comments", id), map[string]any{"run_id": r.run, "body": "MusicBrainz lists Art Rock"}, true), 201)
+	if c := startRun(r.token)["outstanding"].(map[string]any)["unanswered_comments"].([]any); len(c) != 0 {
+		t.Fatalf("still unanswered: %v", c)
+	}
+	_, other, err := r.m.AddConnection(ctx, "Other agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2 := startRun(other)["outstanding"].(map[string]any)
+	if len(o2["proposals"].([]any)) != 0 || len(o2["changes_requested"].([]any)) != 0 || len(o2["outcomes"].([]any)) != 0 {
+		t.Fatalf("other connection sees %v", o2)
+	}
+}
+
+func TestConfigurableLimitsMigrationPreservesDataAndSequences(t *testing.T) {
+	d := dbtest.Open(t, New())
+	dbtest.DownTo(t, d, New(), 5)
+	exec := func(q string, args ...any) {
+		if _, err := d.W.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	cnt := func(q string) int {
+		var n int
+		if err := d.W.Get(&n, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return n
+	}
+	const at = "2026-12-06T10:00:00.000Z"
+	exec(`INSERT INTO agents_connections (id, name, token_hash, operations, created_by_id, created_by, created_at) VALUES (1, 'Agent', 'h', '[]', 'cli', 'cli', ?)`, at)
+	exec(`INSERT INTO agents_runs (id, connection_id, client, started_at, last_seen_at) VALUES (1, 1, 'v1', ?, ?), (2, 1, 'v2', ?, ?)`, at, at, at, at)
+	exec(`DELETE FROM agents_runs WHERE id = 2`)
+	exec(`INSERT INTO agents_proposals (id, connection_id, run_id, album_id, folder, title, artist, head, pending, created_at, updated_at) VALUES (1, 1, 1, 1, 'a', 'Album', 'Artist', 1, 1, ?, ?)`, at, at)
+	exec(`INSERT INTO agents_revisions (proposal_id, revision, author_kind, connection_id, run_id, author_id, author, title, reason, uncertainties, base, ops, preview, op_digests, created_at) VALUES (1, 1, 'agent', 1, 1, 'agent:1', 'Agent', 'Title', 'Reason', 'Uncertain', '[]', '[]', '{}', '{}', ?)`, at)
+	exec(`INSERT INTO agents_events (id, at, kind, proposal_id, revision, actor_kind, actor_id, actor, connection_id, run_id, body) VALUES (1, ?, 'comment', 1, 1, 'agent', 'agent:1', 'Agent', 1, 1, 'hello'), (2, ?, 'comment', 1, 1, 'agent', 'agent:1', 'Agent', 1, 1, 'temp')`, at, at)
+	exec(`DELETE FROM agents_events WHERE id = 2`)
+
+	if err := db.MigrateUp(context.Background(), d, dbtest.Discard, New()); err != nil {
+		t.Fatal(err)
+	}
+	if cnt(`SELECT count(*) FROM agents_runs`) != 1 || cnt(`SELECT count(*) FROM agents_revisions`) != 1 || cnt(`SELECT count(*) FROM agents_events`) != 1 ||
+		cnt(`SELECT count(*) FROM pragma_foreign_key_check`) != 0 || cnt(`PRAGMA foreign_keys`) != 1 {
+		t.Fatal("rebuild lost rows or broke foreign keys")
+	}
+	var runID, eventID int64
+	if err := d.W.Get(&runID, `INSERT INTO agents_runs (connection_id, client, started_at, last_seen_at) VALUES (1, ?, ?, ?) RETURNING id`, strings.Repeat("c", 250), at, at); err != nil || runID != 3 {
+		t.Fatalf("runID=%d err=%v", runID, err)
+	}
+	exec(`INSERT INTO agents_revisions (proposal_id, revision, author_kind, connection_id, run_id, author_id, author, title, reason, uncertainties, base, ops, preview, op_digests, created_at) VALUES (1, 2, 'agent', 1, ?, 'agent:1', 'Agent', ?, ?, ?, '[]', '[]', '{}', '{}', ?)`,
+		runID, strings.Repeat("t", 250), strings.Repeat("r", 4200), strings.Repeat("u", 2200), at)
+	if err := d.W.Get(&eventID, `INSERT INTO agents_events (at, kind, proposal_id, revision, actor_kind, actor_id, actor, connection_id, run_id, body) VALUES (?, 'comment', 1, 2, 'agent', 'agent:1', 'Agent', 1, ?, ?) RETURNING id`, at, runID, strings.Repeat("b", 4200)); err != nil || eventID != 3 {
+		t.Fatalf("eventID=%d err=%v", eventID, err)
+	}
+	exec(`INSERT INTO agents_events (at, kind, proposal_id, revision, actor_kind, actor_id, actor, connection_id, run_id, body) VALUES (?, 'comment', 1, 1, 'agent', 'agent:1', 'Agent', 1, 1, ?)`, at, "a\x00b")
+
+	if err := db.MigrateDown(context.Background(), d, dbtest.Discard, New()); err == nil {
+		t.Fatal("down migration accepted above-limit rows")
+	}
+	var keptBody string
+	if _ = d.W.Get(&keptBody, `SELECT body FROM agents_events WHERE id = ?`, eventID); len(keptBody) != 4200 || cnt(`PRAGMA foreign_keys`) != 1 || cnt(`SELECT count(*) FROM pragma_foreign_key_check`) != 0 {
+		t.Fatalf("refused down migration corrupted state: len=%d", len(keptBody))
+	}
+	exec(`DELETE FROM agents_events WHERE id = ?`, eventID)
+	exec(`DELETE FROM agents_revisions WHERE proposal_id = 1 AND revision = 2`)
+	exec(`DELETE FROM agents_runs WHERE id = ?`, runID)
+	dbtest.DownTo(t, d, New(), 5)
+	var nulBody string
+	if _ = d.W.Get(&nulBody, `SELECT body FROM agents_events WHERE id = ?`, eventID+1); nulBody != "a\x00b" || cnt(`SELECT count(*) FROM agents_revisions`) != 1 || cnt(`PRAGMA foreign_keys`) != 1 || cnt(`SELECT count(*) FROM pragma_foreign_key_check`) != 0 {
+		t.Fatalf("down migration corrupted data: nul=%q", nulBody)
+	}
 }

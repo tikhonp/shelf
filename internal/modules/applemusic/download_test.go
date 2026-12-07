@@ -1,6 +1,7 @@
 package applemusic
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/tikhonp/shelf/internal/modules/applemusic/amdl"
 	"github.com/tikhonp/shelf/internal/source"
+	"go.yaml.in/yaml/v3"
 )
 
 // reporter records what a download reports.
@@ -665,4 +667,205 @@ func TestFlacInfo(t *testing.T) {
 	if q, _ := fileQuality(filepath.Join(dir, "bad.flac"), FormatALAC); q != (source.Quality{Codec: "flac"}) {
 		t.Fatalf("%+v", q)
 	}
+}
+
+func fakeAMDL(mode string, args []string) int {
+	if f := os.Getenv("FAKE_ARGS"); f != "" {
+		_ = os.WriteFile(f, []byte(strings.Join(args, " ")), 0o644)
+	}
+	var cfg struct {
+		General struct {
+			LiteServer  string `yaml:"lite-server"`
+			ExitOnError bool   `yaml:"exit-on-error"`
+		} `yaml:"general"`
+		Paths struct {
+			ALAC string `yaml:"alac"`
+		} `yaml:"paths"`
+	}
+	b, err := os.ReadFile(args[1])
+	if err != nil || yaml.Unmarshal(b, &cfg) != nil || !cfg.General.ExitOnError {
+		fmt.Println("load Config failed")
+		return 0
+	}
+	if mode == "replay" {
+		return replayAMDL(cfg.Paths.ALAC)
+	}
+	dir := filepath.Join(cfg.Paths.ALAC, "Northern Static - Low Tide Hymns (2019)[24B-96kHz]")
+	type added struct {
+		Path     string `json:"path"`
+		Artist   string `json:"artist"`
+		ArtistID string `json:"artist_id"`
+		Album    string `json:"album"`
+		Song     string `json:"song"`
+	}
+	var list []added
+	write := func(n int, song string) {
+		p := filepath.Join(dir, fmt.Sprintf("%02d. %s.flac", n, song))
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(p, flacHeader(24, 96000), 0o644)
+		list = append(list, added{Path: p, Artist: "Northern Static", ArtistID: "111", Album: "Low Tide Hymns", Song: song})
+	}
+	fmt.Println("lite-server regions: [ru]")
+	switch mode {
+	case "early":
+		fmt.Println("Failed to get token.")
+		return 0
+	case "album":
+		fmt.Printf("Queue 1 of 1: Album\n%s\nTrack 1 of 3: songs\n01. Shoreline\n", filepath.Base(dir))
+		fmt.Print("Decrypting...  50%  (1.0/2.0 MB, 4.0 MB/s) \rDecrypting... 100%  (2.0/2.0 MB, 4.0 MB/s) [0s] Decrypted\n")
+		write(1, "Shoreline")
+		fmt.Println("Track 2 of 3: songs\nUnavailable\nTrack 3 of 3: songs\nConverted track already exists locally.")
+		write(3, "Breakwater")
+	case "song":
+		fmt.Println("Song->Album\nTrack 2 of 3: songs")
+		write(2, "Undertow")
+	case "none":
+		fmt.Println("Track 1 of 3: songs\nUnavailable\nTrack 2 of 3: songs\nUnavailable\nTrack 3 of 3: songs\nUnavailable")
+	case "flaky":
+		runs := 1
+		if b, err := os.ReadFile(os.Getenv("FAKE_STATE")); err == nil {
+			_, _ = fmt.Sscan(string(b), &runs)
+			runs++
+		}
+		_ = os.WriteFile(os.Getenv("FAKE_STATE"), []byte(fmt.Sprint(runs)), 0o644)
+		fails := 0
+		_, _ = fmt.Sscan(os.Getenv("FAKE_FAILS"), &fails)
+		fmt.Printf("Queue 1 of 1: Album\n%s\n", filepath.Base(dir))
+		for i, song := range []string{"Shoreline", "Undertow", "Breakwater"} {
+			n := i + 1
+			fmt.Printf("Track %d of 3: songs\n%02d. %s\n", n, n, song)
+			p := filepath.Join(dir, fmt.Sprintf("%02d. %s.flac", n, song))
+			if _, err := os.Stat(p); err == nil {
+				fmt.Println("Converted track already exists locally.")
+				list = append(list, added{Path: p, Artist: "Northern Static", ArtistID: "111", Album: "Low Tide Hymns", Song: song})
+				continue
+			}
+			if n == 2 && runs <= fails {
+				fmt.Print("Decrypting...  10%  (1.0/9.9 MB, 5.0 MB/s) \rDecrypting...  20%  (2.0/9.9 MB, 5.0 MB/s) Failed to run v4: lite-server /key returned code=500 msg=internal error\n")
+				continue
+			}
+			fmt.Print("Decrypting... 100%  (9.9/9.9 MB, 5.0 MB/s) [1s] Decrypted\n")
+			write(n, song)
+		}
+		if runs <= fails {
+			fmt.Println("=======  [✔ ] Completed: 2/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: 1  =======\nError detected, exiting...")
+			return 1
+		}
+	case "fail":
+		fmt.Println("Track 1 of 3: songs\nFailed to run v4: key retrieval failed\nError detected, exiting...")
+		return 1
+	case "fail_all":
+		fmt.Printf("Queue 1 of 1: Album\n%s\n", filepath.Base(dir))
+		for i, song := range []string{"Shoreline", "Undertow", "Breakwater"} {
+			fmt.Printf("Track %d of 3: songs\n%02d. %s\nwebplayback rejected failureType=3076\n", i+1, i+1, song)
+		}
+		fmt.Println("=======  [✔ ] Completed: 0/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: 3  =======\nError detected, exiting...")
+		return 1
+	case "fail_sanitized":
+		sdir := filepath.Join(cfg.Paths.ALAC, "Northern Static - Low Tide_ Hymns (2019)[24B-96kHz]")
+		fmt.Println("Queue 1 of 1: Album\nNorthern Static - Low Tide: Hymns (2019)[24B-96kHz]\nTrack 1 of 3: songs\n01. Shoreline: Live")
+		p := filepath.Join(sdir, "01. Shoreline_ Live.flac")
+		if _, err := os.Stat(p); err == nil {
+			fmt.Println("Converted track already exists locally.")
+		} else {
+			_ = os.MkdirAll(sdir, 0o755)
+			_ = os.WriteFile(p, flacHeader(24, 96000), 0o644)
+			fmt.Println("Conversion completed in 446ms: 01. Shoreline_ Live.flac")
+		}
+		for i, song := range []string{"Undertow", "Breakwater"} {
+			fmt.Printf("Track %d of 3: songs\nUnavailable, trying to dl aac-lc\n%02d. %s\nFailed to dl aac-lc via lite-server: lite-server /webplayback returned code=404 msg=webplayback not available\n", i+2, i+2, song)
+		}
+		fmt.Println("=======  [✔ ] Completed: 1/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: 2  =======\nError detected, exiting...")
+		return 1
+	case "fail_ghost":
+		fmt.Printf("Queue 1 of 1: Album\n%s\nTrack 1 of 3: songs\n01. Shoreline\nConverted track already exists locally.\nTrack 2 of 3: songs\n02. Undertow\nConversion completed in 1s: 02. Undertow.flac\nTrack 3 of 3: songs\n03. Breakwater\nFailed to run v4: key retrieval failed\n=======  [✔ ] Completed: 2/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: 1  =======\nError detected, exiting...\n", filepath.Base(dir))
+		return 1
+	case "upcoming":
+		state := os.Getenv("FAKE_STATE")
+		b, _ := os.ReadFile(state)
+		run := len(b) + 1
+		if state != "" {
+			_ = os.WriteFile(state, append(b, 'x'), 0o644)
+		}
+		stage := 1
+		if v := os.Getenv("FAKE_STAGE"); v == "2" {
+			stage = 2
+		} else if v == "3" {
+			stage = 3
+		}
+		fmt.Printf("Queue 1 of 1: Album\n%s\n", filepath.Base(dir))
+		var addedList []added
+		failed := 0
+		for i, song := range []string{"Shoreline", "Undertow", "Breakwater"} {
+			num := i + 1
+			fmt.Printf("Track %d of 3: songs\n", num)
+			if num > stage {
+				fmt.Printf("Unavailable, trying to dl aac-lc\n%02d. %s\nFailed to dl aac-lc via lite-server: lite-server /webplayback returned code=404 msg=webplayback not available\n", num, song)
+				failed++
+				continue
+			}
+			fmt.Printf("%02d. %s\n", num, song)
+			p := filepath.Join(dir, fmt.Sprintf("%02d. %s.flac", num, song))
+			if num == 1 && os.Getenv("FAKE_FAIL_AVAIL") == "1" && run == 1 {
+				fmt.Println("Failed to run v4: lite-server /key returned code=500 msg=internal error")
+				failed++
+				continue
+			}
+			if num == 1 && os.Getenv("FAKE_GHOST_FIRST") == "1" && run == 1 {
+				fmt.Printf("Conversion completed in 200ms: %02d. %s.flac\n", num, song)
+				continue
+			}
+			if _, err := os.Stat(p); err == nil {
+				fmt.Println("Converted track already exists locally.")
+			} else {
+				_ = os.MkdirAll(dir, 0o755)
+				_ = os.WriteFile(p, flacHeader(24, 96000), 0o644)
+				fmt.Printf("Conversion completed in 200ms: %02d. %s.flac\n", num, song)
+			}
+			addedList = append(addedList, added{Path: p, Artist: "Northern Static", ArtistID: "111", Album: "Upcoming Score", Song: song})
+		}
+		if failed > 0 {
+			fmt.Printf("=======  [✔ ] Completed: %d/3  |  [⚠ ] Warnings: 0  |  [✖ ] Errors: %d  =======\nError detected, exiting...\n", 3-failed, failed)
+			return 1
+		}
+		fmt.Println("=======  [✔ ] Completed")
+		out, _ := json.Marshal(addedList)
+		fmt.Println(string(out))
+		return 0
+	case "fail_listed":
+		fmt.Printf("Queue 1 of 1: Album\n%s\nTrack 1 of 3: songs\n", filepath.Base(dir))
+		write(1, "Shoreline")
+		fmt.Println("Track 2 of 3: songs\nFailed to run v4: key retrieval failed")
+		list = append(list, added{Path: filepath.Join(dir, "02. Undertow.flac"), Artist: "Northern Static", ArtistID: "111", Album: "Low Tide Hymns", Song: "Undertow"})
+		out, _ := json.Marshal(list)
+		fmt.Println(string(out))
+		return 1
+	}
+	fmt.Println("=======  [✔ ] Completed")
+	out, _ := json.Marshal(list)
+	fmt.Println(string(out))
+	return 0
+}
+
+func replayAMDL(alac string) int {
+	b, err := os.ReadFile(os.Getenv("FAKE_REPLAY"))
+	if err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	out := strings.ReplaceAll(string(b), "/music/apple-music", alac)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	var list []struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal([]byte(lines[len(lines)-1]), &list)
+	for _, a := range list {
+		if _, err := os.Stat(a.Path); err == nil {
+			continue
+		}
+		_ = os.MkdirAll(filepath.Dir(a.Path), 0o755)
+		_ = os.WriteFile(a.Path, flacHeader(16, 44100), 0o644)
+	}
+	_, _ = os.Stdout.WriteString(out)
+	return 0
 }

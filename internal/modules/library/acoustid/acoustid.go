@@ -1,7 +1,6 @@
 // Package acoustid identifies audio: fpcalc makes a fingerprint, and the
-// AcoustID service names the MusicBrainz recordings and releases that hold
-// it. The API key travels in the body of a POST, so it reaches no URL or
-// log.
+// AcoustID service names the MusicBrainz recordings and releases that hold it.
+// The API key travels in the body of a POST, so it reaches no URL or log.
 package acoustid
 
 import (
@@ -20,45 +19,34 @@ import (
 	"github.com/tikhonp/shelf/internal/modules/library/musicbrainz"
 )
 
-// DefaultBase is the public service.
-const DefaultBase = "https://api.acoustid.org/v2"
-
 const (
-	// every is AcoustID's limit of three requests a second.
-	every       = time.Second / 3
-	callTimeout = 15 * time.Second
-	maxAnswer   = 4 << 20
-	// printSeconds is how much of a track fpcalc listens to, as AcoustID's
-	// own tools do.
+	DefaultBase  = "https://api.acoustid.org/v2"
+	every        = time.Second / 3
+	callTimeout  = 15 * time.Second
+	maxAnswer    = 4 << 20
 	printSeconds = 120
 )
 
-// Client calls fpcalc and the service.
 type Client struct {
 	Base      string
 	Key       string
 	UserAgent string
 	FPCalc    string
 	HTTP      *http.Client
-	limit     *musicbrainz.Limiter
+	Limit     *musicbrainz.Limiter
 }
 
-// New returns a client of the public service.
 func New(key, userAgent string) *Client {
 	return &Client{Base: DefaultBase, Key: key, UserAgent: userAgent, FPCalc: "fpcalc", HTTP: &http.Client{},
-		limit: musicbrainz.NewLimiter(every)}
+		Limit: musicbrainz.NewLimiter(every)}
 }
 
-// Print is a track's fingerprint.
 type Print struct {
 	Duration    float64 `json:"duration"`
 	Fingerprint string  `json:"fingerprint"`
 }
 
-// Fingerprint listens to the start of a file.
 func (c *Client) Fingerprint(ctx context.Context, path string) (Print, error) {
-	// fpcalc has no end of options, and every path it gets is absolute, so
-	// none can read as a flag.
 	cmd := exec.CommandContext(ctx, c.FPCalc, "-json", "-length", strconv.Itoa(printSeconds), path)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -76,33 +64,17 @@ func (c *Client) Fingerprint(ctx context.Context, path string) (Print, error) {
 	return p, nil
 }
 
-// Match is one recording the service found for a fingerprint.
 type Match struct {
 	Score     float64
 	Recording string
 	Releases  []string
 }
 
-type answer struct {
-	Status string `json:"status"`
-	Error  struct {
-		Message string `json:"message"`
-	} `json:"error"`
-	Results []struct {
-		Score      float64 `json:"score"`
-		Recordings []struct {
-			ID       string `json:"id"`
-			Releases []struct {
-				ID string `json:"id"`
-			} `json:"releases"`
-		} `json:"recordings"`
-	} `json:"results"`
-}
-
-// Lookup asks which recordings hold a fingerprint.
 func (c *Client) Lookup(ctx context.Context, p Print) ([]Match, error) {
-	if err := c.limit.Wait(ctx); err != nil {
-		return nil, err
+	if c.Limit != nil {
+		if err := c.Limit.Wait(ctx); err != nil {
+			return nil, err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
@@ -123,7 +95,21 @@ func (c *Client) Lookup(ctx context.Context, p Print) ([]Match, error) {
 	if err != nil {
 		return nil, err
 	}
-	var a answer
+	var a struct {
+		Status string `json:"status"`
+		Error  struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Results []struct {
+			Score      float64 `json:"score"`
+			Recordings []struct {
+				ID       string `json:"id"`
+				Releases []struct {
+					ID string `json:"id"`
+				} `json:"releases"`
+			} `json:"recordings"`
+		} `json:"results"`
+	}
 	if err := json.Unmarshal(body, &a); err != nil {
 		return nil, fmt.Errorf("acoustid: status %d: %w", res.StatusCode, err)
 	}

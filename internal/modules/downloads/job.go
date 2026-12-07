@@ -1,15 +1,27 @@
 package downloads
 
 import (
+	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/tikhonp/shelf/internal/platform/db"
 	"github.com/tikhonp/shelf/internal/platform/jobs"
+	"github.com/tikhonp/shelf/internal/platform/obs"
 	"github.com/tikhonp/shelf/internal/source"
 )
 
@@ -19,15 +31,18 @@ const (
 	NotifyJobType = "downloads.notify"
 )
 
-// payload is the download job's payload. resolve and fetch add what the
-// later steps need, so a resumed job has it without asking the source again.
+// ProgressEvery is how often a running download's progress reaches SQLite.
+const ProgressEvery = time.Second
+
+// ProvenanceFile is the provenance file's name in a release folder.
+const ProvenanceFile = "shelf.txt"
+
 type payload struct {
 	DownloadID int64       `json:"download_id"`
 	Item       *itemFacts  `json:"item,omitempty"`
 	Result     *resultInfo `json:"result,omitempty"`
 }
 
-// itemFacts are the catalog facts shelf.txt records.
 type itemFacts struct {
 	URL         string `json:"url,omitempty"`
 	Label       string `json:"label,omitempty"`
@@ -36,8 +51,6 @@ type itemFacts struct {
 	ISRC        string `json:"isrc,omitempty"`
 }
 
-// resultInfo is what fetch learned from the source. The tracks are in
-// download_tracks, so a large playlist doesn't outgrow the payload.
 type resultInfo struct {
 	Folders   []string `json:"folders,omitempty"`
 	Tool      string   `json:"tool,omitempty"`
@@ -47,7 +60,6 @@ type resultInfo struct {
 func (s *Service) jobTypes() []jobs.Type {
 	return []jobs.Type{
 		{
-			// Queue is the default; Queue picks the source's queue per job.
 			Name: JobType, Queue: jobs.QueueSystem, MaxAttempts: 1,
 			Steps: []jobs.Step{
 				{Name: "resolve", Run: s.resolve},
@@ -63,8 +75,6 @@ func (s *Service) jobTypes() []jobs.Type {
 			},
 		},
 		{
-			// A download that ends without reaching its notify step, because
-			// it was canceled or its job failed, notifies through this job.
 			Name: NotifyJobType, Queue: jobs.QueueSystem, MaxAttempts: 1,
 			Steps: []jobs.Step{{Name: "notify", Run: s.notifyStep}},
 		},
@@ -80,9 +90,6 @@ func (s *Service) runDownload(r *jobs.Run) (payload, Download, error) {
 	return p, d, err
 }
 
-// fail records why the download can't go on. It stays running, and the
-// later steps see the error and only finish it. Errors in shelf's own
-// database fail the job instead.
 func (s *Service) fail(ctx context.Context, r *jobs.Run, d *Download, msg string) error {
 	r.Log().Error("%s", msg)
 	d.Error = cut(msg, 4000)
@@ -96,22 +103,15 @@ func (s *Service) fail(ctx context.Context, r *jobs.Run, d *Download, msg string
 	return err
 }
 
-// resolve fetches the item and stores its title, artist, cover and tracks.
-// An artist or label creates one child download per album and ends there.
 func (s *Service) resolve(ctx context.Context, r *jobs.Run) error {
 	p, d, err := s.runDownload(r)
-	if err != nil {
+	if err != nil || d.Status.Final() {
 		return err
 	}
-	if d.Status.Final() {
-		return nil
-	}
-	err = s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			UPDATE downloads SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?`, s.now(), d.ID)
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE downloads SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?`, s.now(), d.ID)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	d.Status = Running
@@ -146,21 +146,18 @@ func (s *Service) resolve(ctx context.Context, r *jobs.Run) error {
 	if err := r.SavePayload(ctx, p); err != nil {
 		return err
 	}
-	artist := item.Artist
 	if d.Ref.Kind.Collection() {
 		return s.expand(ctx, r, d, item)
 	}
-
 	tracks := item.Tracks
 	if d.Ref.Kind == source.KindTrack {
 		tracks = []source.Track{{ID: item.Ref.ID, Position: 1, Disc: 1, Title: item.Title, Artist: item.Artist, ISRC: item.ISRC}}
 	}
-	r.Log().Info("%s by %s, %d tracks", item.Title, artist, len(tracks))
+	r.Log().Info("%s by %s, %d tracks", item.Title, item.Artist, len(tracks))
 	var parent Download
-	err = s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE downloads SET title = ?, artist = ?, cover_url = ?, tracks_total = ? WHERE id = ?`,
-			item.Title, artist, item.CoverURL, len(tracks), d.ID); err != nil {
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE downloads SET title = ?, artist = ?, cover_url = ?, tracks_total = ? WHERE id = ?`,
+			item.Title, item.Artist, item.CoverURL, len(tracks), d.ID); err != nil {
 			return err
 		}
 		if err := replaceTracks(ctx, tx, d.ID, tracks); err != nil {
@@ -170,11 +167,10 @@ func (s *Service) resolve(ctx context.Context, r *jobs.Run) error {
 			parent, err = s.refreshParent(ctx, tx, d.ParentID, false)
 		}
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	d.Title, d.Artist, d.CoverURL, d.TracksTotal = item.Title, artist, item.CoverURL, len(tracks)
+	d.Title, d.Artist, d.CoverURL, d.TracksTotal = item.Title, item.Artist, item.CoverURL, len(tracks)
 	s.publish(d, "")
 	if parent.ID != 0 {
 		s.publish(parent, "")
@@ -182,7 +178,6 @@ func (s *Service) resolve(ctx context.Context, r *jobs.Run) error {
 	return nil
 }
 
-// replaceTracks stores the planned tracks, all pending.
 func replaceTracks(ctx context.Context, tx *sqlx.Tx, id int64, tracks []source.Track) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM download_tracks WHERE download_id = ?`, id); err != nil {
 		return err
@@ -192,23 +187,17 @@ func replaceTracks(ctx context.Context, tx *sqlx.Tx, id int64, tracks []source.T
 		if pos <= 0 {
 			pos = i + 1
 		}
-		disc := t.Disc
-		if disc <= 0 {
-			disc = 1
-		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO download_tracks (download_id, position, disc, item_id, title, artist, isrc, status)
 			VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
 			ON CONFLICT (download_id, position) DO NOTHING`,
-			id, pos, disc, t.ID, t.Title, t.Artist, t.ISRC); err != nil {
+			id, pos, max(t.Disc, 1), t.ID, t.Title, t.Artist, t.ISRC); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// expand creates one child download per album of an artist or label, once:
-// a resumed resolve finds the children there and adds none.
 func (s *Service) expand(ctx context.Context, r *jobs.Run, d Download, item source.Item) error {
 	seen := map[string]bool{}
 	var albums []source.Item
@@ -218,15 +207,13 @@ func (s *Service) expand(ctx context.Context, r *jobs.Run, d Download, item sour
 				continue
 			}
 			seen[it.Ref.ID] = true
-			if it.Ref.Source == "" {
-				it.Ref.Source = d.Ref.Source
-			}
+			it.Ref.Source = cmp.Or(it.Ref.Source, d.Ref.Source)
 			albums = append(albums, it)
 		}
 	}
 	r.Log().Info("%s: %d albums", item.Title, len(albums))
 	var created []int64
-	err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE downloads SET title = ?, artist = ?, cover_url = ? WHERE id = ?`,
 			item.Title, item.Artist, item.CoverURL, d.ID); err != nil {
 			return err
@@ -247,8 +234,7 @@ func (s *Service) expand(ctx context.Context, r *jobs.Run, d Download, item sour
 		}
 		_, err := s.refreshParent(ctx, tx, d.ID, true)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	s.jobs.Kick()
@@ -260,17 +246,10 @@ func (s *Service) expand(ctx context.Context, r *jobs.Run, d Download, item sour
 	return nil
 }
 
-// fetch calls the source's Download. A source error fails the download, not
-// the job, so finish still runs and records the files the source wrote.
-// A context that ended, by cancel or shutdown, ends the step, so cancel
-// marks the download canceled and a restart resumes here.
 func (s *Service) fetch(ctx context.Context, r *jobs.Run) error {
 	p, d, err := s.runDownload(r)
-	if err != nil {
+	if err != nil || d.Status.Final() || d.Error != "" || d.Ref.Kind.Collection() {
 		return err
-	}
-	if d.Status.Final() || d.Error != "" || d.Ref.Kind.Collection() {
-		return nil
 	}
 	if !s.enabled {
 		return s.fail(ctx, r, &d, "Downloads are not enabled in Shelf")
@@ -310,11 +289,10 @@ func (s *Service) fetch(ctx context.Context, r *jobs.Run) error {
 	if len(res.Folders) > 0 {
 		folder = filepath.ToSlash(res.Folders[0])
 	}
-	err = s.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE downloads SET folder = ? WHERE id = ?`, folder, d.ID)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	if derr != nil {
@@ -323,28 +301,22 @@ func (s *Service) fetch(ctx context.Context, r *jobs.Run) error {
 	return nil
 }
 
-// finish sets the result, writes shelf.txt into each release folder,
-// records downloaded_items, updates the parent and asks for a scan.
 func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 	p, d, err := s.runDownload(r)
-	if err != nil {
+	if err != nil || d.Status.Final() {
 		return err
-	}
-	if d.Status.Final() {
-		return nil
 	}
 	if d.Ref.Kind.Collection() {
 		var parent Download
-		err := s.db.Write(ctx, func(tx *sqlx.Tx) (err error) {
+		if err := s.db.Write(ctx, func(tx *sqlx.Tx) (err error) {
 			parent, err = s.refreshParent(ctx, tx, d.ID, true)
 			return err
-		})
-		if err == nil {
-			s.publish(parent, "")
+		}); err != nil {
+			return err
 		}
-		return err
+		s.publish(parent, "")
+		return nil
 	}
-
 	tracks, err := s.tracks(ctx, s.db.R, d.ID)
 	if err != nil {
 		return err
@@ -373,23 +345,19 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 	finished := s.now()
 	d.Status, d.TracksDone, d.TracksFailed, d.TracksUnavailable, d.FinishedAt = status, done, failed, unavailable, finished.Time
 
-	var folders []string
-	if p.Result != nil {
-		folders = p.Result.Folders
-	}
-	if (status == Done || status == Partial) && len(folders) > 0 {
+	if (status == Done || status == Partial) && p.Result != nil && len(p.Result.Folders) > 0 {
 		block := s.provenance(d, p, tracks)
-		for _, f := range folders {
+		for _, f := range p.Result.Folders {
 			if err := AppendProvenance(filepath.Join(s.cfg.MusicDir, f), d.ID, block); err != nil {
 				r.Log().Error("Could not write %s in %s: %v", ProvenanceFile, f, err)
-				continue
+			} else {
+				r.Log().Info("Wrote %s in %s", ProvenanceFile, f)
 			}
-			r.Log().Info("Wrote %s in %s", ProvenanceFile, f)
 		}
 	}
 
 	var parent Download
-	err = s.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE download_tracks SET status = 'failed', error = 'not downloaded'
 			WHERE download_id = ? AND status IN ('pending', 'running')`, d.ID); err != nil {
@@ -400,7 +368,7 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 			status, done, failed, unavailable, finished, d.ID); err != nil {
 			return err
 		}
-		if status == Done && d.Ref.Kind != source.KindArtist && d.Ref.Kind != source.KindLabel {
+		if status == Done && !d.Ref.Kind.Collection() {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO downloaded_items (source, kind, item_id, download_id, quality, path, imported, at)
 				VALUES (?, ?, ?, ?, ?, ?, 0, ?)
@@ -416,8 +384,7 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 			return err
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	if unavailable > 0 {
@@ -439,7 +406,6 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 	return nil
 }
 
-// delivered is the highest quality among the files written.
 func delivered(tracks []Track) source.Quality {
 	var best source.Quality
 	for _, t := range tracks {
@@ -450,9 +416,6 @@ func delivered(tracks []Track) source.Quality {
 	return best
 }
 
-// notifyStep gives a Telegram download its final message. The notified flag
-// keeps a restart from sending it twice. The bot's send queue retries on its
-// own, so a failure here is logged and not retried.
 func (s *Service) notifyStep(ctx context.Context, r *jobs.Run) error {
 	if !s.enabled {
 		return nil
@@ -478,29 +441,21 @@ func (s *Service) notifyStep(ctx context.Context, r *jobs.Run) error {
 	})
 }
 
-// endEarly runs in the jobs system's transaction when a download's job is
-// canceled or fails before finish. It must use tx: the write connection is
-// already taken.
 func (s *Service) endEarly(ctx context.Context, tx *sqlx.Tx, j jobs.Info, status Status, msg string) error {
 	var id int64
-	err := tx.GetContext(ctx, &id, `SELECT id FROM downloads WHERE job_id = ?`, j.ID)
-	if err != nil {
-		// An older job of a retried download: the download has moved on.
+	if err := tx.GetContext(ctx, &id, `SELECT id FROM downloads WHERE job_id = ?`, j.ID); err != nil {
 		return nil
 	}
 	d, err := loadWith(ctx, tx, id)
 	if err != nil || d.Status.Final() {
 		return err
 	}
-	if msg == "" {
-		msg = d.Error
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE downloads SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
-		status, cut(msg, 4000), s.now(), id); err != nil {
+	msg = cut(cmp.Or(msg, d.Error), 4000)
+	if _, err := tx.ExecContext(ctx, `UPDATE downloads SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
+		status, msg, s.now(), id); err != nil {
 		return err
 	}
-	d.Status, d.Error = status, cut(msg, 4000)
+	d.Status, d.Error = status, msg
 	if err := s.queueNotify(ctx, tx, d, j.Actor()); err != nil {
 		return err
 	}
@@ -510,8 +465,6 @@ func (s *Service) endEarly(ctx context.Context, tx *sqlx.Tx, j jobs.Info, status
 			return err
 		}
 	}
-	// This publishes before the commit. The event carries the new state, so
-	// a reader never needs the row.
 	s.publish(d, "")
 	if parent.ID != 0 {
 		s.publish(parent, "")
@@ -519,8 +472,6 @@ func (s *Service) endEarly(ctx context.Context, tx *sqlx.Tx, j jobs.Info, status
 	return nil
 }
 
-// queueNotify starts a notify job for a top-level Telegram download that
-// ended without its own notify step.
 func (s *Service) queueNotify(ctx context.Context, tx *sqlx.Tx, d Download, by string) error {
 	if d.ParentID != 0 || d.Origin != OriginTelegram || d.Notified {
 		return nil
@@ -529,14 +480,6 @@ func (s *Service) queueNotify(ctx context.Context, tx *sqlx.Tx, d Download, by s
 	return err
 }
 
-// refreshParent sets an artist or label download's counts to the sums of
-// its children's and its status from theirs: running while any is queued
-// or running, then done when all are done or skipped, failed when all
-// failed, canceled when all were canceled, and partial otherwise. A parent
-// without children ends failed if it already recorded an error, and otherwise
-// ends done with "nothing to download". ownJob is set when the parent's own
-// job calls, whose notify step follows; otherwise a parent that just ended
-// gets a notify job.
 func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJob bool) (Download, error) {
 	p, err := loadWith(ctx, tx, id)
 	if err != nil {
@@ -584,13 +527,9 @@ func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJ
 	case count[Canceled] == n:
 		status = Canceled
 	}
-	// A parent that was canceled or failed on its own stays that way.
 	if p.Status.Final() && status == Running {
 		status = p.Status
 	}
-	// A partial collection that holds both unavailable tracks and a child
-	// that failed or was canceled with zero track failures must not read as
-	// unavailable-only.
 	if n > 0 && status == Partial && failed == 0 && unavailable > 0 && childProblem && msg == "" {
 		switch {
 		case count[Failed] == 1:
@@ -609,7 +548,6 @@ func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJ
 	p.Status, p.Error, p.TracksTotal, p.TracksDone, p.TracksFailed, p.TracksUnavailable, p.Bytes = status, msg, total, done, failed, unavailable, bytes
 	var finished any
 	if status.Final() {
-		// A parent that had ended keeps its time.
 		if !was.Final() || p.FinishedAt.IsZero() {
 			p.FinishedAt = s.now().Time
 		}
@@ -629,4 +567,416 @@ func (s *Service) refreshParent(ctx context.Context, tx *sqlx.Tx, id int64, ownJ
 		}
 	}
 	return p, nil
+}
+
+// progress is the Reporter a download's fetch step hands the source.
+type progress struct {
+	s     *Service
+	d     Download
+	ctx   context.Context
+	log   source.Logger
+	write func(ctx context.Context, snap snapshot) error
+
+	mu        sync.Mutex
+	tracks    map[int]*Track
+	replanned bool
+	dirty     map[int]bool
+	changed   bool
+	current   string
+}
+
+type snapshot struct {
+	d         Download
+	tracks    []Track
+	replanned bool
+}
+
+func newProgress(ctx context.Context, s *Service, d Download, tracks []Track, log source.Logger) *progress {
+	p := &progress{s: s, d: d, ctx: ctx, log: log, tracks: make(map[int]*Track, len(tracks)), dirty: map[int]bool{}}
+	for i := range tracks {
+		t := tracks[i]
+		p.tracks[t.Position] = &t
+	}
+	p.write = p.store
+	return p
+}
+
+func (p *progress) run(ctx context.Context, tick <-chan time.Time) (stop func() error) {
+	bg := context.WithoutCancel(ctx)
+	var ticker *time.Ticker
+	if tick == nil {
+		ticker = time.NewTicker(ProgressEvery)
+		tick = ticker.C
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-quit:
+				return
+			case <-tick:
+				if err := p.flush(bg); err != nil {
+					p.s.log.Error("downloads: progress", "download", p.d.ID, "error", err)
+				}
+			}
+		}
+	}()
+	return func() error {
+		close(quit)
+		<-done
+		if ticker != nil {
+			ticker.Stop()
+		}
+		return p.flush(bg)
+	}
+}
+
+func (p *progress) flush(ctx context.Context) error {
+	p.mu.Lock()
+	if !p.changed {
+		p.mu.Unlock()
+		return nil
+	}
+	snap := snapshot{d: p.d, replanned: p.replanned}
+	for pos, t := range p.tracks {
+		if p.replanned || p.dirty[pos] {
+			snap.tracks = append(snap.tracks, *t)
+		}
+	}
+	p.changed, p.replanned, p.dirty = false, false, map[int]bool{}
+	p.mu.Unlock()
+	slices.SortFunc(snap.tracks, func(a, b Track) int { return a.Position - b.Position })
+	if err := p.write(ctx, snap); err != nil {
+		p.mu.Lock()
+		p.changed = true
+		p.replanned = p.replanned || snap.replanned
+		for _, t := range snap.tracks {
+			p.dirty[t.Position] = true
+		}
+		p.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (p *progress) store(ctx context.Context, snap snapshot) error {
+	var parent Download
+	err := p.s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		if snap.replanned {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM download_tracks WHERE download_id = ?`, snap.d.ID); err != nil {
+				return err
+			}
+		}
+		for _, t := range snap.tracks {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO download_tracks (download_id, position, disc, item_id, title, artist, isrc, status, path,
+					codec, bit_depth, sample_rate, size, error)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (download_id, position) DO UPDATE SET status = excluded.status, path = excluded.path,
+					codec = excluded.codec, bit_depth = excluded.bit_depth, sample_rate = excluded.sample_rate,
+					size = excluded.size, error = excluded.error`,
+				snap.d.ID, t.Position, max(t.Disc, 1), t.ItemID, t.Title, t.Artist, t.ISRC, t.Status, t.Path, t.Codec,
+				nullable(t.BitDepth), nullable(t.SampleRate), nullable(t.Size), cut(t.Error, 4000)); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE downloads SET tracks_total = ?, tracks_done = ?, tracks_failed = ?, tracks_unavailable = ?, bytes = ? WHERE id = ?`,
+			snap.d.TracksTotal, snap.d.TracksDone, snap.d.TracksFailed, snap.d.TracksUnavailable, snap.d.Bytes, snap.d.ID); err != nil {
+			return err
+		}
+		if snap.d.ParentID != 0 {
+			var err error
+			parent, err = p.s.refreshParent(ctx, tx, snap.d.ParentID, false)
+			return err
+		}
+		return nil
+	})
+	if err == nil && parent.ID != 0 {
+		p.s.publish(parent, "")
+	}
+	return err
+}
+
+func (p *progress) changedLocked() {
+	p.changed = true
+	done, failed, unavailable, totalBytes := 0, 0, 0, int64(0)
+	for _, t := range p.tracks {
+		switch t.Status {
+		case "done", "skipped":
+			done++
+		case "unavailable":
+			unavailable++
+		case "failed":
+			failed++
+		}
+		totalBytes += t.Size
+	}
+	p.d.TracksTotal, p.d.TracksDone, p.d.TracksFailed, p.d.TracksUnavailable, p.d.Bytes = len(p.tracks), done, failed, unavailable, totalBytes
+	p.s.publish(p.d, p.current)
+}
+
+func (p *progress) track(pos int) *Track {
+	t, ok := p.tracks[pos]
+	if !ok {
+		t = &Track{Position: pos, Disc: 1, Status: "pending"}
+		p.tracks[pos] = t
+	}
+	p.dirty[pos] = true
+	return t
+}
+
+func (p *progress) Plan(tracks []source.Track) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tracks = make(map[int]*Track, len(tracks))
+	for i, t := range tracks {
+		pos := t.Position
+		if pos <= 0 {
+			pos = i + 1
+		}
+		p.tracks[pos] = &Track{
+			Position: pos, Disc: max(t.Disc, 1), ItemID: t.ID, Title: t.Title,
+			Artist: t.Artist, ISRC: t.ISRC, Status: "pending",
+		}
+	}
+	p.replanned = true
+	p.changedLocked()
+}
+
+func (p *progress) Start(pos int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := p.track(pos)
+	t.Status, t.Error, p.current = "running", "", t.Title
+	p.changedLocked()
+}
+
+func (p *progress) Progress(pos int, written int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.track(pos).Size = written
+	p.changedLocked()
+}
+
+func (p *progress) Done(pos int, r source.TrackResult) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := p.track(pos)
+	switch {
+	case r.Err != nil && p.ctx.Err() != nil && t.Status != "failed":
+		t.Status, t.Error = "pending", ""
+	case r.Err != nil:
+		t.Status, t.Error = "failed", r.Err.Error()
+		p.log.Warn("Track %d, %s: %v", pos, t.Title, r.Err)
+	case r.Unavailable:
+		t.Status, t.Error = "unavailable", ""
+	case r.Skipped:
+		t.Status, t.Error = "skipped", ""
+	default:
+		t.Status, t.Error = "done", ""
+	}
+	if r.Path != "" {
+		t.Path = r.Path
+	}
+	if !r.Quality.IsZero() {
+		t.Codec, t.BitDepth, t.SampleRate = r.Quality.Codec, r.Quality.BitDepth, r.Quality.SampleRate
+	}
+	if r.Size > 0 {
+		t.Size = r.Size
+	}
+	if p.current == t.Title {
+		p.current = ""
+	}
+	p.changedLocked()
+}
+
+func (p *progress) cutOff() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for pos, t := range p.tracks {
+		if t.Status == "running" {
+			t.Status, t.Error = "pending", ""
+			p.dirty[pos] = true
+		}
+	}
+	p.current = ""
+	p.changedLocked()
+}
+
+func (p *progress) Log() source.Logger    { return p.log }
+func (p *progress) Working(folder string) { p.s.work(p.d.ID, folder) }
+
+func header(id int64) string { return "Music Shelf download " + strconv.FormatInt(id, 10) }
+
+func (s *Service) provenance(d Download, p payload, tracks []Track) string {
+	var b strings.Builder
+	line := func(key, value string) {
+		if value != "" {
+			fmt.Fprintf(&b, "%s: %s\n", key, strings.Join(strings.Fields(value), " "))
+		}
+	}
+	b.WriteString(header(d.ID) + "\n")
+	if u := s.cfg.PublicURL; u != nil {
+		line("Shelf link", downloadLink(u, d.ID))
+	}
+	srcName, formatWords := d.Ref.Source, d.Format
+	if src, ok := s.sources.Get(d.Ref.Source); ok {
+		srcName = src.Name()
+		if dl, ok := src.(source.Downloader); ok {
+			if f, ok := source.FindFormat(dl.Formats(), d.Format); ok {
+				formatWords = f.Description
+			}
+		}
+	}
+	facts := itemFacts{}
+	if p.Item != nil {
+		facts = *p.Item
+	}
+	line("Source", srcName)
+	line("Kind", string(d.Ref.Kind))
+	line("Source ID", d.Ref.ID)
+	line("Source link", facts.URL)
+	line("Title", d.Title)
+	line("Artist", d.Artist)
+	line("Label", facts.Label)
+	line("Release date", facts.ReleaseDate)
+	if d.Ref.Kind == source.KindAlbum {
+		line("UPC", facts.UPC)
+	}
+	if d.Ref.Kind == source.KindTrack {
+		line("ISRC", facts.ISRC)
+	}
+	line("Requested format", formatWords)
+	if q := delivered(tracks); !q.IsZero() {
+		line("Delivered", q.Words())
+	}
+	line("Requested by", requestedBy(d))
+	loc := cmp.Or(s.cfg.TZ, time.UTC)
+	if !d.StartedAt.IsZero() {
+		line("Started", d.StartedAt.In(loc).Format(time.RFC3339))
+	}
+	line("Finished", d.FinishedAt.In(loc).Format(time.RFC3339))
+	tools, noun := "shelf "+obs.AppVersion, "track"
+	if p.Result != nil {
+		if p.Result.Tool != "" {
+			tools += ", " + p.Result.Tool
+		}
+		noun = cmp.Or(p.Result.TrackNoun, noun)
+	}
+	line("Tools", tools)
+	b.WriteString("Tracks:\n")
+	for _, t := range tracks {
+		cols := []string{strconv.Itoa(t.Position)}
+		if t.Path != "" {
+			cols = append(cols, path.Base(filepath.ToSlash(t.Path)))
+		} else {
+			cols = append(cols, strings.Join(strings.Fields(t.Title), " "))
+		}
+		if t.ItemID != "" {
+			cols = append(cols, noun+" "+t.ItemID)
+		}
+		if t.ISRC != "" {
+			cols = append(cols, "ISRC "+t.ISRC)
+		}
+		if q := t.quality(); !q.IsZero() && t.Status != "failed" && t.Status != "unavailable" {
+			cols = append(cols, q.Short())
+		}
+		cols = append(cols, t.Status)
+		b.WriteString("  " + strings.Join(cols, "  ") + "\n")
+	}
+	return b.String()
+}
+
+func downloadLink(base *url.URL, id int64) string {
+	return strings.TrimRight(base.String(), "/") + "/downloads/" + strconv.FormatInt(id, 10)
+}
+
+func requestedBy(d Download) string {
+	switch d.Origin {
+	case OriginWeb:
+		return "Web"
+	case OriginCLI:
+		return "CLI"
+	case OriginTelegram:
+		who := "Telegram"
+		if d.OriginRef.Username != "" {
+			who += " @" + d.OriginRef.Username
+		}
+		if d.OriginRef.UserID != 0 {
+			who += ", user " + strconv.FormatInt(d.OriginRef.UserID, 10)
+		}
+		return who
+	}
+	return d.Origin
+}
+
+// AppendProvenance appends block to <folder>/shelf.txt unless a matching
+// block for the same download run is already present.
+func AppendProvenance(folder string, id int64, block string) error {
+	file := filepath.Join(folder, ProvenanceFile)
+	old, err := os.ReadFile(file)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if hasBlock(old, id, block) {
+		return nil
+	}
+	var out bytes.Buffer
+	if len(old) > 0 {
+		if !bytes.HasSuffix(old, []byte("\n")) {
+			out.WriteByte('\n')
+		}
+		out.WriteByte('\n')
+	}
+	out.WriteString(block)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(out.Bytes()); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func blockFingerprint(block string) string {
+	var b strings.Builder
+	for line := range strings.SplitSeq(block, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || strings.HasPrefix(line, "Finished: ") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func hasBlock(data []byte, id int64, block string) bool {
+	wantHeader, wantFP := header(id), blockFingerprint(block)
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	var cur []string
+	flush := func() bool {
+		if len(cur) == 0 {
+			return false
+		}
+		match := cur[0] == wantHeader && blockFingerprint(strings.Join(cur, "\n")) == wantFP
+		cur = cur[:0]
+		return match
+	}
+	for sc.Scan() {
+		l := strings.TrimRight(sc.Text(), "\r")
+		if l == "" {
+			if flush() {
+				return true
+			}
+			continue
+		}
+		cur = append(cur, l)
+	}
+	return flush()
 }

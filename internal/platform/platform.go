@@ -1,7 +1,6 @@
 // Package platform builds what every module uses: configuration, the
 // database, migrations, the jobs system, the event hub, the source registry
-// and the HTTP listener. The platform is itself a module named "platform",
-// which owns the unprefixed tables.
+// and the HTTP listener.
 package platform
 
 import (
@@ -34,46 +33,33 @@ import (
 	"github.com/tikhonp/shelf/internal/source"
 )
 
-// Name is the platform's module name.
-const Name = "platform"
+const (
+	Name         = "platform"
+	AgentsModule = "agents"
+)
 
-// AgentsModule is the one module that may serve /api/agent.
-const AgentsModule = "agents"
+var eventTopics = []string{"download", "scan", "source", "library", "change", "run", "suggestions", "inbox"}
 
-// App is the assembled platform with its modules.
 type App struct {
-	Auth    *auth.Service
-	Cfg     *config.Config
-	Log     *slog.Logger
-	DB      *db.DB
-	Jobs    *jobs.System
-	Hub     *hub.Hub
-	Sources *source.Registry
-	Backup  *backup.Service
-	// UI is the Vue build that GET and HEAD paths outside /api serve.
-	UI fs.FS
-	// EventKeepAlive is how often /api/events sends a keepalive comment while
-	// idle. Tests make it short.
+	Auth           *auth.Service
+	Cfg            *config.Config
+	Log            *slog.Logger
+	DB             *db.DB
+	Jobs           *jobs.System
+	Hub            *hub.Hub
+	Sources        *source.Registry
+	Backup         *backup.Service
+	UI             fs.FS
 	EventKeepAlive time.Duration
-	// Modules are the platform followed by the registered modules, in the
-	// order their migrations run.
-	Modules []module.Module
+	Modules        []module.Module
 
-	closing   chan struct{}
-	closeOnce sync.Once
-	// routeOwners maps "METHOD path" to the module that registered it, as
-	// of the last HTTP.
+	closing     chan struct{}
+	closeOnce   sync.Once
 	routeOwners map[string]string
 }
 
-// RouteOwners maps each route of the last HTTP, as "METHOD path", to the
-// module that registered it.
 func (a *App) RouteOwners() map[string]string { return maps.Clone(a.routeOwners) }
 
-// Open builds the platform for modules: it creates the data directory,
-// opens the database, initializes every module, and registers their job
-// types, schedules and sources. It does not migrate; call Migrate before
-// serving.
 func Open(cfg *config.Config, log *slog.Logger, modules ...module.Module) (*App, error) {
 	all := append([]module.Module{core{}}, modules...)
 	if err := module.Validate(all); err != nil {
@@ -86,8 +72,10 @@ func Open(cfg *config.Config, log *slog.Logger, modules ...module.Module) (*App,
 	if err != nil {
 		return nil, err
 	}
-	a := &App{Cfg: cfg, Log: log, DB: d, UI: ui.Dist, EventKeepAlive: web.KeepAlive, Modules: all,
-		Jobs: jobs.New(d, cfg.TZ, log), Hub: hub.New(), Sources: source.NewRegistry(), closing: make(chan struct{})}
+	a := &App{
+		Cfg: cfg, Log: log, DB: d, UI: ui.Dist, EventKeepAlive: web.KeepAlive, Modules: all,
+		Jobs: jobs.New(d, cfg.TZ, log), Hub: hub.New(), Sources: source.NewRegistry(), closing: make(chan struct{}),
+	}
 	origin := ""
 	if cfg.PublicURL != nil {
 		origin = cfg.PublicURL.Scheme + "://" + cfg.PublicURL.Host
@@ -133,7 +121,6 @@ func (a *App) register() error {
 	return errors.Join(errs...)
 }
 
-// Module returns a registered module by name.
 func (a *App) Module(name string) (module.Module, bool) {
 	for _, m := range a.Modules {
 		if m.Name() == name {
@@ -143,8 +130,6 @@ func (a *App) Module(name string) (module.Module, bool) {
 	return nil, false
 }
 
-// Migrate applies every module's pending migrations, the platform's first,
-// then runs the modules' AfterMigrate hooks in module order.
 func (a *App) Migrate(ctx context.Context) error {
 	if err := db.MigrateUp(ctx, a.DB, a.Log, a.migrationSources()...); err != nil {
 		return err
@@ -167,13 +152,10 @@ func (a *App) migrationSources() []db.MigrationSource {
 	return out
 }
 
-// MigrationStatus lists every module's migrations.
 func (a *App) MigrationStatus(ctx context.Context) ([]db.MigrationStatus, error) {
 	return db.Status(ctx, a.DB, a.migrationSources()...)
 }
 
-// Health backs /healthz. It fails when the database doesn't answer or a
-// worker pool has stopped.
 func (a *App) Health(ctx context.Context) error {
 	if err := a.DB.Ping(ctx); err != nil {
 		return err
@@ -181,8 +163,6 @@ func (a *App) Health(ctx context.Context) error {
 	return a.Jobs.Health()
 }
 
-// HTTP builds the HTTP app: /healthz, the /api group with every module's
-// routes, and the UI for every other GET or HEAD.
 func (a *App) HTTP() *echo.Echo {
 	limits := map[string]int64{}
 	for _, m := range a.Modules {
@@ -212,9 +192,6 @@ func (a *App) HTTP() *echo.Echo {
 			claim(m.Name())
 		}
 	}
-	// The auth middleware lets /api/agent through without a session, so
-	// only the agents module, which checks its own tokens there, may serve
-	// it.
 	for key, owner := range owners {
 		_, path, _ := strings.Cut(key, " ")
 		if auth.AgentPath(path) && owner != AgentsModule {
@@ -222,17 +199,13 @@ func (a *App) HTTP() *echo.Echo {
 		}
 	}
 	a.routeOwners = owners
-	// Without this, an unknown /api path with a method other than GET would
-	// match the UI's GET route and answer 405. The error handler makes the
-	// 404 JSON.
 	api.Any("/*", func(*echo.Context) error { return echo.ErrNotFound })
 	spa := ui.Handler(a.UI)
 	e.GET("/*", spa)
-	e.HEAD("/*", spa) // net/http drops the body of a HEAD answer
+	e.HEAD("/*", spa)
 	return e
 }
 
-// VersionBody is the answer of GET /api/version.
 type VersionBody struct {
 	Version string `json:"version"`
 }
@@ -241,12 +214,39 @@ func version(c *echo.Context) error {
 	return c.JSON(http.StatusOK, VersionBody{Version: obs.AppVersion})
 }
 
-// Serve runs the HTTP listener and the jobs system until ctx ends. Both stop
-// at once. Open requests drain while running steps get their grace; the
-// jobs system marks what still runs after it interrupted, and it resumes on
-// the next start. The caller closes the database.
+func (a *App) events(c *echo.Context) error {
+	ch, stop := a.Hub.Subscribe(eventTopics...)
+	defer stop()
+	st, err := web.OpenStream(c)
+	if err != nil {
+		return nil
+	}
+	interval := a.EventKeepAlive
+	if interval <= 0 {
+		interval = web.KeepAlive
+	}
+	keep := time.NewTicker(interval)
+	defer keep.Stop()
+	ctx := c.Request().Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-a.closing:
+			return nil
+		case e, ok := <-ch:
+			if !ok || st.Send(e.Topic, "", e.Data) != nil {
+				return nil
+			}
+		case <-keep.C:
+			if st.Ping() != nil {
+				return nil
+			}
+		}
+	}
+}
+
 func (a *App) Serve(ctx context.Context, onListen func(net.Addr)) error {
-	// A listener that fails to start stops the jobs too.
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	n, err := a.Auth.StartServe(ctx)
@@ -260,10 +260,7 @@ func (a *App) Serve(ctx context.Context, onListen func(net.Addr)) error {
 	go func() { defer close(authDone); a.Auth.Run(ctx) }()
 	jobsDone := make(chan error, 1)
 	go func() { jobsDone <- a.Jobs.Start(ctx) }()
-	go func() {
-		<-ctx.Done()
-		a.closeStreams()
-	}()
+	go func() { <-ctx.Done(); a.closeStreams() }()
 	runners := a.startRunners(ctx)
 	httpErr := httpx.Run(ctx, a.HTTP(), a.Cfg.HTTPAddr, onListen)
 	stop()
@@ -273,32 +270,25 @@ func (a *App) Serve(ctx context.Context, onListen func(net.Addr)) error {
 	return err
 }
 
-// startRunners starts every module's Run. A runner that fails stops only its
-// own work, so a bot that can't reach Telegram doesn't stop downloads.
 func (a *App) startRunners(ctx context.Context) *sync.WaitGroup {
 	var wg sync.WaitGroup
 	for _, m := range a.Modules {
-		r, ok := m.(module.Runner)
-		if !ok {
-			continue
+		if r, ok := m.(module.Runner); ok {
+			wg.Go(func() {
+				if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+					a.Log.Error("module stopped", "module", m.Name(), "error", err)
+				}
+			})
 		}
-		wg.Go(func() {
-			if err := r.Run(ctx); err != nil && ctx.Err() == nil {
-				a.Log.Error("module stopped", "module", m.Name(), "error", err)
-			}
-		})
 	}
 	return &wg
 }
 
 func (a *App) closeStreams() { a.closeOnce.Do(func() { close(a.closing) }) }
-
-// Close closes the database.
-func (a *App) Close() error { return a.DB.Close() }
+func (a *App) Close() error  { return a.DB.Close() }
 
 var _ module.Accounts = (*auth.Service)(nil)
 
-// core is the platform as a module.
 type core struct{}
 
 func (core) Name() string      { return Name }

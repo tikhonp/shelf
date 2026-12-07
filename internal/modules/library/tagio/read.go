@@ -1,6 +1,8 @@
 package tagio
 
 import (
+	"cmp"
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -16,45 +18,208 @@ import (
 	"go.senan.xyz/taglib"
 )
 
-// ErrNotAudio is a file whose extension is no format shelf knows.
+const (
+	frontCover        = "Front Cover"
+	fileCacheEntries  = 4096
+	racilyCleanWindow = 2 * time.Second
+)
+
 var ErrNotAudio = errors.New("not an audio file shelf knows")
 
-// File is what an audio file holds, read in one go.
 type File struct {
-	Path    string
-	Format  *Format
-	Size    int64
-	ModTime time.Time
-	// Tags maps each key, as TagLib reads it, to its values in order.
+	Path     string
+	Format   *Format
+	Size     int64
+	ModTime  time.Time
 	Tags     map[string][]string
 	Pictures []Picture
 	Audio    Audio
 }
 
-// Picture is an embedded picture without its bytes.
 type Picture struct {
-	// Type is TagLib's name, such as "Front Cover". M4A pictures have none.
 	Type        string
 	Description string
 	MIME        string
 }
 
-// Audio holds the stream's properties.
 type Audio struct {
-	// Codec is TagLib's name of the codec inside a container, such as
-	// "alac", or empty for a format that is its own codec.
 	Codec      string
 	Length     time.Duration
 	Channels   uint
 	SampleRate uint
 	BitDepth   uint
-	// BitRate is in kbit/s.
-	BitRate uint
+	BitRate    uint
 }
 
-// ReadCache holds audio files read during one planning pass so repeated checks
-// on the same tracks read each file from disk once. It is not safe for
-// concurrent use.
+// guard catches panics from go-taglib's WASM module so one bad file fails alone.
+func guard[T any](op, path string, fn func() (T, error)) (v T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s %s: taglib panicked: %v", op, path, r)
+		}
+	}()
+	if v, err = fn(); err != nil {
+		err = fmt.Errorf("%s %s: %w", op, path, err)
+	}
+	return v, err
+}
+
+func readTags(path string) (map[string][]string, error) {
+	return guard("read tags", path, func() (map[string][]string, error) { return taglib.ReadTags(path) })
+}
+
+func readProperties(path string) (taglib.Properties, error) {
+	return guard("read properties", path, func() (taglib.Properties, error) { return taglib.ReadProperties(path) })
+}
+
+func readImage(path string, index int) ([]byte, error) {
+	return guard("read picture", path, func() ([]byte, error) { return taglib.ReadImageOptions(path, index) })
+}
+
+func writeTags(path string, ops map[string][]string) error {
+	_, err := guard("write tags", path, func() (struct{}, error) { return struct{}{}, taglib.WriteTags(path, ops, 0) })
+	return err
+}
+
+func writeImage(path string, data []byte, index int, desc, mime string) error {
+	_, err := guard("write picture", path, func() (struct{}, error) {
+		return struct{}{}, taglib.WriteImageOptions(path, data, index, frontCover, desc, mime)
+	})
+	return err
+}
+
+func validKey(k string) bool   { return k != "" && !strings.ContainsAny(k, "\t\v\x00=") }
+func validValue(v string) bool { return v != "" && !strings.ContainsAny(v, "\v\x00") }
+
+type fileStamp struct {
+	dev, ino             uint64
+	size, modNS, ctimeNS int64
+}
+
+func (s fileStamp) key() string {
+	return fmt.Sprintf("%d:%d:%d:%d:%d", s.dev, s.ino, s.size, s.modNS, s.ctimeNS)
+}
+
+func FileIdentity(fi os.FileInfo) string {
+	if st, ok := fileStampOf(fi); ok {
+		return st.key()
+	}
+	return fmt.Sprintf("%d:%d", fi.Size(), fi.ModTime().UnixNano())
+}
+
+func FileStamp(fi os.FileInfo) (string, bool) { return FileStampAt(fi, time.Now()) }
+
+func FileStampAt(fi os.FileInfo, at time.Time) (string, bool) {
+	st, ok := fileStampOf(fi)
+	if !ok || at.Sub(time.Unix(0, st.ctimeNS)) <= racilyCleanWindow {
+		return "", false
+	}
+	return st.key(), true
+}
+
+type fileCacheEntry struct {
+	path  string
+	stamp fileStamp
+	file  File
+}
+
+type fileCache struct {
+	mu    sync.Mutex
+	limit int
+	now   func() time.Time
+	order *list.List
+	items map[string]*list.Element
+}
+
+var globalFileCache = newFileCache(fileCacheEntries)
+
+func newFileCache(limit int) *fileCache {
+	return &fileCache{limit: limit, now: time.Now, order: list.New(), items: map[string]*list.Element{}}
+}
+
+func (c *fileCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *fileCache) stableStamp(st os.FileInfo, at time.Time) (fileStamp, bool) {
+	stamp, ok := fileStampOf(st)
+	if !ok || at.Sub(time.Unix(0, stamp.ctimeNS)) <= racilyCleanWindow {
+		return fileStamp{}, false
+	}
+	return stamp, true
+}
+
+func (c *fileCache) get(path string, st os.FileInfo) (File, bool) {
+	stamp, ok := c.stableStamp(st, c.clock())
+	if !ok {
+		return File{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[path]
+	if !ok {
+		return File{}, false
+	}
+	ent := el.Value.(*fileCacheEntry)
+	if ent.stamp != stamp {
+		return File{}, false
+	}
+	c.order.MoveToFront(el)
+	return cloneFile(ent.file), true
+}
+
+func (c *fileCache) put(path string, before, after os.FileInfo, readStart time.Time, f File) {
+	stampBefore, ok := c.stableStamp(before, readStart)
+	if !ok {
+		return
+	}
+	if stampAfter, ok := fileStampOf(after); !ok || stampAfter != stampBefore {
+		return
+	}
+	saved := cloneFile(f)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[path]; ok {
+		ent := el.Value.(*fileCacheEntry)
+		ent.stamp, ent.file = stampBefore, saved
+		c.order.MoveToFront(el)
+		return
+	}
+	c.items[path] = c.order.PushFront(&fileCacheEntry{path: path, stamp: stampBefore, file: saved})
+	for len(c.items) > c.limit {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		delete(c.items, back.Value.(*fileCacheEntry).path)
+		c.order.Remove(back)
+	}
+}
+
+func (c *fileCache) invalidate(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[path]; ok {
+		delete(c.items, path)
+		c.order.Remove(el)
+	}
+}
+
+func cloneFile(f File) File {
+	out := f
+	if f.Tags != nil {
+		out.Tags = make(map[string][]string, len(f.Tags))
+		for k, vs := range f.Tags {
+			out.Tags[k] = slices.Clone(vs)
+		}
+	}
+	out.Pictures = slices.Clone(f.Pictures)
+	return out
+}
+
 type ReadCache struct {
 	files  map[string]cachedFile
 	covers map[string]cachedCover
@@ -71,15 +236,10 @@ type cachedCover struct {
 	err  error
 }
 
-// NewReadCache returns an empty ReadCache.
 func NewReadCache() *ReadCache {
-	return &ReadCache{
-		files:  map[string]cachedFile{},
-		covers: map[string]cachedCover{},
-	}
+	return &ReadCache{files: map[string]cachedFile{}, covers: map[string]cachedCover{}}
 }
 
-// Read reads a file once and serves later calls for the same path from memory.
 func (c *ReadCache) Read(path string) (File, error) {
 	if hit, ok := c.files[path]; ok {
 		return hit.file, hit.err
@@ -90,8 +250,6 @@ func (c *ReadCache) Read(path string) (File, error) {
 	return f, err
 }
 
-// Prefetch reads any uncached paths in parallel with bounded concurrency so
-// multi-track operations do not stall on sequential WASM TagLib calls.
 func (c *ReadCache) Prefetch(paths []string) {
 	var missing []string
 	seen := make(map[string]struct{}, len(paths))
@@ -99,11 +257,10 @@ func (c *ReadCache) Prefetch(paths []string) {
 		if _, ok := c.files[p]; ok {
 			continue
 		}
-		if _, ok := seen[p]; ok {
-			continue
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			missing = append(missing, p)
 		}
-		seen[p] = struct{}{}
-		missing = append(missing, p)
 	}
 	if len(missing) == 0 {
 		return
@@ -147,7 +304,6 @@ func (c *ReadCache) readAs(path string, ft *Format, st os.FileInfo) (File, error
 	return f, err
 }
 
-// FrontCover reads a file's embedded front cover once per path.
 func (c *ReadCache) FrontCover(path string) ([]byte, error) {
 	if hit, ok := c.covers[path]; ok {
 		return hit.data, hit.err
@@ -157,10 +313,8 @@ func (c *ReadCache) FrontCover(path string) ([]byte, error) {
 	return b, err
 }
 
-// Reads reports how many times the cache read a file from disk.
 func (c *ReadCache) Reads() int { return c.reads }
 
-// Read reads a file's tags, pictures and audio properties.
 func Read(path string) (File, error) {
 	ft := FormatOf(path)
 	if ft == nil {
@@ -188,18 +342,11 @@ func readAs(path string, ft *Format, st os.FileInfo) (File, error) {
 		prErr  error
 		wg     sync.WaitGroup
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		props, prErr = readProperties(path)
-	}()
+	wg.Go(func() { props, prErr = readProperties(path) })
 	tags, tagErr = readTags(path)
 	wg.Wait()
-	if tagErr != nil {
-		return File{}, tagErr
-	}
-	if prErr != nil {
-		return File{}, prErr
+	if err := cmp.Or(tagErr, prErr); err != nil {
+		return File{}, err
 	}
 	f := File{
 		Path: path, Format: ft, Size: st.Size(), ModTime: st.ModTime(), Tags: tags,
@@ -217,10 +364,6 @@ func readAs(path string, ft *Format, st os.FileInfo) (File, error) {
 	return f, nil
 }
 
-// Revision names the state of a file: its size, its modification time, and
-// a hash of its tags and picture list. A Save carries the revision the
-// editor loaded, and a file whose revision has moved since is a conflict.
-// That catches Picard and other tools, even one that keeps the mtime.
 func (f File) Revision() string {
 	return strconv.FormatInt(f.Size, 10) + "-" + strconv.FormatInt(f.ModTime.UnixNano(), 10) + "-" + tagHash(f.Tags, f.Pictures)
 }
@@ -246,8 +389,6 @@ func tagHash(tags map[string][]string, pics []Picture) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// Groups splits a file's keys into the ones Navidrome reads, in field order,
-// and the rest, sorted. The All fields switch groups them this way.
 func (f File) Groups() (standard, extended []string) {
 	for k := range f.Tags {
 		if len(FieldsOf(f.Format, k)) > 0 {
@@ -261,10 +402,7 @@ func (f File) Groups() (standard, extended []string) {
 		return slices.IndexFunc(fields, func(x Field) bool { return x.Name == fs[0].Name })
 	}
 	slices.SortFunc(standard, func(a, b string) int {
-		if d := rank(a) - rank(b); d != 0 {
-			return d
-		}
-		return strings.Compare(a, b)
+		return cmp.Or(rank(a)-rank(b), strings.Compare(a, b))
 	})
 	slices.Sort(extended)
 	return standard, extended

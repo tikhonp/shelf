@@ -29,47 +29,41 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/web"
 )
 
-// Covers.
 const (
-	// coverMax is the longest side of an embedded cover. The folder's
-	// cover file keeps the upload's size.
-	coverMax = 1000
-	// uploadLimit is the largest cover upload.
-	uploadLimit = 32 << 20
-	// judgeTimeout bounds one ffmpeg check of a picture.
-	judgeTimeout = 20 * time.Second
-	// uploadKeep is how long an upload no change uses stays in the store.
-	uploadKeep = 24 * time.Hour
+	coverMax      = 1000
+	uploadLimit   = 32 << 20
+	judgeTimeout  = 20 * time.Second
+	uploadKeep    = 24 * time.Hour
+	judgeCacheMax = 4096
+	BadCover      = Kind("bad_cover")
 )
 
-// BadCover is an opened album's cover that ffmpeg can't decode. The walk
-// reads no picture bytes, so the album list doesn't have it.
-const BadCover Kind = "bad_cover"
+var (
+	coverID         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	coverName       = regexp.MustCompile(`(?i)^cover\.(jpe?g|png|gif|webp|bmp|avif)$`)
+	storeExts       = []string{".jpg", ".png", ".bin"}
+	errCorrupt      = errors.New("ffmpeg can't decode the picture")
+	errCoverChanged = errors.New("library: cover changed during read")
+)
 
-// BodyLimits lets a cover upload and a Save with long lyrics past the
-// platform's 1 MiB.
 func (*Module) BodyLimits() map[string]int64 {
 	return map[string]int64{"/api/library/covers": uploadLimit, "/api/library/albums/:id/save": 8 << 20}
 }
 
-// coverStore keeps cover images under /data by the SHA-256 of their bytes:
-// uploads, the embedded copies shelf makes of them, and every cover a
-// change replaced, so an undo can put it back.
 type coverStore struct{ dir string }
 
-var coverID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+func hashOf(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 
-func hashOf(b []byte) string {
-	s := sha256.Sum256(b)
-	return hex.EncodeToString(s[:])
+func storeExt(b []byte) string {
+	if ext := map[string]string{"image/jpeg": ".jpg", "image/png": ".png"}[http.DetectContentType(b)]; ext != "" {
+		return ext
+	}
+	return ".bin"
 }
 
-// put stores an image and gives its ID. It takes any bytes, because a
-// cover a change replaces may be in any format, or damaged.
 func (cs coverStore) put(b []byte) (string, error) {
 	id := hashOf(b)
-	ext := storeExt(b)
-	p := filepath.Join(cs.dir, id+ext)
+	p := filepath.Join(cs.dir, id+storeExt(b))
 	if _, err := os.Stat(p); err == nil {
 		return id, nil
 	}
@@ -80,8 +74,7 @@ func (cs coverStore) put(b []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = tmp.Write(b)
-	if err == nil {
+	if _, err = tmp.Write(b); err == nil {
 		err = tmp.Sync()
 	}
 	if cerr := tmp.Close(); err == nil {
@@ -96,17 +89,6 @@ func (cs coverStore) put(b []byte) (string, error) {
 	return id, err
 }
 
-// storeExt names a stored image's file by its format.
-func storeExt(b []byte) string {
-	if ext, ok := map[string]string{"image/jpeg": ".jpg", "image/png": ".png"}[http.DetectContentType(b)]; ok {
-		return ext
-	}
-	return ".bin"
-}
-
-var storeExts = []string{".jpg", ".png", ".bin"}
-
-// exists reports whether an image with id is in the store.
 func (cs coverStore) exists(id string) bool {
 	if !coverID.MatchString(id) {
 		return false
@@ -119,25 +101,20 @@ func (cs coverStore) exists(id string) bool {
 	return false
 }
 
-// get reads an image by its ID.
 func (cs coverStore) get(id string) ([]byte, error) {
 	if !coverID.MatchString(id) {
 		return nil, errNotFound
 	}
 	for _, ext := range storeExts {
-		b, err := os.ReadFile(filepath.Join(cs.dir, id+ext))
-		if err == nil {
+		if b, err := os.ReadFile(filepath.Join(cs.dir, id+ext)); err == nil {
 			return b, nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
 	}
 	return nil, errNotFound
 }
 
-// sweep removes images no change refers to, except uploads younger than
-// uploadKeep, which may still be saved.
 func (cs coverStore) sweep(used map[string]bool, now time.Time) (int, error) {
 	entries, err := os.ReadDir(cs.dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -152,18 +129,15 @@ func (cs coverStore) sweep(used map[string]bool, now time.Time) (int, error) {
 		if !coverID.MatchString(id) || used[id] {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || now.Sub(info.ModTime()) < uploadKeep {
-			continue
-		}
-		if err := os.Remove(filepath.Join(cs.dir, e.Name())); err == nil {
-			n++
+		if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) >= uploadKeep {
+			if os.Remove(filepath.Join(cs.dir, e.Name())) == nil {
+				n++
+			}
 		}
 	}
 	return n, nil
 }
 
-// coverHash is a front cover's store ID, "" for none.
 func coverHash(b []byte) string {
 	if b == nil {
 		return ""
@@ -171,7 +145,6 @@ func coverHash(b []byte) string {
 	return hashOf(b)
 }
 
-// imageInfo is what the editor shows of a cover.
 type imageInfo struct {
 	ID     string `json:"id"`
 	MIME   string `json:"mime"`
@@ -192,9 +165,6 @@ func inspect(b []byte) (imageInfo, error) {
 	return imageInfo{ID: hashOf(b), MIME: mime, Width: cfg.Width, Height: cfg.Height, Size: len(b)}, nil
 }
 
-// embedded is the copy of a cover that goes into the files: the cover
-// itself up to coverMax on its longest side, else a copy scaled down to it
-// in the same format.
 func embedded(b []byte) ([]byte, error) {
 	info, err := inspect(b)
 	if err != nil {
@@ -207,12 +177,7 @@ func embedded(b []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: the image can't be read: %w", tagio.ErrRefused, err)
 	}
-	w, h := info.Width, info.Height
-	if w >= h {
-		w, h = coverMax, max(1, h*coverMax/w)
-	} else {
-		w, h = max(1, w*coverMax/h), coverMax
-	}
+	w, h := fitDimensions(info.Width, info.Height, coverMax)
 	dst := shrink(src, w, h)
 	var out bytes.Buffer
 	if info.MIME == "image/png" {
@@ -223,26 +188,8 @@ func embedded(b []byte) ([]byte, error) {
 	return out.Bytes(), err
 }
 
-// embeddedCover returns the coverMax-scaled embedded copy of full, memoized in
-// memory by uploadID so repeated plans and previews do not re-decode large covers.
-func (m *Module) embeddedCover(uploadID string, full []byte) ([]byte, error) {
-	if uploadID != "" && m.embCache != nil {
-		if b, ok := m.embCache.get(uploadID); ok {
-			return b.data, nil
-		}
-	}
-	emb, err := embedded(full)
-	if err != nil {
-		return nil, err
-	}
-	if uploadID != "" && m.embCache != nil {
-		m.embCache.put(uploadID, thumbBlob{data: emb})
-	}
-	return emb, nil
-}
-
-// shrink scales src down to w by h, each pixel the average of the source
-// pixels it covers.
+// shrink scales src down to w by h, each pixel the straight-channel average of
+// the source pixels it covers, preserving persisted embedded-cover hashes.
 func shrink(src image.Image, w, h int) *image.NRGBA {
 	b := src.Bounds()
 	sw, sh := b.Dx(), b.Dy()
@@ -265,17 +212,20 @@ func shrink(src image.Image, w, h int) *image.NRGBA {
 	return dst
 }
 
-// errCorrupt is a picture ffmpeg can't decode cleanly.
-var errCorrupt = errors.New("ffmpeg can't decode the picture")
-
-const judgeCacheMax = 4096
-
-// judge has ffmpeg decode a picture. Any error it prints makes the picture
-// corrupt, as a truncated JPEG makes ffmpeg say "overread" and still exit 0.
-// An error without errCorrupt is ffmpeg that didn't run. Memoizes valid and
-// corrupt verdicts by ffmpeg binary and picture SHA-256.
-func (m *Module) judge(ctx context.Context, b []byte) error {
-	return m.judgeHash(ctx, hashOf(b), b)
+func (m *Module) embeddedCover(uploadID string, full []byte) ([]byte, error) {
+	if uploadID != "" && m.embCache != nil {
+		if b, ok := m.embCache.get(uploadID); ok {
+			return b.data, nil
+		}
+	}
+	emb, err := embedded(full)
+	if err != nil {
+		return nil, err
+	}
+	if uploadID != "" && m.embCache != nil {
+		m.embCache.put(uploadID, thumbBlob{data: emb})
+	}
+	return emb, nil
 }
 
 type judgeFileVerdict struct {
@@ -283,38 +233,23 @@ type judgeFileVerdict struct {
 	msg  string
 }
 
-func (m *Module) lookupJudge(key string) (string, bool) {
-	m.judgeMu.Lock()
-	defer m.judgeMu.Unlock()
-	if m.judgeRes == nil {
-		return "", false
-	}
-	msg, ok := m.judgeRes[key]
-	return msg, ok
-}
-
-func (m *Module) lookupJudgeFile(key string) (judgeFileVerdict, bool) {
-	m.judgeMu.Lock()
-	defer m.judgeMu.Unlock()
-	if m.judgeFileRes == nil {
-		return judgeFileVerdict{}, false
-	}
-	v, ok := m.judgeFileRes[key]
-	return v, ok
-}
+func (m *Module) judge(ctx context.Context, b []byte) error { return m.judgeHash(ctx, hashOf(b), b) }
 
 func (m *Module) judgeHash(ctx context.Context, h string, b []byte) error {
 	key := m.FFmpeg + "\x00" + h
-	if msg, ok := m.lookupJudge(key); ok {
-		if msg == "" {
+	m.judgeMu.Lock()
+	msg, ok := m.judgeRes[key]
+	m.judgeMu.Unlock()
+	if ok {
+		switch msg {
+		case "":
 			return nil
-		}
-		if msg == "\x00" {
+		case "\x00":
 			return errCorrupt
+		default:
+			return fmt.Errorf("%w: %s", errCorrupt, msg)
 		}
-		return fmt.Errorf("%w: %s", errCorrupt, msg)
 	}
-
 	jctx, cancel := context.WithTimeout(ctx, judgeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(jctx, m.FFmpeg, "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "null", "-")
@@ -322,52 +257,36 @@ func (m *Module) judgeHash(ctx context.Context, h string, b []byte) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	// Never cache a verdict when the caller canceled or the timeout killed ffmpeg.
 	if jctx.Err() != nil {
 		return jctx.Err()
 	}
-	if msg := strings.TrimSpace(stderr.String()); msg != "" {
-		line, _, _ := strings.Cut(msg, "\n")
-		m.cacheJudge(key, line)
+	put := func(v string) {
+		m.judgeMu.Lock()
+		if m.judgeRes == nil {
+			m.judgeRes = map[string]string{}
+		}
+		if len(m.judgeRes) >= judgeCacheMax {
+			clear(m.judgeRes)
+		}
+		m.judgeRes[key] = v
+		m.judgeMu.Unlock()
+	}
+	if out := strings.TrimSpace(stderr.String()); out != "" {
+		line, _, _ := strings.Cut(out, "\n")
+		put(line)
 		return fmt.Errorf("%w: %s", errCorrupt, line)
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		m.cacheJudge(key, "\x00")
+		put("\x00")
 		return errCorrupt
 	}
 	if err == nil {
-		m.cacheJudge(key, "")
+		put("")
 	}
 	return err
 }
 
-func (m *Module) cacheJudge(key, msg string) {
-	m.judgeMu.Lock()
-	defer m.judgeMu.Unlock()
-	if m.judgeRes == nil {
-		m.judgeRes = map[string]string{}
-	}
-	if len(m.judgeRes) >= judgeCacheMax {
-		clear(m.judgeRes)
-	}
-	m.judgeRes[key] = msg
-}
-
-func (m *Module) cacheJudgeFile(key string, v judgeFileVerdict) {
-	m.judgeMu.Lock()
-	defer m.judgeMu.Unlock()
-	if m.judgeFileRes == nil {
-		m.judgeFileRes = map[string]judgeFileVerdict{}
-	}
-	if len(m.judgeFileRes) >= judgeCacheMax {
-		clear(m.judgeFileRes)
-	}
-	m.judgeFileRes[key] = v
-}
-
-// albumCovers are an album's pictures: the cover files of its folders, then
-// each different embedded front cover, by where they came from.
 func (m *Module) albumCovers(folder string, paths []string) (from []string, pics [][]byte) {
 	return m.albumCoversFor(folder, paths, paths)
 }
@@ -375,9 +294,11 @@ func (m *Module) albumCovers(folder string, paths []string) (from []string, pics
 func (m *Module) albumCoversFor(folder string, allPaths, frontPaths []string) (from []string, pics [][]byte) {
 	seen := map[string]bool{}
 	add := func(src string, b []byte) {
-		if b != nil && !seen[hashOf(b)] {
-			seen[hashOf(b)] = true
-			from, pics = append(from, src), append(pics, b)
+		if b != nil {
+			if h := hashOf(b); !seen[h] {
+				seen[h] = true
+				from, pics = append(from, src), append(pics, b)
+			}
 		}
 	}
 	for _, dir := range albumFolders(folder, allPaths) {
@@ -386,12 +307,10 @@ func (m *Module) albumCoversFor(folder string, allPaths, frontPaths []string) (f
 			continue
 		}
 		for _, name := range m.folderCovers(dir) {
-			rel := path.Join(dir, name)
-			if checker.ignored(rel) {
-				continue
-			}
-			if b, err := os.ReadFile(m.abs(rel)); err == nil {
-				add(rel, b)
+			if rel := path.Join(dir, name); !checker.ignored(rel) {
+				if b, err := os.ReadFile(m.abs(rel)); err == nil {
+					add(rel, b)
+				}
 			}
 		}
 	}
@@ -405,32 +324,20 @@ func (m *Module) albumCoversFor(folder string, allPaths, frontPaths []string) (f
 	return from, pics
 }
 
-// badCoversFor names the pictures of an album that ffmpeg can't decode. A
-// missing ffmpeg judges nothing.
 func (m *Module) badCoversFor(ctx context.Context, folder string, allPaths, frontPaths []string) []string {
 	var bad []string
 	seen := map[string]bool{}
-	judgeBytes := func(src string, b []byte) bool {
-		if b == nil {
-			return true
+	cacheFile := func(key string, v judgeFileVerdict) {
+		m.judgeMu.Lock()
+		if m.judgeFileRes == nil {
+			m.judgeFileRes = map[string]judgeFileVerdict{}
 		}
-		h := hashOf(b)
-		if seen[h] {
-			return true
+		if len(m.judgeFileRes) >= judgeCacheMax {
+			clear(m.judgeFileRes)
 		}
-		seen[h] = true
-		err := m.judgeHash(ctx, h, b)
-		if errors.Is(err, errCorrupt) {
-			bad = append(bad, src)
-			return true
-		}
-		if err != nil {
-			m.log.Warn("library: judge a cover", "error", err)
-			return false
-		}
-		return true
+		m.judgeFileRes[key] = v
+		m.judgeMu.Unlock()
 	}
-
 	for _, dir := range albumFolders(folder, allPaths) {
 		checker, skipAll := ignoreForDir(m.root, dir)
 		if skipAll {
@@ -442,22 +349,19 @@ func (m *Module) badCoversFor(ctx context.Context, folder string, allPaths, fron
 				continue
 			}
 			abs := m.abs(rel)
-			// Fast path: check cached verdict by stable file stamp (dev, ino,
-			// size, mtime, ctime outside the racily-clean window) before
-			// reading multi-megabyte cover files from disk.
-			var statKey string
-			var stampBefore string
+			var statKey, stampBefore string
 			if st, err := os.Stat(abs); err == nil && st.Mode().IsRegular() {
 				if stamp, stable := tagio.FileStamp(st); stable {
-					stampBefore = stamp
-					statKey = m.FFmpeg + "\x00" + abs + "\x00" + stamp
-					if v, ok := m.lookupJudgeFile(statKey); ok {
-						if seen[v.hash] {
-							continue
-						}
-						seen[v.hash] = true
-						if v.msg != "" {
-							bad = append(bad, rel)
+					stampBefore, statKey = stamp, m.FFmpeg+"\x00"+abs+"\x00"+stamp
+					m.judgeMu.Lock()
+					v, ok := m.judgeFileRes[statKey]
+					m.judgeMu.Unlock()
+					if ok {
+						if !seen[v.hash] {
+							seen[v.hash] = true
+							if v.msg != "" {
+								bad = append(bad, rel)
+							}
 						}
 						continue
 					}
@@ -481,32 +385,39 @@ func (m *Module) badCoversFor(ctx context.Context, folder string, allPaths, fron
 			}
 			if errors.Is(err, errCorrupt) {
 				if canCache {
-					m.cacheJudgeFile(statKey, judgeFileVerdict{hash: h, msg: err.Error()})
+					cacheFile(statKey, judgeFileVerdict{hash: h, msg: err.Error()})
 				}
 				bad = append(bad, rel)
 			} else if err != nil {
 				m.log.Warn("library: judge a cover", "error", err)
 				return nil
 			} else if canCache {
-				m.cacheJudgeFile(statKey, judgeFileVerdict{hash: h})
+				cacheFile(statKey, judgeFileVerdict{hash: h})
 			}
 		}
 	}
 	sorted := slices.Clone(frontPaths)
 	slices.Sort(sorted)
 	for _, p := range sorted {
-		if b, err := tagio.FrontCover(m.abs(p)); err == nil {
-			if !judgeBytes(p, b) {
-				return nil
-			}
+		b, err := tagio.FrontCover(m.abs(p))
+		if err != nil || b == nil {
+			continue
+		}
+		h := hashOf(b)
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		if err := m.judgeHash(ctx, h, b); errors.Is(err, errCorrupt) {
+			bad = append(bad, p)
+		} else if err != nil {
+			m.log.Warn("library: judge a cover", "error", err)
+			return nil
 		}
 	}
 	return bad
 }
 
-// repair finds a cover to stage in place of a damaged one: the first of the
-// album's pictures ffmpeg decodes, else the damaged one decoded as far as
-// it goes and written again as a JPEG.
 func (m *Module) repair(c *echo.Context) error {
 	id, err := idParam(c, "album")
 	if err != nil {
@@ -556,8 +467,6 @@ func (m *Module) repair(c *echo.Context) error {
 	return c.JSON(http.StatusCreated, info)
 }
 
-// reencode has ffmpeg decode what it can of a picture and write it again as
-// a JPEG.
 func (m *Module) reencode(ctx context.Context, b []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, judgeTimeout)
 	defer cancel()
@@ -572,19 +481,11 @@ func (m *Module) reencode(ctx context.Context, b []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// coverName matches the cover files a cover edit replaces.
-var coverName = regexp.MustCompile(`(?i)^cover\.(jpe?g|png|gif|webp|bmp|avif)$`)
-
-// damaged reports whether ffmpeg can't decode a file. A missing ffmpeg
-// judges nothing damaged.
 func (m *Module) damaged(ctx context.Context, rel string) bool {
 	b, err := os.ReadFile(m.abs(rel))
 	return err == nil && errors.Is(m.judge(ctx, b), errCorrupt)
 }
 
-// folderCoversErr lists the cover files of a folder, by name. A missing folder
-// has no cover files; other read errors are returned so callers do not treat
-// an unreadable folder as empty.
 func (m *Module) folderCoversErr(folder string) ([]string, error) {
 	entries, err := os.ReadDir(m.abs(folder))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -602,13 +503,11 @@ func (m *Module) folderCoversErr(folder string) ([]string, error) {
 	return out, nil
 }
 
-// folderCovers lists the cover files of a folder, by name.
 func (m *Module) folderCovers(folder string) []string {
 	out, _ := m.folderCoversErr(folder)
 	return out
 }
 
-// fileHash is the hash of a file's bytes, or "" when it isn't there.
 func fileHash(p string) (string, []byte, error) {
 	b, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -620,7 +519,6 @@ func fileHash(p string) (string, []byte, error) {
 	return hashOf(b), b, nil
 }
 
-// upload stores a cover the editor sends as the raw body.
 func (m *Module) upload(c *echo.Context) error {
 	b, err := io.ReadAll(c.Request().Body)
 	if err != nil {
@@ -664,10 +562,6 @@ func etagHasWildcard(inm string) bool {
 	return false
 }
 
-// errCoverChanged signals that a cover file changed between stat and read so
-// the handler retries with the new identity instead of caching mismatched bytes.
-var errCoverChanged = errors.New("library: cover changed during read")
-
 func (m *Module) coverClock() time.Time {
 	if m.thumbs != nil {
 		return m.thumbs.clock()
@@ -675,8 +569,28 @@ func (m *Module) coverClock() time.Time {
 	return time.Now()
 }
 
-// getCover serves a stored cover, optionally downscaled via ?size=. Its ID is
-// its hash, so it never changes.
+// sendCoverBlob writes a cover or thumbnail response with ETag/Cache-Control and 304 handling.
+func sendCoverBlob(c *echo.Context, inm string, wildcard bool, etag, cc string, data []byte, mime string, fallback bool) error {
+	h := c.Response().Header()
+	if fallback {
+		h.Set("Cache-Control", "private, no-cache")
+		if wildcard {
+			return c.NoContent(http.StatusNotModified)
+		}
+		return c.Blob(http.StatusOK, mime, data)
+	}
+	h.Set("Cache-Control", cc)
+	if etag != "" {
+		h.Set("ETag", etag)
+		if web.ETagMatches(inm, etag) {
+			return c.NoContent(http.StatusNotModified)
+		}
+	} else if wildcard {
+		return c.NoContent(http.StatusNotModified)
+	}
+	return c.Blob(http.StatusOK, mime, data)
+}
+
 func (m *Module) getCover(c *echo.Context) error {
 	bucket, err := parseCoverSize(c)
 	if err != nil {
@@ -689,36 +603,21 @@ func (m *Module) getCover(c *echo.Context) error {
 	inm := strings.Join(c.Request().Header.Values("If-None-Match"), ",")
 	wildcard := etagHasWildcard(inm)
 	etag := coverETag(id, bucket)
+	const cc = "private, max-age=31536000, immutable"
 	if (bucket <= 0 || !wildcard) && web.ETagMatches(inm, etag) {
-		h := c.Response().Header()
-		h.Set("Cache-Control", "private, max-age=31536000, immutable")
-		h.Set("ETag", etag)
+		c.Response().Header().Set("Cache-Control", cc)
+		c.Response().Header().Set("ETag", etag)
 		return c.NoContent(http.StatusNotModified)
 	}
 	if bucket > 0 && m.thumbs != nil {
-		blob, err := m.thumbs.get(c.Request().Context(), "stored:"+id, bucket, func() ([]byte, error) {
-			return m.covers.get(id)
-		}, m.FFmpeg)
+		blob, err := m.thumbs.get(c.Request().Context(), "stored:"+id, bucket, func() ([]byte, error) { return m.covers.get(id) }, m.FFmpeg)
 		if errors.Is(err, errNotFound) {
 			return echo.NewHTTPError(http.StatusNotFound, "no such cover")
 		}
 		if err != nil {
 			return err
 		}
-		h := c.Response().Header()
-		if blob.fallback {
-			h.Set("Cache-Control", "private, no-cache")
-			if wildcard {
-				return c.NoContent(http.StatusNotModified)
-			}
-			return c.Blob(http.StatusOK, blob.mime, blob.data)
-		}
-		h.Set("Cache-Control", "private, max-age=31536000, immutable")
-		h.Set("ETag", etag)
-		if wildcard {
-			return c.NoContent(http.StatusNotModified)
-		}
-		return c.Blob(http.StatusOK, blob.mime, blob.data)
+		return sendCoverBlob(c, inm, wildcard, etag, cc, blob.data, blob.mime, blob.fallback)
 	}
 	b, err := m.covers.get(id)
 	if errors.Is(err, errNotFound) {
@@ -727,16 +626,9 @@ func (m *Module) getCover(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	h := c.Response().Header()
-	h.Set("Cache-Control", "private, max-age=31536000, immutable")
-	h.Set("ETag", etag)
-	return c.Blob(http.StatusOK, detectImageMIME(b), b)
+	return sendCoverBlob(c, inm, wildcard, etag, cc, b, detectImageMIME(b), false)
 }
 
-// albumCover serves the cover Navidrome shows for an album: the first
-// folder image its cover priority names, else a track's embedded cover.
-// Optional ?size= serves a cached downscaled thumbnail; ?v=<cover_v> matching
-// the current cover fingerprint allows immutable browser caching.
 func (m *Module) albumCover(c *echo.Context) error {
 	bucket, err := parseCoverSize(c)
 	if err != nil {
@@ -762,19 +654,18 @@ func (m *Module) albumCover(c *echo.Context) error {
 	wildcard := etagHasWildcard(inm)
 	reqV := c.QueryParam("v")
 	rules := m.currentRules()
-	paths := pathsOf(files)
-	dirs := albumFolders(row.Folder, paths)
+	dirs := albumFolders(row.Folder, pathsOf(files))
+	now := m.coverClock()
 
-	serveCover := func(version string, load func() ([]byte, error)) (bool, error) {
+	serveStable := func(version string, load func() ([]byte, error)) (bool, error) {
 		etag := coverETag(version, bucket)
 		cc := "private, no-cache"
 		if reqV != "" && reqV == version {
 			cc = "private, max-age=31536000, immutable"
 		}
 		if !wildcard && web.ETagMatches(inm, etag) {
-			h := c.Response().Header()
-			h.Set("Cache-Control", cc)
-			h.Set("ETag", etag)
+			c.Response().Header().Set("Cache-Control", cc)
+			c.Response().Header().Set("ETag", etag)
 			return true, c.NoContent(http.StatusNotModified)
 		}
 		var data []byte
@@ -791,92 +682,79 @@ func (m *Module) albumCover(c *echo.Context) error {
 			data, mime, fallback = blob.data, blob.mime, blob.fallback
 		} else {
 			b, err := load()
-			if errors.Is(err, errNotFound) {
+			if errors.Is(err, errNotFound) || (err == nil && len(b) == 0) {
 				return false, nil
 			}
 			if err != nil {
 				return false, err
 			}
-			if len(b) == 0 {
-				return false, nil
-			}
 			data, mime = b, detectImageMIME(b)
 		}
-		h := c.Response().Header()
-		if fallback {
-			h.Set("Cache-Control", "private, no-cache")
-			if wildcard {
-				return true, c.NoContent(http.StatusNotModified)
-			}
-			return true, c.Blob(http.StatusOK, mime, data)
-		}
-		if web.ETagMatches(inm, etag) {
-			h.Set("Cache-Control", cc)
-			h.Set("ETag", etag)
-			return true, c.NoContent(http.StatusNotModified)
-		}
-		h.Set("Cache-Control", cc)
-		h.Set("ETag", etag)
-		return true, c.Blob(http.StatusOK, mime, data)
+		return true, sendCoverBlob(c, inm, wildcard, etag, cc, data, mime, fallback)
 	}
 
-	serveUncached := func(raw []byte) error {
+	serveDirect := func(raw []byte, unstable bool) error {
 		if len(raw) == 0 {
 			return echo.NewHTTPError(http.StatusNotFound, "the album has no cover")
 		}
-		data, mime := raw, detectImageMIME(raw)
-		if bucket > 0 {
-			data, mime, _ = renderThumb(ctx, raw, bucket, m.FFmpeg)
-		}
-		c.Response().Header().Set("Cache-Control", "private, no-cache")
-		if wildcard {
-			return c.NoContent(http.StatusNotModified)
-		}
-		return c.Blob(http.StatusOK, mime, data)
-	}
-
-	serveUnstable := func(raw []byte) error {
-		if len(raw) == 0 {
-			return echo.NewHTTPError(http.StatusNotFound, "the album has no cover")
-		}
-		contentHash := hashOf(raw)
-		etag := coverETag(contentHash[:16], bucket)
-		h := c.Response().Header()
-		if (bucket <= 0 || !wildcard) && web.ETagMatches(inm, etag) {
-			h.Set("Cache-Control", "private, no-cache")
-			h.Set("ETag", etag)
-			return c.NoContent(http.StatusNotModified)
-		}
-		data, mime := raw, detectImageMIME(raw)
-		fallback := false
-		if bucket > 0 && m.thumbs != nil {
-			blob, err := m.thumbs.get(ctx, "content:"+contentHash, bucket, func() ([]byte, error) {
-				return raw, nil
-			}, m.FFmpeg)
-			if err != nil {
-				return err
-			}
-			data, mime, fallback = blob.data, blob.mime, blob.fallback
-		} else if bucket > 0 {
-			var cacheable bool
-			data, mime, cacheable = renderThumb(ctx, raw, bucket, m.FFmpeg)
-			fallback = !cacheable
-		}
-		h.Set("Cache-Control", "private, no-cache")
-		if fallback {
-			if wildcard {
+		var etag string
+		var contentHash string
+		if unstable {
+			contentHash = hashOf(raw)
+			etag = coverETag(contentHash[:16], bucket)
+			if (bucket <= 0 || !wildcard) && web.ETagMatches(inm, etag) {
+				c.Response().Header().Set("Cache-Control", "private, no-cache")
+				c.Response().Header().Set("ETag", etag)
 				return c.NoContent(http.StatusNotModified)
 			}
-			return c.Blob(http.StatusOK, mime, data)
 		}
-		h.Set("ETag", etag)
-		if wildcard {
-			return c.NoContent(http.StatusNotModified)
+		data, mime, fallback := raw, detectImageMIME(raw), false
+		if bucket > 0 {
+			if unstable && m.thumbs != nil {
+				blob, err := m.thumbs.get(ctx, "content:"+contentHash, bucket, func() ([]byte, error) { return raw, nil }, m.FFmpeg)
+				if err != nil {
+					return err
+				}
+				data, mime, fallback = blob.data, blob.mime, blob.fallback
+			} else {
+				var cacheable bool
+				data, mime, cacheable = renderThumb(ctx, raw, bucket, m.FFmpeg)
+				fallback = !cacheable
+			}
 		}
-		return c.Blob(http.StatusOK, mime, data)
+		return sendCoverBlob(c, inm, wildcard, etag, "private, no-cache", data, mime, fallback)
 	}
 
-	now := m.coverClock()
+	tryCandidate := func(kind, rel string, readRaw func() ([]byte, error), readChecked func(idBefore string) ([]byte, error)) (bool, error) {
+		abs := m.abs(rel)
+		for attempt := range 2 {
+			st, err := os.Stat(abs)
+			if err != nil || !st.Mode().IsRegular() {
+				return false, nil
+			}
+			if _, stable := tagio.FileStampAt(st, now); !stable {
+				b, err := readRaw()
+				if err != nil || len(b) == 0 {
+					return false, nil
+				}
+				return true, serveDirect(b, true)
+			}
+			idBefore := tagio.FileIdentity(st)
+			served, err := serveStable(coverVersion(kind, rel, idBefore), func() ([]byte, error) { return readChecked(idBefore) })
+			if errors.Is(err, errCoverChanged) {
+				if attempt == 0 {
+					continue
+				}
+				if b, rErr := readRaw(); rErr == nil && len(b) > 0 {
+					return true, serveDirect(b, false)
+				}
+				return false, nil
+			}
+			return served, err
+		}
+		return false, nil
+	}
+
 	names := map[string][]string{}
 	for _, dir := range dirs {
 		names[dir] = m.folderImageNames(dir)
@@ -884,63 +762,33 @@ func (m *Module) albumCover(c *echo.Context) error {
 	for _, p := range rules.CoverNames() {
 		for _, dir := range dirs {
 			for _, name := range names[dir] {
-				if ok, _ := path.Match(p, strings.ToLower(name)); ok {
-					rel := path.Join(dir, name)
-					abs := m.abs(rel)
-					for attempt := range 2 {
-						st, err := os.Stat(abs)
-						if err != nil || !st.Mode().IsRegular() {
-							break
-						}
-						if _, stable := tagio.FileStampAt(st, now); !stable {
-							b, err := os.ReadFile(abs)
-							if err != nil || len(b) == 0 {
-								break
-							}
-							return serveUnstable(b)
-						}
-						idBefore := tagio.FileIdentity(st)
-						version := coverVersion("file", rel, idBefore)
-						served, err := serveCover(version, func() ([]byte, error) {
-							fh, err := os.Open(abs)
-							if err != nil {
-								return nil, errNotFound
-							}
-							defer func() { _ = fh.Close() }()
-							stOpen, err := fh.Stat()
-							if err != nil || !stOpen.Mode().IsRegular() {
-								return nil, errNotFound
-							}
-							if tagio.FileIdentity(stOpen) != idBefore {
-								return nil, errCoverChanged
-							}
-							b, err := io.ReadAll(fh)
-							if err != nil {
-								return nil, errNotFound
-							}
-							stAfter, err := fh.Stat()
-							if err != nil || tagio.FileIdentity(stAfter) != idBefore {
-								return nil, errCoverChanged
-							}
-							return b, nil
-						})
-						if errors.Is(err, errCoverChanged) {
-							if attempt == 0 {
-								continue
-							}
-							if b, rErr := os.ReadFile(abs); rErr == nil && len(b) > 0 {
-								return serveUncached(b)
-							}
-							break
-						}
-						if err != nil {
-							return err
-						}
-						if served {
-							return nil
-						}
-						break
+				if ok, _ := path.Match(p, strings.ToLower(name)); !ok {
+					continue
+				}
+				rel := path.Join(dir, name)
+				abs := m.abs(rel)
+				served, err := tryCandidate("file", rel, func() ([]byte, error) { return os.ReadFile(abs) }, func(idBefore string) ([]byte, error) {
+					fh, err := os.Open(abs)
+					if err != nil {
+						return nil, errNotFound
 					}
+					defer func() { _ = fh.Close() }()
+					if stOpen, err := fh.Stat(); err != nil || !stOpen.Mode().IsRegular() {
+						return nil, errNotFound
+					} else if tagio.FileIdentity(stOpen) != idBefore {
+						return nil, errCoverChanged
+					}
+					b, err := io.ReadAll(fh)
+					if err != nil {
+						return nil, errNotFound
+					}
+					if stAfter, err := fh.Stat(); err != nil || tagio.FileIdentity(stAfter) != idBefore {
+						return nil, errCoverChanged
+					}
+					return b, nil
+				})
+				if err != nil || served {
+					return err
 				}
 			}
 		}
@@ -950,54 +798,24 @@ func (m *Module) albumCover(c *echo.Context) error {
 		slices.SortFunc(sorted, func(a, b *file) int { return strings.Compare(a.Path, b.Path) })
 		for _, f := range sorted {
 			abs := m.abs(f.Path)
-			for attempt := range 2 {
-				st, err := os.Stat(abs)
-				if err != nil || !st.Mode().IsRegular() {
-					break
+			served, err := tryCandidate("embed", f.Path, func() ([]byte, error) { return tagio.FrontCover(abs) }, func(idBefore string) ([]byte, error) {
+				b, err := tagio.FrontCover(abs)
+				if err != nil || len(b) == 0 {
+					return nil, errNotFound
 				}
-				if _, stable := tagio.FileStampAt(st, now); !stable {
-					b, err := tagio.FrontCover(abs)
-					if err != nil || len(b) == 0 {
-						break
-					}
-					return serveUnstable(b)
+				if stAfter, err := os.Stat(abs); err != nil || tagio.FileIdentity(stAfter) != idBefore {
+					return nil, errCoverChanged
 				}
-				idBefore := tagio.FileIdentity(st)
-				version := coverVersion("embed", f.Path, idBefore)
-				served, err := serveCover(version, func() ([]byte, error) {
-					b, err := tagio.FrontCover(abs)
-					if err != nil || len(b) == 0 {
-						return nil, errNotFound
-					}
-					stAfter, sErr := os.Stat(abs)
-					if sErr != nil || tagio.FileIdentity(stAfter) != idBefore {
-						return nil, errCoverChanged
-					}
-					return b, nil
-				})
-				if errors.Is(err, errCoverChanged) {
-					if attempt == 0 {
-						continue
-					}
-					if b, rErr := tagio.FrontCover(abs); rErr == nil && len(b) > 0 {
-						return serveUncached(b)
-					}
-					break
-				}
-				if err != nil {
-					return err
-				}
-				if served {
-					return nil
-				}
-				break
+				return b, nil
+			})
+			if err != nil || served {
+				return err
 			}
 		}
 	}
 	return echo.NewHTTPError(http.StatusNotFound, "the album has no cover")
 }
 
-// shownCover is the cover Navidrome shows for an album, or nil.
 func (m *Module) shownCover(folder string, files []*file) []byte {
 	rules := m.currentRules()
 	paths := pathsOf(files)
@@ -1028,7 +846,6 @@ func (m *Module) shownCover(folder string, files []*file) []byte {
 	return nil
 }
 
-// folderImageNames lists a folder's image files with their own case.
 func (m *Module) folderImageNames(folder string) []string {
 	checker, skipAll := ignoreForDir(m.root, folder)
 	if skipAll {

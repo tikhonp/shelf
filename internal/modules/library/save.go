@@ -23,40 +23,21 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/jobs"
 )
 
-// WriteJob is the job of every tag write.
-const WriteJob = "library.write"
-
-// Limits of a Save request.
 const (
-	maxEdits = 2000
+	WriteJob           = "library.write"
+	maxEdits           = 2000
+	ConfirmSplit       = "split"
+	ConfirmMerge       = "merge"
+	ConfirmArtist      = "album_artist"
+	ConfirmSharedCover = "shared_cover"
 )
 
-// The Navidrome changes a Save asks the owner to confirm, because a star or
-// a rating moves or stays behind.
-const (
-	ConfirmSplit  = "split"
-	ConfirmMerge  = "merge"
-	ConfirmArtist = "album_artist"
-)
-
-// ConfirmSharedCover is a cover edit that also changes the albums sharing
-// its release folder, because Navidrome shows a folder's cover file for
-// every album in it.
-const ConfirmSharedCover = "shared_cover"
-
-// saveBody is a Save as the editor sends it. Each track names the
-// revision the editor loaded, so a file another tool changed since is a
-// conflict.
 type saveBody struct {
 	Tracks  []trackEdits `json:"tracks"`
 	Confirm []string     `json:"confirm"`
-	// Cover changes the album's cover. It needs every track of the album.
-	Cover *coverEdit `json:"cover"`
+	Cover   *coverEdit   `json:"cover"`
 }
 
-// coverEdit replaces the album's cover with an upload, or deletes it. Each
-// goes to the folder's cover file and to the front cover of every track
-// that has one, or of every track with EveryTrack.
 type coverEdit struct {
 	Upload      string `json:"upload"`
 	Delete      bool   `json:"delete"`
@@ -70,43 +51,30 @@ type trackEdits struct {
 	Edits    []editJSON `json:"edits"`
 }
 
-// editJSON is one tagio.Edit: a field, which changes every key that feeds
-// it, or a raw key. No values removes the tag.
 type editJSON struct {
 	Field  string   `json:"field,omitempty"`
 	Key    string   `json:"key,omitempty"`
 	Values []string `json:"values"`
-	// Anchor is the MusicBrainz release an accepted suggestion of a release
-	// field came from. A typed value has none.
-	Anchor string `json:"anchor,omitempty"`
+	Anchor string   `json:"anchor,omitempty"`
 }
 
-func (e editJSON) edit() tagio.Edit {
-	return tagio.Edit{Field: e.Field, Key: e.Key, Values: e.Values}
-}
+func (e editJSON) edit() tagio.Edit { return tagio.Edit{Field: e.Field, Key: e.Key, Values: e.Values} }
 
-// warning is a Navidrome change the owner confirms before a Save runs.
 type warning struct {
 	Kind    string `json:"kind"`
 	Message string `json:"message"`
 }
 
-// refusal is a Save shelf won't run, with the track it stopped at.
 type refusal struct {
-	Error  string `json:"error"`
-	Reason string `json:"reason"`
-	Track  int64  `json:"track,omitempty"`
-	// Field or Key names the edit a file refused, so the editor shows the
-	// refusal on that row.
-	Field   string    `json:"field,omitempty"`
-	Key     string    `json:"key,omitempty"`
-	Confirm []warning `json:"confirm,omitempty"`
-	// Conflicts are the keys an undo or redo can't restore.
+	Error     string         `json:"error"`
+	Reason    string         `json:"reason"`
+	Track     int64          `json:"track,omitempty"`
+	Field     string         `json:"field,omitempty"`
+	Key       string         `json:"key,omitempty"`
+	Confirm   []warning      `json:"confirm,omitempty"`
 	Conflicts []conflictJSON `json:"conflicts,omitempty"`
 }
 
-// save checks a Save against the files as they are now, asks for the
-// confirmations it needs, and queues its write.
 func (m *Module) save(c *echo.Context) error {
 	id, err := idParam(c, "album")
 	if err != nil {
@@ -119,7 +87,11 @@ func (m *Module) save(c *echo.Context) error {
 	if len(b.Tracks) == 0 {
 		return echo.NewHTTPError(http.StatusBadRequest, "a save names at least one track")
 	}
-	if countEdits(b) > maxEdits {
+	edits := 0
+	for _, t := range b.Tracks {
+		edits += len(t.Edits)
+	}
+	if edits > maxEdits {
 		return echo.NewHTTPError(http.StatusBadRequest, "a save holds up to "+strconv.Itoa(maxEdits)+" edits")
 	}
 	if _, msg := saveAnchor(b); msg != "" {
@@ -160,23 +132,11 @@ func (m *Module) save(c *echo.Context) error {
 	return c.JSON(http.StatusAccepted, m.changeJSON(ctx, cr))
 }
 
-func countEdits(b saveBody) int {
-	n := 0
-	for _, t := range b.Tracks {
-		n += len(t.Edits)
-	}
-	return n
-}
-
-// plannedSave is a Save that passed every check but the confirmations:
-// what its job writes, the writer's plan, and the warnings to confirm.
 type plannedSave struct {
 	row     albumRow
 	stored  storedChange
 	planned tagio.Result
-	// warns are what Navidrome will do, in the order the editor shows them:
-	// the identity warnings, then the shared cover.
-	warns []warning
+	warns   []warning
 }
 
 func (ps plannedSave) changeRow() (changeRow, error) {
@@ -188,9 +148,6 @@ func (ps plannedSave) changeRow() (changeRow, error) {
 		State: StateQueued, Request: string(req), CreatedAt: db.At(time.Now())}, nil
 }
 
-// saveStop is a Save the checks refused, with the answer the editor gets.
-// plain answers as an ordinary HTTP error, without a reason. unchanged
-// marks a Save the files already hold, which the port tells apart.
 type saveStop struct {
 	status    int
 	body      refusal
@@ -198,10 +155,6 @@ type saveStop struct {
 	unchanged bool
 }
 
-// planSave runs a Save's checks against the files as they are now, without
-// writing a tag. The editor's Save and the library port share it, so both
-// follow one set of rules. It reads files and may store the embedded copy
-// of a new cover, so it never runs inside a transaction.
 func (m *Module) planSave(ctx context.Context, row albumRow, files []*file, b saveBody) (plannedSave, *saveStop, error) {
 	return m.planSaveWithCache(ctx, row, files, b, nil)
 }
@@ -211,7 +164,7 @@ func (m *Module) planSaveWithCache(ctx context.Context, row albumRow, files []*f
 	if msg != "" {
 		return plannedSave{}, &saveStop{status: http.StatusUnprocessableEntity, body: refusal{Error: msg, Reason: ReasonRefused}}, nil
 	}
-	byID := map[int64]*file{}
+	byID := make(map[int64]*file, len(files))
 	for _, f := range files {
 		byID[f.ID] = f
 	}
@@ -264,8 +217,6 @@ func (m *Module) planSaveWithCache(ctx context.Context, row albumRow, files []*f
 	return plannedSave{row: row, stored: stored, planned: planned, warns: append(warns, shared...)}, nil, nil
 }
 
-// stopFor is the answer to a write the checks stopped, naming the track,
-// or the error itself when it isn't the request's fault.
 func (m *Module) stopFor(err error, trackOf map[string]int64) (plannedSave, *saveStop, error) {
 	reason := reasonOf(err)
 	status := http.StatusConflict
@@ -287,9 +238,6 @@ func (m *Module) stopFor(err error, trackOf map[string]int64) (plannedSave, *sav
 	return plannedSave{}, &saveStop{status: status, body: out}, nil
 }
 
-// saveAnchor is the one release a Save's suggestions came from. Two
-// releases in one Save would leave the album with IDs from both. The
-// message says why a Save can't have one.
 func saveAnchor(b saveBody) (anchor, msg string) {
 	for _, t := range b.Tracks {
 		for _, e := range t.Edits {
@@ -307,15 +255,12 @@ func saveAnchor(b saveBody) (anchor, msg string) {
 	return anchor, ""
 }
 
-// otherRelease finds a track that would end with a MusicBrainz album ID
-// other than the anchor's, so the anchor's release fields would sit beside
-// another release's IDs. Tracks without the ID are fine.
 func (m *Module) otherRelease(files []*file, planned tagio.Result, anchor string) int64 {
 	rules := m.currentRules()
 	after := map[string]string{}
 	for _, pf := range planned.Files {
-		v := rules.View(tagio.File{Path: pf.Path, Format: tagio.FormatOf(pf.Path), Tags: pf.After}, m.rel(pf.Path))
-		after[m.rel(pf.Path)] = v.First("musicbrainz_albumid")
+		rel := m.rel(pf.Path)
+		after[rel] = rules.View(tagio.File{Path: pf.Path, Format: tagio.FormatOf(pf.Path), Tags: pf.After}, rel).First("musicbrainz_albumid")
 	}
 	for _, f := range files {
 		id, ok := after[f.Path]
@@ -329,10 +274,43 @@ func (m *Module) otherRelease(files []*file, planned tagio.Result, anchor string
 	return 0
 }
 
-// planCover adds a cover edit to a Save: a front cover for the tracks and
-// the ops on the cover files. The release folder keeps one cover file,
-// named after the image's format, because Navidrome shows the first it
-// finds.
+func (m *Module) loadCoverEdit(ctx context.Context, ce *coverEdit) (full, emb []byte, donePaths map[string]bool, err error) {
+	if ce.Upload != "" {
+		if full, err = m.covers.get(ce.Upload); err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: no such upload", tagio.ErrRefused)
+		}
+		if emb, err = m.embeddedCover(ce.Upload, full); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if ce.Delete && len(ce.doneChanges) > 0 {
+		if donePaths, err = m.writtenCoverDeletes(ctx, ce.doneChanges); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return full, emb, donePaths, nil
+}
+
+func (m *Module) trackNeedsCoverEdit(abs string, ce *coverEdit, emb []byte, cache *tagio.ReadCache) (bool, error) {
+	tf, err := cacheRead(cache, abs)
+	if err != nil {
+		return false, err
+	}
+	if !tf.HasFrontCover() && (ce.Delete || !ce.EveryTrack) {
+		return false, nil
+	}
+	if ce.Upload != "" && tf.HasFrontCover() {
+		before, err := cacheFrontCover(cache, abs)
+		if err != nil {
+			return false, err
+		}
+		if bytes.Equal(before, emb) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b saveBody, ch *tagio.Change, stored *storedChange, cache *tagio.ReadCache) error {
 	ce := b.Cover
 	refuse := func(msg string) error { return fmt.Errorf("%w: %s", tagio.ErrRefused, msg) }
@@ -342,24 +320,13 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 	if len(b.Tracks) != len(files) {
 		return refuse("a cover edit names every track of the album")
 	}
-	var full, emb []byte
+	full, emb, donePaths, err := m.loadCoverEdit(ctx, ce)
+	if err != nil {
+		return err
+	}
 	embID := ""
 	if ce.Upload != "" {
-		var err error
-		if full, err = m.covers.get(ce.Upload); err != nil {
-			return refuse("no such upload")
-		}
-		if emb, err = m.embeddedCover(ce.Upload, full); err != nil {
-			return err
-		}
 		if embID, err = m.covers.put(emb); err != nil {
-			return err
-		}
-	}
-	var donePaths map[string]bool
-	if ce.Delete && len(ce.doneChanges) > 0 {
-		var err error
-		if donePaths, err = m.writtenCoverDeletes(ctx, ce.doneChanges); err != nil {
 			return err
 		}
 	}
@@ -367,42 +334,17 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 		if ce.Delete && donePaths[stored.Files[i].Path] {
 			continue
 		}
-		var (
-			tf  tagio.File
-			err error
-		)
-		if cache != nil {
-			tf, err = cache.Read(ch.Files[i].Path)
-		} else {
-			tf, err = tagio.Read(ch.Files[i].Path)
-		}
+		need, err := m.trackNeedsCoverEdit(ch.Files[i].Path, ce, emb, cache)
 		if err != nil {
 			return &tagio.FileError{Path: ch.Files[i].Path, Err: err}
 		}
-		if !tf.HasFrontCover() && (ce.Delete || !ce.EveryTrack) {
-			continue
+		if need {
+			ch.Files[i].Cover = &tagio.Cover{Data: emb}
+			stored.Files[i].Cover = &storedCover{ID: embID}
 		}
-		if ce.Upload != "" && tf.HasFrontCover() {
-			var before []byte
-			if cache != nil {
-				before, err = cache.FrontCover(ch.Files[i].Path)
-			} else {
-				before, err = tagio.FrontCover(ch.Files[i].Path)
-			}
-			if err != nil {
-				return &tagio.FileError{Path: ch.Files[i].Path, Err: err}
-			}
-			if bytes.Equal(before, emb) {
-				continue
-			}
-		}
-		ch.Files[i].Cover = &tagio.Cover{Data: emb}
-		stored.Files[i].Cover = &storedCover{ID: embID}
 	}
-	// The writer checks each track's folder, and a disc album's release
-	// folder may hold no track.
-	release := m.abs(row.Folder)
-	if busy := m.writer(nil).Busy; busy != nil && busy(release) {
+	busy := m.writer(nil).Busy
+	if release := m.abs(row.Folder); busy != nil && busy(release) {
 		return &tagio.FileError{Path: release, Err: tagio.ErrBusy}
 	}
 	target, rels, err := m.coverFolderTargets(ctx, row, files, ce, full)
@@ -422,7 +364,7 @@ func (m *Module) planCover(ctx context.Context, row albumRow, files []*file, b s
 		if op.ID == op.Was {
 			continue
 		}
-		if busy := m.writer(nil).Busy; busy != nil && busy(filepath.Dir(abs)) {
+		if busy != nil && busy(filepath.Dir(abs)) {
 			return &tagio.FileError{Path: abs, Err: tagio.ErrBusy}
 		}
 		if err := tagio.CheckFile(abs, os.Getuid()); err != nil {
@@ -443,10 +385,7 @@ func (m *Module) coverFolderTargets(ctx context.Context, row albumRow, files []*
 			return "", nil, &tagio.FileError{Path: m.abs(dir), Err: err}
 		}
 		for _, name := range names {
-			// A disc folder's cover is that disc's art in Navidrome, and the
-			// release folder's cover outranks it for the album. Delete takes
-			// it too, or Navidrome falls back to it. A replace takes it only
-			// when it's damaged, or bad_cover would never clear.
+			// Replace disc-folder covers only when damaged; Delete removes them so Navidrome doesn't fall back.
 			if rel := path.Join(dir, name); dir == row.Folder || ce.Delete || m.damaged(ctx, rel) {
 				rels = append(rels, rel)
 			}
@@ -458,27 +397,13 @@ func (m *Module) coverFolderTargets(ctx context.Context, row albumRow, files []*
 	return target, rels, nil
 }
 
-// writtenCoverDeletes returns the relative paths of audio files whose front
-// cover removal already landed in one of the given non-undone changes.
 func (m *Module) writtenCoverDeletes(ctx context.Context, changeIDs []int64) (map[string]bool, error) {
-	if len(changeIDs) == 0 {
-		return nil, nil
-	}
-	q, args, err := sqlx.In(`SELECT DISTINCT f.path
-		FROM library_change_files f
+	paths, err := selectIn[string](ctx, m.store.db.R, `SELECT DISTINCT f.path FROM library_change_files f
 		JOIN library_changes c ON c.id = f.change_id
-		WHERE f.change_id IN (?) AND c.undone = 0 AND f.kind = ? AND f.written = 1
-			AND f.cover_before != '' AND f.cover_after = ''`,
+		WHERE f.change_id IN (?) AND c.undone = 0 AND f.kind = ? AND f.written = 1 AND f.cover_before != '' AND f.cover_after = ''`,
 		changeIDs, fileAudio)
-	if err != nil {
+	if err != nil || len(paths) == 0 {
 		return nil, err
-	}
-	var paths []string
-	if err := m.store.db.R.SelectContext(ctx, &paths, q, args...); err != nil {
-		return nil, err
-	}
-	if len(paths) == 0 {
-		return nil, nil
 	}
 	out := make(map[string]bool, len(paths))
 	for _, p := range paths {
@@ -487,59 +412,23 @@ func (m *Module) writtenCoverDeletes(ctx context.Context, changeIDs []int64) (ma
 	return out, nil
 }
 
-// coverMatches reports whether every album track and folder cover already holds
-// ce without touching disk or running writeability checks.
 func (m *Module) coverMatches(ctx context.Context, row albumRow, files []*file, ce *coverEdit, cache *tagio.ReadCache) (bool, error) {
 	if (ce.Upload == "") == !ce.Delete {
 		return false, nil
 	}
-	var full, emb []byte
-	if ce.Upload != "" {
-		var err error
-		if full, err = m.covers.get(ce.Upload); err != nil {
+	full, emb, donePaths, err := m.loadCoverEdit(ctx, ce)
+	if err != nil {
+		if errors.Is(err, tagio.ErrRefused) {
 			return false, nil
 		}
-		if emb, err = m.embeddedCover(ce.Upload, full); err != nil {
-			return false, err
-		}
-	}
-	var donePaths map[string]bool
-	if ce.Delete && len(ce.doneChanges) > 0 {
-		var err error
-		if donePaths, err = m.writtenCoverDeletes(ctx, ce.doneChanges); err != nil {
-			return false, err
-		}
+		return false, err
 	}
 	for _, f := range files {
 		if ce.Delete && donePaths[f.Path] {
 			continue
 		}
-		abs := m.abs(f.Path)
-		var (
-			tf  tagio.File
-			err error
-		)
-		if cache != nil {
-			tf, err = cache.Read(abs)
-		} else {
-			tf, err = tagio.Read(abs)
-		}
-		if err != nil {
-			return false, nil
-		}
-		if !tf.HasFrontCover() && (ce.Delete || !ce.EveryTrack) {
-			continue
-		}
-		if ce.Delete || !tf.HasFrontCover() {
-			return false, nil
-		}
-		var before []byte
-		if cache != nil {
-			before, err = cache.FrontCover(abs)
-		} else {
-			before, err = tagio.FrontCover(abs)
-		}
-		if err != nil || !bytes.Equal(before, emb) {
+		need, err := m.trackNeedsCoverEdit(m.abs(f.Path), ce, emb, cache)
+		if err != nil || need {
 			return false, nil
 		}
 	}
@@ -563,8 +452,6 @@ func (m *Module) coverMatches(ctx context.Context, row albumRow, files []*file, 
 	return true, nil
 }
 
-// sharedCover is the warning of a Save that changes cover files the other
-// albums of its release folder show too.
 func (m *Module) sharedCover(ctx context.Context, row albumRow, stored storedChange) ([]warning, error) {
 	if len(stored.Folder) == 0 {
 		return nil, nil
@@ -589,15 +476,12 @@ func (m *Module) sharedCover(ctx context.Context, row albumRow, stored storedCha
 		"%d other albums share this folder, and Navidrome shows the folder's cover for them too, so this changes their covers.", others)}}, nil
 }
 
-// queueChange stores a change and its write job together.
 func (m *Module) queueChange(ctx context.Context, cr *changeRow, by string) error {
 	return m.queueJob(ctx, cr, by, WriteJob)
 }
 
-// queueJob stores a change and its job of type job together.
 func (m *Module) queueJob(ctx context.Context, cr *changeRow, by, job string) error {
-	err := m.store.db.Write(ctx, func(tx *sqlx.Tx) error { return m.queueJobTx(ctx, tx, cr, by, job) })
-	if err != nil {
+	if err := m.store.db.Write(ctx, func(tx *sqlx.Tx) error { return m.queueJobTx(ctx, tx, cr, by, job) }); err != nil {
 		return err
 	}
 	m.jobs.Kick()
@@ -605,40 +489,26 @@ func (m *Module) queueJob(ctx context.Context, cr *changeRow, by, job string) er
 	return nil
 }
 
-// queueJobTx stores a change and its job in the caller's transaction. The
-// caller kicks the jobs and publishes the change after the commit.
+func hasActiveChange(ctx context.Context, tx *sqlx.Tx, cond string, args ...any) (bool, error) {
+	var n int
+	err := tx.GetContext(ctx, &n, `SELECT count(*) FROM library_changes WHERE `+cond+` AND state IN (?, ?)`, append(args, StateQueued, StateWriting)...)
+	return n > 0, err
+}
+
 func (m *Module) queueJobTx(ctx context.Context, tx *sqlx.Tx, cr *changeRow, by, job string) error {
 	if cr.Target != nil {
-		// Two undos of one save would each check the files as they were.
-		var n int
-		if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM library_changes WHERE target = ? AND state IN (?, ?)`,
-			*cr.Target, StateQueued, StateWriting); err != nil {
-			return err
+		if busy, err := hasActiveChange(ctx, tx, `target = ?`, *cr.Target); err != nil || busy {
+			return cmp.Or(err, errReversing)
 		}
-		if n > 0 {
-			return errReversing
-		}
-		// Another queued or active write on the same album will change file
-		// revisions before this reversal runs.
 		if cr.AlbumID != 0 {
-			if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM library_changes WHERE album_id = ? AND state IN (?, ?)`,
-				cr.AlbumID, StateQueued, StateWriting); err != nil {
-				return err
-			}
-			if n > 0 {
-				return errAlbumWriting
+			if busy, err := hasActiveChange(ctx, tx, `album_id = ?`, cr.AlbumID); err != nil || busy {
+				return cmp.Or(err, errAlbumWriting)
 			}
 		}
 	}
 	if cr.Kind == KindDelete {
-		// A second delete would find the folder gone and fail.
-		var n int
-		if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM library_changes WHERE kind = ? AND folder = ? AND state IN (?, ?)`,
-			KindDelete, cr.Folder, StateQueued, StateWriting); err != nil {
-			return err
-		}
-		if n > 0 {
-			return errDeleting
+		if busy, err := hasActiveChange(ctx, tx, `kind = ? AND folder = ?`, KindDelete, cr.Folder); err != nil || busy {
+			return cmp.Or(err, errDeleting)
 		}
 	}
 	if err := m.store.insertChange(ctx, tx, cr); err != nil {
@@ -653,7 +523,6 @@ func (m *Module) queueJobTx(ctx context.Context, tx *sqlx.Tx, cr *changeRow, by,
 	return err
 }
 
-// refuse answers a write the checks stopped, naming the track.
 func (m *Module) refuse(c *echo.Context, err error, trackOf map[string]int64) error {
 	_, stop, err := m.stopFor(err, trackOf)
 	if err != nil {
@@ -662,16 +531,11 @@ func (m *Module) refuse(c *echo.Context, err error, trackOf map[string]int64) er
 	return c.JSON(stop.status, stop.body)
 }
 
-// albumFiles is an album of the index with its files, as a write starts.
 type albumFiles struct {
 	row   albumRow
 	files []*file
 }
 
-// identity finds what a write does to its albums in Navidrome. A star and
-// a rating belong to an album ID and an artist name, so moving some tracks,
-// merging into another album and renaming an album artist each lose or
-// move one. A whole-album change keeps them under the new ID.
 func (m *Module) identity(ctx context.Context, albums []albumFiles, planned tagio.Result) ([]warning, error) {
 	rules := m.currentRules()
 	ends := map[string]string{}
@@ -722,15 +586,11 @@ func (m *Module) identity(ctx context.Context, albums []albumFiles, planned tagi
 	if !slices.Equal(before, now) {
 		add(warning{Kind: ConfirmArtist, Message: "This renames the album artist in Navidrome. The old name keeps its star and rating, and an undo brings them back."})
 	}
-	slices.SortStableFunc(out, func(a, b warning) int {
-		order := []string{ConfirmSplit, ConfirmMerge, ConfirmArtist}
-		return slices.Index(order, a.Kind) - slices.Index(order, b.Kind)
-	})
+	order := []string{ConfirmSplit, ConfirmMerge, ConfirmArtist}
+	slices.SortStableFunc(out, func(a, b warning) int { return slices.Index(order, a.Kind) - slices.Index(order, b.Kind) })
 	return out, nil
 }
 
-// confirmed answers 409 with the warnings a request didn't confirm, or
-// reports that it confirmed them all.
 func confirmed(c *echo.Context, warns []warning, confirm []string) (bool, error) {
 	var missing []warning
 	for _, w := range warns {
@@ -753,44 +613,27 @@ func appendNew(ss []string, vs ...string) []string {
 	return ss
 }
 
-// writePayload is the write job's payload. The edits stay in the change's
-// row, since a payload stops at 64 KiB.
 type writePayload struct {
 	Change int64 `json:"change"`
 }
 
-// JobTypes is the write job, on the tags queue, one write at a time.
 func (m *Module) JobTypes() []jobs.Type {
-	return []jobs.Type{{
-		Name: WriteJob, Queue: jobs.QueueTags, MaxAttempts: 1,
-		Steps: []jobs.Step{{Name: "write", Run: m.write}},
-	}, {
-		Name: DeleteJob, Queue: jobs.QueueTags, MaxAttempts: 1,
-		Steps: []jobs.Step{{Name: "delete", Run: m.deleteStep}, {Name: "navidrome", Run: m.navidromeStep}},
-	}, {
-		Name: RunJob, Queue: jobs.QueueTags, MaxAttempts: 1, OnFailed: m.runFailed, OnCancelled: m.runCancelled,
-		Steps: []jobs.Step{{Name: "album", Run: m.runSlice}},
-	}, {
-		Name: AnalyzeJob, Queue: jobs.QueueAnalysis, MaxAttempts: 1, OnFailed: m.runFailed,
-		Steps: []jobs.Step{{Name: "album", Run: m.analyzeSlice}},
-	}, {
-		Name: FingerprintJob, Queue: jobs.QueueAnalysis, MaxAttempts: 1, Quiet: true,
-		Steps: []jobs.Step{{Name: "listen", Run: m.fingerprint}},
-	}, {
-		Name: RetentionJob, Queue: jobs.QueueSystem, MaxAttempts: 1, Quiet: true,
-		Steps: []jobs.Step{{Name: "trim", Run: m.retain}},
-	}}
+	return []jobs.Type{
+		{Name: WriteJob, Queue: jobs.QueueTags, MaxAttempts: 1, Steps: []jobs.Step{{Name: "write", Run: m.write}}},
+		{Name: DeleteJob, Queue: jobs.QueueTags, MaxAttempts: 1, Steps: []jobs.Step{{Name: "delete", Run: m.deleteStep}, {Name: "navidrome", Run: m.navidromeStep}}},
+		{Name: RunJob, Queue: jobs.QueueTags, MaxAttempts: 1, OnFailed: m.runFailed, OnCancelled: m.runCancelled, Steps: []jobs.Step{{Name: "album", Run: m.runSlice}}},
+		{Name: AnalyzeJob, Queue: jobs.QueueAnalysis, MaxAttempts: 1, OnFailed: m.runFailed, Steps: []jobs.Step{{Name: "album", Run: m.analyzeSlice}}},
+		{Name: FingerprintJob, Queue: jobs.QueueAnalysis, MaxAttempts: 1, Quiet: true, Steps: []jobs.Step{{Name: "listen", Run: m.fingerprint}}},
+		{Name: RetentionJob, Queue: jobs.QueueSystem, MaxAttempts: 1, Quiet: true, Steps: []jobs.Step{{Name: "trim", Run: m.retain}}},
+	}
 }
 
-// Schedules trims the history at 05:15, after the platform's own retention.
 func (*Module) Schedules() []jobs.Schedule {
 	return []jobs.Schedule{{Name: RetentionJob, At: "05:15", Request: func(context.Context) (jobs.Request, error) {
 		return jobs.Request{Type: RetentionJob}, nil
 	}}}
 }
 
-// write runs a queued change. A change a stop cut off is settled from the
-// files. A write that the checks stopped fails its change, not the job.
 func (m *Module) write(ctx context.Context, r *jobs.Run) error {
 	var p writePayload
 	if err := r.Payload(&p); err != nil {
@@ -817,8 +660,6 @@ func (m *Module) write(ctx context.Context, r *jobs.Run) error {
 	return nil
 }
 
-// writeChange writes a queued change and records how it went. A write that
-// the checks stopped fails its change and answers nil.
 func (m *Module) writeChange(ctx context.Context, c changeRow, log *jobs.Logger) error {
 	var sc storedChange
 	if err := json.Unmarshal([]byte(c.Request), &sc); err != nil {
@@ -833,8 +674,6 @@ func (m *Module) writeChange(ctx context.Context, c changeRow, log *jobs.Logger)
 	}
 	bg := context.WithoutCancel(ctx)
 	if !j.begun && werr == nil {
-		// Nothing in the audio files is left to change: another tool made
-		// the same change, or only the folder's cover changes.
 		if _, err := j.Begin(bg, tagio.Result{}); err != nil {
 			werr = err
 		}
@@ -859,9 +698,6 @@ func (m *Module) writeChange(ctx context.Context, c changeRow, log *jobs.Logger)
 	return nil
 }
 
-// prepare builds the writer's change from a stored one. It reads each cover
-// to write from the store and keeps every cover it replaces there, so an
-// undo can put it back, and checks the folder's cover files.
 func (m *Module) prepare(ctx context.Context, sc storedChange) (tagio.Change, map[string]coverRecord, error) {
 	var ch tagio.Change
 	covers := map[string]coverRecord{}
@@ -892,13 +728,11 @@ func (m *Module) prepare(ctx context.Context, sc storedChange) (tagio.Change, ma
 				}
 				cv.beforeDesc = pic.Description
 			}
-			// The writer keeps a replaced cover's description.
-			switch {
-			case data == nil:
-			case old != nil:
-				cv.afterDesc = cv.beforeDesc
-			default:
+			if data != nil {
 				cv.afterDesc = f.Cover.Description
+				if old != nil {
+					cv.afterDesc = cv.beforeDesc
+				}
 			}
 			covers[f.Path] = cv
 		}
@@ -930,14 +764,9 @@ func (m *Module) prepare(ctx context.Context, sc storedChange) (tagio.Change, ma
 	return ch, covers, nil
 }
 
-// writeFolder writes a change's folder cover files once its audio files
-// are replaced, the new cover first, so a failure never leaves the folder
-// without one.
 func (m *Module) writeFolder(ctx context.Context, j *journal) error {
 	ops := slices.Clone(j.folder)
-	slices.SortStableFunc(ops, func(a, b folderOp) int {
-		return cmp.Compare(boolInt(a.ID == ""), boolInt(b.ID == ""))
-	})
+	slices.SortStableFunc(ops, func(a, b folderOp) int { return cmp.Compare(boolInt(a.ID == ""), boolInt(b.ID == "")) })
 	busy := m.writer(nil).Busy
 	for _, op := range ops {
 		abs := m.abs(op.Path)
@@ -975,19 +804,7 @@ func boolInt(b bool) int {
 	return 0
 }
 
-// afterWrite tells the editor how a change ended, and asks Navidrome and
-// the index to read the files.
-func (m *Module) afterWrite(ctx context.Context, id int64) {
-	ctx = context.WithoutCancel(ctx)
-	c, err := m.store.change(ctx, m.store.db.R, id)
-	if err != nil {
-		m.log.Error("library: read a change", "change", id, "error", err)
-		return
-	}
-	m.publishChange(ctx, c)
-	if c.State == StateFailed {
-		return
-	}
+func (m *Module) triggerScan(ctx context.Context) {
 	m.Kick()
 	if scan := m.scanner(); scan != nil {
 		if err := scan(ctx); err != nil {
@@ -996,24 +813,33 @@ func (m *Module) afterWrite(ctx context.Context, id int64) {
 	}
 }
 
+func (m *Module) afterWrite(ctx context.Context, id int64) {
+	ctx = context.WithoutCancel(ctx)
+	c, err := m.store.change(ctx, m.store.db.R, id)
+	if err != nil {
+		m.log.Error("library: read a change", "change", id, "error", err)
+		return
+	}
+	m.publishChange(ctx, c)
+	if c.State != StateFailed {
+		m.triggerScan(ctx)
+	}
+}
+
 func (m *Module) abs(rel string) string { return filepath.Join(m.root, filepath.FromSlash(rel)) }
 
 func (m *Module) rel(abs string) string {
-	rel, err := filepath.Rel(m.root, abs)
-	if err != nil {
-		return abs
+	if rel, err := filepath.Rel(m.root, abs); err == nil {
+		return filepath.ToSlash(rel)
 	}
-	return filepath.ToSlash(rel)
+	return abs
 }
 
-// writer is a tagio.Writer that keeps out of the folders downloads work in.
 func (m *Module) writer(j tagio.Journal) *tagio.Writer {
 	w := tagio.NewWriter()
 	m.mu.Lock()
 	w.Busy = m.busy
 	m.mu.Unlock()
-	if j != nil {
-		w.Journal = j
-	}
+	w.Journal = j
 	return w
 }

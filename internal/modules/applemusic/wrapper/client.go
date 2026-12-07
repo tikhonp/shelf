@@ -1,7 +1,4 @@
-// Package wrapper calls the shelf-wrapper container: the supervisor's
-// control API, for the wrapper's state and sign-in, and wrapper-lite's own
-// /status, for the account's storefront. The protocol is in
-// internal/wrapperapi.
+// Package wrapper calls the shelf-wrapper container: control API and wrapper-lite /status.
 package wrapper
 
 import (
@@ -19,23 +16,10 @@ import (
 	"github.com/tikhonp/shelf/internal/wrapperapi"
 )
 
-// Client calls one shelf-wrapper container.
-type Client struct {
-	control *url.URL
-	lite    *url.URL
-	token   config.Secret
-	http    *http.Client
-}
+const maxAnswer = 4 << 20
 
-// New returns a client. hc should have a timeout: every call here is short.
-func New(control, lite *url.URL, token config.Secret, hc *http.Client) *Client {
-	return &Client{control: control, lite: lite, token: token, http: hc}
-}
-
-// ErrUnreachable is a call that got no answer.
 var ErrUnreachable = errors.New("the wrapper does not answer")
 
-// APIError is an answer of the control API that isn't 2xx.
 type APIError struct {
 	Status  int
 	Message string
@@ -45,8 +29,15 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("wrapper answered %d: %s", e.Status, e.Message)
 }
 
-// maxAnswer bounds an answer; the log is the largest, at 1,000 lines.
-const maxAnswer = 4 << 20
+type Client struct {
+	control, lite *url.URL
+	token         config.Secret
+	http          *http.Client
+}
+
+func New(control, lite *url.URL, token config.Secret, hc *http.Client) *Client {
+	return &Client{control: control, lite: lite, token: token, http: hc}
+}
 
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, body, out any) error {
 	u := c.control.JoinPath(path)
@@ -95,44 +86,34 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, body
 	return nil
 }
 
-// State reads the wrapper's state.
+func (c *Client) status(ctx context.Context, method, path string, body any) (wrapperapi.Status, error) {
+	var st wrapperapi.Status
+	err := c.do(ctx, method, path, nil, body, &st)
+	return st, err
+}
+
 func (c *Client) State(ctx context.Context) (wrapperapi.Status, error) {
-	var st wrapperapi.Status
-	err := c.do(ctx, http.MethodGet, wrapperapi.PathState, nil, nil, &st)
-	return st, err
+	return c.status(ctx, http.MethodGet, wrapperapi.PathState, nil)
 }
 
-// Login starts a sign-in. The password goes to the supervisor and nowhere
-// else.
 func (c *Client) Login(ctx context.Context, username, password string) (wrapperapi.Status, error) {
-	var st wrapperapi.Status
-	err := c.do(ctx, http.MethodPost, wrapperapi.PathLogin, nil, wrapperapi.LoginRequest{Username: username, Password: password}, &st)
-	return st, err
+	return c.status(ctx, http.MethodPost, wrapperapi.PathLogin, wrapperapi.LoginRequest{Username: username, Password: password})
 }
 
-// Code sends the 2FA code.
 func (c *Client) Code(ctx context.Context, code string) (wrapperapi.Status, error) {
-	var st wrapperapi.Status
-	err := c.do(ctx, http.MethodPost, wrapperapi.PathCode, nil, wrapperapi.CodeRequest{Code: code}, &st)
-	return st, err
+	return c.status(ctx, http.MethodPost, wrapperapi.PathCode, wrapperapi.CodeRequest{Code: code})
 }
 
-// Restart starts service mode again.
 func (c *Client) Restart(ctx context.Context) (wrapperapi.Status, error) {
-	var st wrapperapi.Status
-	err := c.do(ctx, http.MethodPost, wrapperapi.PathRestart, nil, nil, &st)
-	return st, err
+	return c.status(ctx, http.MethodPost, wrapperapi.PathRestart, nil)
 }
 
-// Log reads the kept log lines after line n.
 func (c *Client) Log(ctx context.Context, after int64) (wrapperapi.LogPage, error) {
 	var p wrapperapi.LogPage
 	err := c.do(ctx, http.MethodGet, wrapperapi.PathLog, url.Values{"after": {strconv.FormatInt(after, 10)}}, nil, &p)
 	return p, err
 }
 
-// Regions reads wrapper-lite's GET /status: the account's regions, empty
-// when nobody is signed in.
 func (c *Client) Regions(ctx context.Context) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.lite.JoinPath("status").String(), nil)
 	if err != nil {

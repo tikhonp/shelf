@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,16 +39,12 @@ func New(statuses Statuses) *Module { return &Module{statuses: statuses} }
 func (*Module) Name() string      { return "catalog" }
 func (*Module) Migrations() fs.FS { return nil }
 
-// Init keeps the registry and the logger.
 func (m *Module) Init(d module.Deps) error {
-	m.on = d.Cfg.DownloadsEnabled
-	m.sources, m.log = d.Sources, d.Log
+	m.on, m.sources, m.log = d.Cfg.DownloadsEnabled, d.Sources, d.Log
 	return nil
 }
 
-// Routes serves /api/sources, /api/search, /api/resolve and /api/items when
-// downloads are on. With them off nothing is registered, so those paths answer
-// the platform's 404.
+// Routes serves /api/sources, /api/search, /api/resolve and /api/items when downloads are on.
 func (m *Module) Routes(api *echo.Group) {
 	if !m.on {
 		return
@@ -58,8 +55,11 @@ func (m *Module) Routes(api *echo.Group) {
 	api.GET("/items/:source/:kind/:id", m.item)
 }
 
-// healthWait bounds a source's Health, which should answer at once.
-const healthWait = 2 * time.Second
+const (
+	healthWait   = 2 * time.Second
+	defaultLimit = 20
+	maxLimit     = 100
+)
 
 // SourceJSON is one source in /api/sources.
 type SourceJSON struct {
@@ -82,20 +82,17 @@ type Capabilities struct {
 func (m *Module) listSources(c *echo.Context) error {
 	out := []SourceJSON{}
 	for _, s := range m.sources.All() {
-		j := SourceJSON{ID: s.ID(), Name: s.Name(), Enabled: source.IsEnabled(s), Formats: []source.Format{},
-			Capabilities: Capabilities{Search: []source.Kind{}}}
-		if _, ok := s.(source.LinkParser); ok {
-			j.Capabilities.Links = true
+		_, hasLinks := s.(source.LinkParser)
+		_, hasResolve := s.(source.Resolver)
+		j := SourceJSON{
+			ID: s.ID(), Name: s.Name(), Enabled: source.IsEnabled(s), Formats: []source.Format{},
+			Capabilities: Capabilities{Links: hasLinks, Search: []source.Kind{}, Resolve: hasResolve},
 		}
 		if sr, ok := s.(source.Searcher); ok {
 			j.Capabilities.Search = sr.SearchKinds()
 		}
-		if _, ok := s.(source.Resolver); ok {
-			j.Capabilities.Resolve = true
-		}
 		if dl, ok := s.(source.Downloader); ok {
-			j.Capabilities.Download = true
-			j.Formats = dl.Formats()
+			j.Capabilities.Download, j.Formats = true, dl.Formats()
 		}
 		if j.Enabled {
 			ctx, cancel := context.WithTimeout(c.Request().Context(), healthWait)
@@ -109,7 +106,6 @@ func (m *Module) listSources(c *echo.Context) error {
 	return c.JSON(http.StatusOK, out)
 }
 
-// enabled finds a switched-on source, or answers 422.
 func (m *Module) enabled(id string) (source.Source, error) {
 	s, ok := m.sources.Get(id)
 	if !ok {
@@ -120,12 +116,6 @@ func (m *Module) enabled(id string) (source.Source, error) {
 	}
 	return s, nil
 }
-
-// Search limits.
-const (
-	defaultLimit = 20
-	maxLimit     = 100
-)
 
 func (m *Module) search(c *echo.Context) error {
 	id := c.QueryParam("source")
@@ -159,11 +149,7 @@ func (m *Module) search(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusUnprocessableEntity, s.Name()+" can't search")
 	}
 	kinds := sr.SearchKinds()
-	known := false
-	for _, k := range kinds {
-		known = known || k == q.Kind
-	}
-	if !known {
+	if !slices.Contains(kinds, q.Kind) {
 		names := make([]string, len(kinds))
 		for i, k := range kinds {
 			names[i] = string(k)
@@ -186,8 +172,6 @@ func (m *Module) search(c *echo.Context) error {
 	return c.JSON(http.StatusOK, page)
 }
 
-// sourceError hides a source's error from the client, which may hold a
-// URL with a token, and logs it.
 func (m *Module) sourceError(ctx context.Context, s source.Source, what string, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -206,18 +190,20 @@ func (m *Module) sourceError(ctx context.Context, s source.Source, what string, 
 	return echo.NewHTTPError(http.StatusBadGateway, s.Name()+" "+what+" failed")
 }
 
-type resolveBody struct {
-	URL string `json:"url"`
-}
-
 func (m *Module) resolve(c *echo.Context) error {
-	var b resolveBody
-	if err := json.NewDecoder(c.Request().Body).Decode(&b); err != nil || strings.TrimSpace(b.URL) == "" {
+	var b struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(c.Request().Body).Decode(&b); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "send {\"url\"}")
 	}
-	ref, s, ok := m.sources.ParseLink(strings.TrimSpace(b.URL))
+	u := strings.TrimSpace(b.URL)
+	if u == "" {
+		return echo.NewHTTPError(http.StatusBadRequest, "send {\"url\"}")
+	}
+	ref, s, ok := m.sources.ParseLink(u)
 	if !ok {
-		if _, refused := m.sources.RefusedLink(strings.TrimSpace(b.URL)); refused {
+		if _, refused := m.sources.RefusedLink(u); refused {
 			return echo.NewHTTPError(http.StatusUnprocessableEntity, source.RefusedLinkText)
 		}
 		return echo.NewHTTPError(http.StatusUnprocessableEntity, "link not from a known source")
@@ -254,9 +240,6 @@ func (m *Module) answerItem(c *echo.Context, s source.Source, ref source.Ref) er
 	return c.JSON(http.StatusOK, it)
 }
 
-// mark sets the status of items, their tracks and their sections' items,
-// in one lookup. A failing lookup leaves them unmarked: the catalog still
-// answers.
 func (m *Module) mark(ctx context.Context, items ...*source.Item) {
 	if m.statuses == nil || len(items) == 0 {
 		return

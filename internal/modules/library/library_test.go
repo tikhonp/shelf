@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/labstack/echo/v5"
+	"github.com/tikhonp/shelf/internal/modules/library/musicbrainz"
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
 	"github.com/tikhonp/shelf/internal/platform/config"
 	"github.com/tikhonp/shelf/internal/platform/db"
@@ -24,6 +26,7 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/module"
 	"github.com/tikhonp/shelf/internal/platform/testwait"
 	"github.com/tikhonp/shelf/internal/platform/web"
+	"github.com/tikhonp/shelf/internal/source"
 	"go.senan.xyz/taglib"
 )
 
@@ -701,11 +704,430 @@ func TestWalkWithNothingNewWritesNothing(t *testing.T) {
 	}
 	r.walk()
 	if got := r.albums("").Albums[0].Title; got != "marked" {
-		t.Errorf("a walk with nothing new rewrote the albums: %q", got)
+		t.Errorf("walk with nothing new rewrote albums: %q", got)
 	}
 	r.add("folk/Blue/02.flac", "track.flac", blue("2", nil))
 	r.walk()
 	if got := r.albums("").Albums[0].Title; got != "Blue" {
-		t.Errorf("a new track left the album as %q", got)
+		t.Errorf("new track left album as %q", got)
+	}
+}
+
+func tagged(over map[string][]string) map[string][]string {
+	t := map[string][]string{
+		"TITLE": {"Track"}, "ARTIST": {"Joni Mitchell"}, "ALBUMARTIST": {"Joni Mitchell"}, "ALBUMARTISTS": {"Joni Mitchell"},
+		"ALBUM": {"Blue"}, "TRACKNUMBER": {"1"}, "DATE": {"1971"}, "RELEASEDATE": {"1971-06-22"}, "REPLAYGAIN_TRACK_GAIN": {"-6 dB"},
+	}
+	for k, v := range over {
+		if v == nil {
+			delete(t, k)
+		} else {
+			t[k] = v
+		}
+	}
+	return t
+}
+
+func factsOf(t *testing.T, rel string, tags map[string][]string) facts {
+	t.Helper()
+	return read(tagio.DefaultRules(), tagio.File{Format: tagio.FormatOf(rel), Tags: tags}, rel)
+}
+
+func kinds(is []Issue) []Kind {
+	out := make([]Kind, len(is))
+	for i, x := range is {
+		out[i] = x.Kind
+	}
+	return out
+}
+
+func issue(is []Issue, k Kind) (Issue, bool) {
+	for _, x := range is {
+		if x.Kind == k {
+			return x, true
+		}
+	}
+	return Issue{}, false
+}
+
+func indexed(t *testing.T, tracks map[string]map[string][]string) []*file {
+	t.Helper()
+	var out []*file
+	for rel, tags := range tracks {
+		out = append(out, &file{Path: rel, Size: 100, FirstSeen: time.Unix(int64(len(out)), 0).UTC(), Facts: factsOf(t, rel, tags)})
+	}
+	return out
+}
+
+func TestFactsChecksAndGrouping(t *testing.T) {
+	t.Parallel()
+	fc := factsOf(t, "folk/Blue/01.flac", tagged(nil))
+	if fc.Issues != nil || fc.Album != "Blue" || fc.AlbumArtist != "Joni Mitchell" || fc.Year != 1971 || fc.Track != 1 || fc.AlbumKey != "blue" {
+		t.Fatalf("facts %+v", fc)
+	}
+	for _, c := range []struct {
+		name   string
+		tags   map[string][]string
+		want   Kind
+		fields []string
+	}{
+		{"missing tags", tagged(map[string][]string{"TITLE": nil, "TRACKNUMBER": nil}), MissingTag, []string{"title", "track"}},
+		{"stale alias", tagged(map[string][]string{"ALBUM ARTIST": {"Joni"}}), TagsDisagree, []string{"albumartist"}},
+		{"reissue year", tagged(map[string][]string{"DATE": {"1984"}, "ORIGINALDATE": {"1958"}}), ReissueYear, []string{"originaldate", "recordingdate", "releasedate"}},
+		{"no release date", tagged(map[string][]string{"RELEASEDATE": nil}), NoReleaseDate, []string{"releasedate"}},
+		{"artist over-split", tagged(map[string][]string{"ARTIST": {"Crosby; Stills"}, "MUSICBRAINZ_ARTISTID": {"6b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11"}}), ArtistSplit, []string{"artist"}},
+		{"album artists without IDs", tagged(map[string][]string{"ALBUMARTISTS": {"A", "B"}, "MUSICBRAINZ_ALBUMARTISTID": {"6b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11"}}), ArtistSplit, []string{"albumartist"}},
+		{"no album artists", tagged(map[string][]string{"ALBUMARTISTS": nil}), GuideAlbumArtists, []string{"albumartists"}},
+		{"no replaygain", tagged(map[string][]string{"REPLAYGAIN_TRACK_GAIN": nil}), GuideReplayGain, []string{"replaygain_track_gain"}},
+	} {
+		is := factsOf(t, "a/b.flac", c.tags).Issues
+		if got, ok := issue(is, c.want); !ok || !slices.Equal(got.Fields, c.fields) || len(is) != 1 {
+			t.Errorf("%s: issues %+v", c.name, is)
+		}
+	}
+	if fc := factsOf(t, "a/b.flac", tagged(map[string][]string{"DATE": {"2006"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": nil})); fc.Year != 1958 || slices.Contains(kinds(fc.Issues), ReissueYear) {
+		t.Errorf("legacy dates: year=%d issues=%+v", fc.Year, fc.Issues)
+	}
+	if fc := factsOf(t, "a/b.flac", tagged(map[string][]string{"ARTIST": {"Alpha feat. Beta"}, "MUSICBRAINZ_ARTISTID": {"6b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11", "7b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11"}})); fc.Issues != nil {
+		t.Errorf("valid split: %+v", fc.Issues)
+	}
+
+	// Disc folders merge.
+	files := indexed(t, map[string]map[string][]string{
+		"folk/Blue/CD 1/01.flac": tagged(nil),
+		"folk/Blue/CD 1/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}}),
+		"folk/Blue/CD2/01.flac":  tagged(map[string][]string{"DISCNUMBER": {"2"}}),
+	})
+	albums := group(files, map[string][]string{"folk/Blue": {"cover.jpg"}}, tagio.DefaultRules())
+	if len(albums) != 1 || albums[0].Folder != "folk/Blue" || len(albums[0].Files) != 3 || albums[0].Files[2].Path != "folk/Blue/CD2/01.flac" ||
+		albums[0].Issues != nil || albums[0].Title != "Blue" || albums[0].Artist != "Joni Mitchell" || albums[0].Year != 1971 || albums[0].Size != 300 || !albums[0].Added.Equal(time.Unix(0, 0)) {
+		t.Fatalf("disc merge %+v", albums)
+	}
+
+	// Splits and two releases vs playlists.
+	mb := func(id string) map[string][]string { return tagged(map[string][]string{"MUSICBRAINZ_ALBUMID": {id}}) }
+	splits := group(indexed(t, map[string]map[string][]string{
+		"folk/Blue/CD 1/01.flac": tagged(nil),
+		"folk/Blue/CD 2/01.flac": tagged(map[string][]string{"ALBUMARTIST": {"Joni"}, "ALBUMARTISTS": {"Joni"}, "DISCNUMBER": {"2"}}),
+		"rock/Ten/01.flac":       mb("11111111-1111-1111-1111-111111111111"),
+		"rock/Ten/02.flac":       mb("22222222-2222-2222-2222-222222222222"),
+		"playlists/Mix/01.flac":  tagged(map[string][]string{"ALBUM": {"One"}}),
+		"playlists/Mix/02.flac":  tagged(map[string][]string{"ALBUM": {"Two"}}),
+	}), map[string][]string{}, tagio.DefaultRules())
+	if len(splits) != 6 {
+		t.Fatalf("%d split albums", len(splits))
+	}
+	for _, a := range splits {
+		_, split := issue(a.Issues, SplitAlbum)
+		_, two := issue(a.Issues, TwoReleases)
+		if (a.Folder == "folk/Blue" && (!split || two)) || (a.Folder == "rock/Ten" && (!split || !two)) || (a.Folder == "playlists/Mix" && split) {
+			t.Errorf("%s: %v", a.Folder, kinds(a.Issues))
+		}
+	}
+
+	// Album checks.
+	chk := group(indexed(t, map[string]map[string][]string{
+		"pop/Hits/01.flac": tagged(map[string][]string{"ALBUMARTIST": {"Various Artists"}, "ALBUMARTISTS": nil, "LABEL": {"A"}, "MUSICBRAINZ_RELEASEGROUPID": {"11111111-1111-1111-1111-111111111111"}}),
+		"pop/Hits/02.flac": tagged(map[string][]string{"ALBUMARTIST": {"Various Artists"}, "ALBUMARTISTS": nil, "LABEL": {"B"}, "COMPILATION": {"1"}, "TRACKNUMBER": {"2"}, "MUSICBRAINZ_RELEASEGROUPID": {"22222222-2222-2222-2222-222222222222"}}),
+	}), map[string][]string{}, tagio.DefaultRules())
+	if len(chk) != 1 || !slices.Equal(kinds(chk[0].Issues), []Kind{ValuesDiffer, VariousArtists, TwoReleases, NoCover, GuideAlbumArtists}) || !chk[0].lamp() {
+		t.Fatalf("album checks %+v", chk)
+	}
+	if is, _ := issue(chk[0].Issues, ValuesDiffer); !slices.Equal(is.Fields, []string{"compilation", "recordlabel"}) {
+		t.Errorf("differ %q", is.Fields)
+	}
+
+	// Cover priority + unreadable skipping + quality summary.
+	plain := indexed(t, map[string]map[string][]string{"folk/Blue/01.flac": tagged(nil)})
+	embedded := indexed(t, map[string]map[string][]string{"folk/Blue/01.flac": tagged(nil)})
+	embedded[0].Facts.HasPicture = true
+	noEmb := tagio.NewRules(tagio.NavidromeConfig{CoverArtPriority: "folder.*, external"})
+	for _, c := range []struct {
+		name   string
+		files  []*file
+		images map[string][]string
+		rules  *tagio.Rules
+		want   bool
+	}{
+		{"cover file", plain, map[string][]string{"folk/Blue": {"cover.jpg"}}, tagio.DefaultRules(), true},
+		{"back.jpg", plain, map[string][]string{"folk/Blue": {"back.jpg"}}, tagio.DefaultRules(), false},
+		{"embedded", embedded, nil, tagio.DefaultRules(), true},
+		{"embedded excluded", embedded, nil, noEmb, false},
+		{"folder.png", plain, map[string][]string{"folk/Blue": {"folder.png"}}, noEmb, true},
+		{"cover.jpg excluded", plain, map[string][]string{"folk/Blue": {"cover.jpg"}}, noEmb, false},
+	} {
+		if _, none := issue(group(c.files, c.images, c.rules)[0].Issues, NoCover); none == c.want {
+			t.Errorf("%s: no_cover=%v", c.name, none)
+		}
+	}
+	summ := indexed(t, map[string]map[string][]string{
+		"folk/Blue/01.flac": tagged(nil), "folk/Blue/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}}), "folk/Blue/03.flac": tagged(map[string][]string{"TRACKNUMBER": {"3"}}),
+	})
+	for _, f := range summ {
+		f.Facts.Codec, f.Facts.BitDepth, f.Facts.SampleRate, f.Facts.LengthMS = "flac", 24, 96000, 1000
+		if f.Path == "folk/Blue/03.flac" {
+			f.Facts.BitDepth, f.Facts.SampleRate = 16, 44100
+		}
+	}
+	summ = append(summ, &file{Path: "folk/Blue/04.flac", Error: "broken"})
+	if a := group(summ, map[string][]string{"folk/Blue": {"cover.jpg"}}, tagio.DefaultRules())[0]; len(a.Files) != 3 || a.Quality != "FLAC 24/96" || a.LengthMS != 3000 || a.lamp() {
+		t.Errorf("summary %+v", a)
+	}
+}
+
+type folderSource struct{ id, name, folder string }
+
+func (s folderSource) ID() string                           { return s.id }
+func (s folderSource) Name() string                         { return s.name }
+func (s folderSource) Health(context.Context) source.Health { return source.Health{OK: true} }
+func (s folderSource) Folder() string                       { return s.folder }
+
+const blockText = "Music Shelf download 418\nSource: Apple Music\nKind: album\nSource ID: 1440000000\nSource link: https://music.apple.com/ru/album/example/1440000000\nDelivered: FLAC 24-bit 48 kHz\nFinished: 2026-11-03T14:05:11+03:00\nTracks:\n  1  01. Shoreline.flac  song 1440000001  FLAC 24/48  done\n"
+
+func TestSourcesAndWalkSources(t *testing.T) {
+	at1 := time.Date(2026, 11, 3, 11, 5, 11, 0, time.UTC)
+	block := parseProvenance([]byte(blockText))
+	infos := []sourceInfo{{id: "qobuz", name: "Qobuz", folder: "qobuz"}, {id: "applemusic", name: "Apple Music", folder: "music/apple"}}
+	for _, c := range []struct {
+		name, folder string
+		others       []string
+		recs         []Record
+		blocks       []provenance
+		want         AlbumSource
+	}{
+		{name: "download", folder: "qobuz/Blue", recs: []Record{{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", DownloadID: 7, Quality: "FLAC 24/96", At: at1}},
+			want: AlbumSource{ID: "qobuz", Name: "Qobuz", By: byDownload, Kind: "album", ItemID: "a1", DownloadID: 7, Quality: "FLAC 24/96", At: "2026-11-03T11:05:11Z"}},
+		{name: "import", folder: "qobuz/Blue", recs: []Record{{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", Imported: true, At: at1}},
+			want: AlbumSource{ID: "qobuz", Name: "Qobuz", By: byImport, Kind: "album", ItemID: "a1"}},
+		{name: "album over track", folder: "qobuz/Blue", recs: []Record{{Source: "qobuz", Kind: "track", ItemID: "t1", Folder: "qobuz/Blue", DownloadID: 9, At: at1.Add(time.Hour)}, {Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", DownloadID: 8, At: at1}},
+			want: AlbumSource{ID: "qobuz", Name: "Qobuz", By: byDownload, Kind: "album", ItemID: "a1", DownloadID: 8, At: "2026-11-03T11:05:11Z"}},
+		{name: "moved", folder: "jazz/Blue", recs: []Record{{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", Imported: true}},
+			want: AlbumSource{ID: "qobuz", Name: "Qobuz", By: byImport, Kind: "album", ItemID: "a1", Recorded: "qobuz/Blue"}},
+		{name: "ambiguous album name", folder: "jazz/Blue", others: []string{"rock/Blue"}, recs: []Record{{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", Imported: true}}},
+		{name: "ambiguous records", folder: "jazz/Blue", recs: []Record{{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", Imported: true}, {Source: "applemusic", Kind: "album", ItemID: "a2", Folder: "music/apple/Blue", Imported: true}}},
+		{name: "original folder still exists", folder: "jazz/Blue", others: []string{"qobuz/Blue"}, recs: []Record{{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", Imported: true}}},
+		{name: "shelf.txt alone", folder: "rock/Shoreline", blocks: block,
+			want: AlbumSource{ID: "applemusic", Name: "Apple Music", By: byFile, Kind: "album", ItemID: "1440000000", DownloadID: 418, Quality: "FLAC 24-bit 48 kHz", At: "2026-11-03T11:05:11Z", Link: "https://music.apple.com/ru/album/example/1440000000"}},
+		{name: "shelf.txt link", folder: "rock/Shoreline", blocks: block, recs: []Record{{Source: "applemusic", Kind: "album", ItemID: "1440000000", Folder: "rock/Shoreline", DownloadID: 418, At: at1}},
+			want: AlbumSource{ID: "applemusic", Name: "Apple Music", By: byDownload, Kind: "album", ItemID: "1440000000", DownloadID: 418, At: "2026-11-03T11:05:11Z", Link: "https://music.apple.com/ru/album/example/1440000000"}},
+		{name: "shelf.txt other item", folder: "rock/Shoreline", blocks: block, recs: []Record{{Source: "applemusic", Kind: "album", ItemID: "other", Folder: "rock/Shoreline", Imported: true}},
+			want: AlbumSource{ID: "applemusic", Name: "Apple Music", By: byImport, Kind: "album", ItemID: "other"}},
+		{name: "shelf.txt unknown source", folder: "rock/Shoreline", blocks: parseProvenance([]byte("Music Shelf download 1\nSource: Tidal\nKind: album\n"))},
+		{name: "source folder", folder: "qobuz/Old", want: AlbumSource{ID: "qobuz", Name: "Qobuz", By: byFolder}},
+		{name: "nested source folder", folder: "music/apple/Court", want: AlbumSource{ID: "applemusic", Name: "Apple Music", By: byFolder}},
+		{name: "prefix mismatch", folder: "qobuz-old/Hejira"},
+		{name: "unregistered source record", folder: "rock/Old", recs: []Record{{Source: "tidal", Kind: "album", ItemID: "x", Folder: "rock/Old", Imported: true}},
+			want: AlbumSource{ID: "tidal", Name: "tidal", By: byImport, Kind: "album", ItemID: "x"}},
+		{name: "plain", folder: "rock/Plain"},
+	} {
+		a := &album{Folder: c.folder, Source: AlbumSource{ID: "stale"}}
+		albs := []*album{a}
+		for _, f := range c.others {
+			albs = append(albs, &album{Folder: f})
+		}
+		bm := map[string][]provenance{}
+		if c.blocks != nil {
+			bm[c.folder] = c.blocks
+		}
+		tellSources(albs, c.recs, bm, infos)
+		if a.Source != c.want {
+			t.Errorf("%s: got %+v want %+v", c.name, a.Source, c.want)
+		}
+	}
+
+	r := newRig(t)
+	reg := source.NewRegistry()
+	for _, s := range []folderSource{{"qobuz", "Qobuz", "qobuz"}, {"applemusic", "Apple Music", "apple-music"}} {
+		_ = reg.Add(s)
+	}
+	r.m.sources, r.m.ix.sources = reg, reg
+	var fail error
+	r.m.ix.recs = func(context.Context) ([]Record, error) {
+		return []Record{
+			{Source: "qobuz", Kind: "album", ItemID: "a1", Folder: "qobuz/Blue", DownloadID: 7, Quality: "FLAC 24/96", At: at1},
+			{Source: "qobuz", Kind: "album", ItemID: "a2", Folder: "qobuz/Hejira", Imported: true, At: at1},
+		}, fail
+	}
+	addA := func(folder, title string) {
+		r.add(folder+"/01.flac", "track.flac", tagged(map[string][]string{"ALBUM": {title}}))
+	}
+	addA("qobuz/Blue", "Blue")
+	addA("jazz/Hejira", "Hejira")
+	addA("apple-music/Court", "Court and Spark")
+	addA("rock/Shoreline", "Shoreline")
+	r.write("rock/Shoreline/shelf.txt", []byte(blockText))
+	addA("rock/Plain", "Plain")
+	r.walk()
+
+	titles := func(q string) []string {
+		var out []string
+		for _, a := range r.albums(q).Albums {
+			out = append(out, a.Title)
+		}
+		return out
+	}
+	for q, want := range map[string][]string{
+		"?source=qobuz": {"Blue", "Hejira"}, "?source=applemusic": {"Court and Spark", "Shoreline"},
+		"?source=none": {"Plain"}, "?source=qobuz&q=hejira&folder=jazz": {"Hejira"},
+	} {
+		if got := titles(q); !slices.Equal(got, want) {
+			t.Errorf("%s: %q want %q", q, got, want)
+		}
+	}
+	if rec := r.do(http.MethodGet, "/api/library/albums?source=tidal"); rec.Code != http.StatusBadRequest {
+		t.Errorf("unknown source: %d", rec.Code)
+	}
+	blue := r.albums("?q=blue").Albums[0]
+	var detail detailJSON
+	r.getJSON("/api/library/albums/"+itoa(blue.ID), &detail)
+	if blue.Source.By != byDownload || blue.Source.DownloadID != 7 || detail.Source != blue.Source ||
+		r.albums("?q=hejira").Albums[0].Source.Recorded != "qobuz/Hejira" || r.albums("?q=shoreline").Albums[0].Source.Link == "" {
+		t.Fatalf("sources mismatch: %+v", blue.Source)
+	}
+	var f filtersJSON
+	r.getJSON("/api/library/filters", &f)
+	if !slices.Equal(f.Sources, []sourceCountJSON{{"qobuz", "Qobuz", 2}, {"applemusic", "Apple Music", 2}}) || f.NoSource != 1 {
+		t.Errorf("filters: %+v %d", f.Sources, f.NoSource)
+	}
+	if p := r.preview(runBody{Selection: selection{All: true, Source: "qobuz"}, Fixes: []string{FixReplayGain}}); p.Selected != 2 {
+		t.Errorf("selected %d", p.Selected)
+	}
+	if rec := r.post("/api/library/runs/preview", runBody{Selection: selection{All: true, Source: "tidal"}, Fixes: []string{FixReplayGain}}); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad run source: %d", rec.Code)
+	}
+	fail = errors.New("database is locked")
+	r.walk()
+	if got := titles("?source=qobuz"); !slices.Equal(got, []string{"Blue", "Hejira"}) {
+		t.Errorf("after failed read: %q", got)
+	}
+}
+
+func TestMusicBrainzStatus(t *testing.T) {
+	r := newRig(t)
+	var calls atomic.Int32
+	status, busy, retryAfter := http.StatusOK, 1, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		if busy > 0 {
+			busy--
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	r.m.MB.Base, r.m.MB.Limit, r.m.MB.PingRetry = srv.URL, musicbrainz.NewLimiter(0), []time.Duration{time.Millisecond}
+	ask := func() MusicBrainzJSON {
+		var out MusicBrainzJSON
+		r.getJSON("/api/library/musicbrainz", &out)
+		return out
+	}
+	stale := func() { r.m.mb.last.CheckedAt = time.Now().Add(-mbFresh) }
+
+	if got := ask(); !got.OK || got.Message != "" || got.CheckedAt.IsZero() {
+		t.Fatalf("answers: %+v", got)
+	}
+	r.m.mb.last.CheckedAt = time.Now().Add(-15 * time.Second)
+	ask()
+	if calls.Load() != 2 {
+		t.Fatalf("healthy probe at 15s: %d calls", calls.Load())
+	}
+	status = http.StatusServiceUnavailable
+	stale()
+	if got := ask(); got.OK || got.Message != textMBBusy {
+		t.Fatalf("busy: %+v", got)
+	}
+	failedCalls := calls.Load()
+	if got := ask(); got.OK || got.Message != textMBBusy || calls.Load() != failedCalls {
+		t.Fatalf("cached failure: %+v", got)
+	}
+	status = http.StatusOK
+	r.m.mb.last.CheckedAt = time.Now().Add(-15 * time.Second)
+	if got := ask(); !got.OK || calls.Load() != failedCalls+1 {
+		t.Fatalf("recovered at 15s: %+v", got)
+	}
+
+	status, retryAfter, r.m.mb.timeout, r.m.MB.PingRetry = http.StatusServiceUnavailable, "6", 40*time.Millisecond, []time.Duration{time.Second, time.Second}
+	stale()
+	if got := ask(); got.OK || got.Message != textMBBusy {
+		t.Fatalf("timeout after 503: %+v", got)
+	}
+	retryAfter, r.m.MB.PingRetry = "", []time.Duration{time.Millisecond}
+
+	block := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { <-block; w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(func() { close(block); slow.Close() })
+	origBase := r.m.MB.Base
+	r.m.MB.Base = slow.URL
+	stale()
+	if got := ask(); got.OK || got.Message != textMBDown {
+		t.Fatalf("timeout before first response: %+v", got)
+	}
+	r.m.MB.Base, r.m.mb.timeout, status = origBase, 0, http.StatusInternalServerError
+	stale()
+	if got := ask(); got.OK || got.Message != textMBFailing {
+		t.Fatalf("failing: %+v", got)
+	}
+	srv.Close()
+	stale()
+	if got := ask(); got.OK || got.Message != textMBDown {
+		t.Fatalf("down: %+v", got)
+	}
+}
+
+func TestDeleteMigrationKeepsTheHistory(t *testing.T) {
+	d := dbtest.Open(t, New())
+	dbtest.DownTo(t, d, New(), 6)
+	exec := func(q string, args ...any) {
+		if _, err := d.W.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	cnt := func(q string) int {
+		var n int
+		if err := d.W.Get(&n, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return n
+	}
+	const at = "2026-11-05T10:00:00.000Z"
+	ins := `INSERT INTO library_changes (id, kind, target, parent, album_id, folder, title, artist, state, created_at) VALUES (?, ?, ?, ?, 1, 'qobuz/A', 'A', 'B', 'done', ?)`
+	exec(ins, 1, "save", nil, nil, at)
+	exec(ins, 2, "undo", 1, nil, at)
+	exec(ins, 3, "save", nil, nil, at)
+	exec(ins, 4, "save", nil, 3, at)
+	exec(ins, 5, "save", nil, nil, at)
+	exec(`DELETE FROM library_changes WHERE id = 5`)
+	exec(`INSERT INTO library_change_files (change_id, path, before, after) VALUES (1, 'qobuz/A/01.flac', '{}', '{}')`)
+	exec(`INSERT INTO library_runs (change_id, fixes) VALUES (3, '[]')`)
+	exec(`INSERT INTO library_run_albums (run, position, album_id, change_id, title, artist, state) VALUES (3, 0, 1, 4, 'A', 'B', 'done')`)
+
+	if err := db.MigrateUp(bg, d, dbtest.Discard, New()); err != nil {
+		t.Fatal(err)
+	}
+	if cnt(`SELECT count(*) FROM library_changes`) != 4 || cnt(`SELECT count(*) FROM library_change_files`) != 1 || cnt(`SELECT count(*) FROM library_run_albums`) != 1 ||
+		cnt(`SELECT count(*) FROM pragma_foreign_key_check`) != 0 || cnt(`PRAGMA foreign_keys`) != 1 {
+		t.Fatal("rebuild lost rows or broke foreign keys")
+	}
+	var id int64
+	if err := d.W.Get(&id, `INSERT INTO library_changes (kind, album_id, folder, title, artist, state, created_at) VALUES ('delete', 1, 'qobuz/A', 'A', 'B', 'done', ?) RETURNING id`, at); err != nil || id != 6 {
+		t.Fatalf("delete id=%d err=%v", id, err)
+	}
+	exec(`DELETE FROM library_changes WHERE id = 1`)
+	if cnt(`SELECT count(*) FROM library_change_files`) != 0 || cnt(`SELECT count(*) FROM library_changes WHERE id = 2`) != 0 {
+		t.Error("save cascade failed")
+	}
+	exec(`DELETE FROM library_changes WHERE id = 3`)
+	if cnt(`SELECT count(*) FROM library_run_albums`) != 0 || cnt(`SELECT count(*) FROM library_changes WHERE id = 4`) != 0 {
+		t.Error("run cascade failed")
+	}
+	exec(ins, 7, "save", nil, nil, at)
+	dbtest.DownTo(t, d, New(), 6)
+	if cnt(`SELECT count(*) FROM library_changes`) != 1 || cnt(`PRAGMA foreign_keys`) != 1 {
+		t.Error("down migration state")
 	}
 }

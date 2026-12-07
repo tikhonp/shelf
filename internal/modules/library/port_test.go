@@ -572,6 +572,18 @@ func TestPortReads(t *testing.T) {
 	if _, err := port.MaterializeOffer(bg, "nope"); !errors.Is(err, libraryport.ErrNotFound) {
 		t.Fatal(err)
 	}
+	names := map[string]bool{}
+	for _, f := range port.Fields() {
+		if f.Key == "" {
+			t.Errorf("field %q has no key", f.Name)
+		}
+		names[f.Name] = true
+	}
+	for _, n := range []string{"genre", "albumartists", "releasetype", "musicbrainz_albumid"} {
+		if !names[n] {
+			t.Errorf("no field %q", n)
+		}
+	}
 }
 
 func TestPortRejectsTruncatedArtwork(t *testing.T) {

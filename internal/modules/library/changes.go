@@ -1,28 +1,31 @@
 package library
 
 import (
+	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math"
+	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/labstack/echo/v5"
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
 	"github.com/tikhonp/shelf/internal/platform/db"
 	"github.com/tikhonp/shelf/internal/platform/identity"
+	"github.com/tikhonp/shelf/internal/platform/jobs"
 )
 
-// The kinds and states of a change.
 const (
-	KindSave = "save"
-	KindUndo = "undo"
-	KindRedo = "redo"
-	// KindDelete removes an album's release folder, and nothing undoes it.
+	KindSave   = "save"
+	KindUndo   = "undo"
+	KindRedo   = "redo"
 	KindDelete = "delete"
 
 	StateQueued  = "queued"
@@ -30,10 +33,7 @@ const (
 	StateDone    = "done"
 	StatePartial = "partial"
 	StateFailed  = "failed"
-)
 
-// Why a change failed, for the editor's states.
-const (
 	ReasonConflict    = "conflict"
 	ReasonLocked      = "locked"
 	ReasonBusy        = "busy"
@@ -42,15 +42,29 @@ const (
 	ReasonInterrupted = "interrupted"
 	ReasonCancelled   = "cancelled"
 	ReasonError       = "error"
+
+	ChangeTopic  = "change"
+	HistoryLimit = 1000
+	RetentionJob = "library.retention"
+
+	fileAudio   = "audio"
+	fileCover   = "cover"
+	trimmedKey  = "history_trimmed_through"
+	originGrace = 10 * time.Minute
+	changeCols  = `origin, author_id, author, id, kind, target, parent, album_id, folder, title, artist, state, reason, error, undone, request,
+	conflicts, tags, job_id, created_at, finished_at`
 )
 
-// ChangeTopic is the hub topic of change events.
-const ChangeTopic = "change"
+var (
+	errReversing    = errors.New("an undo or redo of this save hasn't finished")
+	errAlbumWriting = errors.New("another change for this album hasn't finished")
+	releaseGroup    = []string{
+		"musicbrainz_albumid", "musicbrainz_releasegroupid", "musicbrainz_albumartistid",
+		"musicbrainz_trackid", "musicbrainz_discid",
+	}
+)
 
-// changeRow is one tag write as stored.
 type changeRow struct {
-	// Origin is the proposal acceptance the change came from, nil for
-	// any other.
 	Origin     *string `db:"origin"`
 	AuthorID   *string `db:"author_id"`
 	Author     string  `db:"author"`
@@ -74,80 +88,54 @@ type changeRow struct {
 	FinishedAt db.Time `db:"finished_at"`
 }
 
-const changeCols = `origin, author_id, author, id, kind, target, parent, album_id, folder, title, artist, state, reason, error, undone, request,
-	conflicts, tags, job_id, created_at, finished_at`
-
-// The kinds of a change's file.
-const (
-	fileAudio = "audio"
-	fileCover = "cover"
-)
-
-// changeFile is one file of a change: an audio file with its tags and front
-// cover before and after, or a folder's cover file.
 type changeFile struct {
-	Path     string
-	Kind     string
-	Before   map[string][]string
-	After    map[string][]string
-	Revision string
-	Written  bool
-	// CoverBefore and CoverAfter are cover store IDs, "" for none. An audio
-	// file whose cover the change left alone has the same in both.
-	CoverBefore string
-	CoverAfter  string
-	// CoverBeforeDesc and CoverAfterDesc are the front cover's description.
+	Path            string
+	Kind            string
+	Before          map[string][]string
+	After           map[string][]string
+	Revision        string
+	Written         bool
+	CoverBefore     string
+	CoverAfter      string
 	CoverBeforeDesc string
 	CoverAfterDesc  string
 }
 
 type changeFileRow struct {
-	Path        string `db:"path"`
-	Kind        string `db:"kind"`
-	Before      string `db:"before"`
-	After       string `db:"after"`
-	Revision    string `db:"revision"`
-	Written     bool   `db:"written"`
-	CoverBefore string `db:"cover_before"`
-	CoverAfter  string `db:"cover_after"`
-
+	Path            string `db:"path"`
+	Kind            string `db:"kind"`
+	Before          string `db:"before"`
+	After           string `db:"after"`
+	Revision        string `db:"revision"`
+	Written         bool   `db:"written"`
+	CoverBefore     string `db:"cover_before"`
+	CoverAfter      string `db:"cover_after"`
 	CoverBeforeDesc string `db:"cover_before_description"`
 	CoverAfterDesc  string `db:"cover_after_description"`
 }
 
-// storedChange is what a change's job writes: the audio files with their
-// edits, then the folder's cover files.
 type storedChange struct {
 	Files  []storedFile `json:"files"`
 	Folder []folderOp   `json:"folder,omitempty"`
 }
 
 type storedFile struct {
-	Path     string     `json:"path"` // inside the music folder
-	Revision string     `json:"revision"`
-	Edits    []editJSON `json:"edits"`
-	// Cover, when set, replaces the front cover with a stored image, or
-	// removes it when its ID is empty.
-	Cover *storedCover `json:"cover,omitempty"`
+	Path     string       `json:"path"`
+	Revision string       `json:"revision"`
+	Edits    []editJSON   `json:"edits"`
+	Cover    *storedCover `json:"cover,omitempty"`
 }
 
 type storedCover struct {
-	ID string `json:"id"`
-	// Description goes with a cover added to a file that has none. A
-	// replaced cover keeps the file's own.
+	ID          string `json:"id"`
 	Description string `json:"description,omitempty"`
 }
 
-// coverRecord is an audio file's front cover before and after a change:
-// cover store IDs, "" for none, and descriptions.
 type coverRecord struct {
 	before, after         string
 	beforeDesc, afterDesc string
 }
 
-// folderOp writes a stored image to a cover file of a folder, or removes
-// the file when ID is empty. Was is the hash the file had when the change
-// was asked for, "" for none, so a file another tool changed is a conflict.
 type folderOp struct {
 	Path string `json:"path"`
 	ID   string `json:"id"`
@@ -157,10 +145,7 @@ type folderOp struct {
 func (s store) change(ctx context.Context, q sqlx.QueryerContext, id int64) (changeRow, error) {
 	var r changeRow
 	err := sqlx.GetContext(ctx, q, &r, `SELECT `+changeCols+` FROM library_changes WHERE id = ?`, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return r, errNotFound
-	}
-	return r, err
+	return r, mapNoRows(err)
 }
 
 func (s store) changeFiles(ctx context.Context, id int64) ([]changeFile, error) {
@@ -183,7 +168,6 @@ func (s store) changeFiles(ctx context.Context, id int64) ([]changeFile, error) 
 	return out, nil
 }
 
-// insertChange stores a new change in tx and gives it its ID.
 func (s store) insertChange(ctx context.Context, tx *sqlx.Tx, c *changeRow) error {
 	if c.Parent != nil {
 		var parent struct {
@@ -195,22 +179,15 @@ func (s store) insertChange(ctx context.Context, tx *sqlx.Tx, c *changeRow) erro
 		}
 		c.AuthorID, c.Author = parent.ID, parent.Name
 	} else if a := identity.From(ctx); a.ID != "" {
-		c.AuthorID = &a.ID
-		c.Author = a.Name
+		c.AuthorID, c.Author = &a.ID, a.Name
 	}
-
-	if c.Conflicts == "" {
-		c.Conflicts = "[]"
-	}
+	c.Conflicts = cmp.Or(c.Conflicts, "[]")
 	return tx.GetContext(ctx, &c.ID, `INSERT INTO library_changes
 		(kind, target, parent, album_id, folder, title, artist, state, request, conflicts, created_at, author_id, author, origin)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 		c.Kind, c.Target, c.Parent, c.AlbumID, c.Folder, c.Title, c.Artist, c.State, c.Request, c.Conflicts, c.CreatedAt, c.AuthorID, c.Author, c.Origin)
 }
 
-// writingChanges are the changes a stop cut off between their first and
-// last write. A run's head has no files, and its job carries on by itself,
-// as a delete's does.
 func (s store) writingChanges(ctx context.Context) ([]changeRow, error) {
 	var rows []changeRow
 	err := s.db.R.SelectContext(ctx, &rows, `SELECT `+changeCols+` FROM library_changes WHERE state = ?
@@ -218,7 +195,6 @@ func (s store) writingChanges(ctx context.Context) ([]changeRow, error) {
 	return rows, err
 }
 
-// keysChanged counts the keys whose values differ between two tag maps.
 func keysChanged(before, after map[string][]string) int {
 	n := 0
 	for k, v := range after {
@@ -234,17 +210,11 @@ func keysChanged(before, after map[string][]string) int {
 	return n
 }
 
-// journal records one change's write in its row, as the writer's Journal.
-// Begin runs before any file is touched, and End when the audio files are
-// done, however they end. A change with folder cover files ends in close,
-// after those.
 type journal struct {
-	s    store
-	root string
-	id   int64
-	now  func() time.Time
-	// covers maps each audio file whose front cover changes to its cover
-	// before and after.
+	s      store
+	root   string
+	id     int64
+	now    func() time.Time
 	covers map[string]coverRecord
 	folder []folderOp
 	begun  bool
@@ -323,7 +293,6 @@ func (j *journal) End(ctx context.Context, _ int64, r tagio.Result, werr error) 
 	return j.close(ctx, werr)
 }
 
-// close ends the change with the state its files' rows add up to.
 func (j *journal) close(ctx context.Context, werr error) error {
 	j.closed = true
 	return j.s.db.Write(ctx, func(tx *sqlx.Tx) error {
@@ -344,7 +313,6 @@ func (j *journal) close(ctx context.Context, werr error) error {
 	})
 }
 
-// fail ends a change whose write stopped before its journal began.
 func (j *journal) fail(ctx context.Context, werr error) error {
 	j.closed = true
 	return j.s.db.Write(ctx, func(tx *sqlx.Tx) error {
@@ -353,20 +321,14 @@ func (j *journal) fail(ctx context.Context, werr error) error {
 	})
 }
 
-// wrote marks one file of the change written.
 func (j *journal) wrote(ctx context.Context, path string) error {
-	return j.s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE library_change_files SET written = 1 WHERE change_id = ? AND path = ?`, j.id, path)
-		return err
-	})
+	return j.s.execWrite(ctx, `UPDATE library_change_files SET written = 1 WHERE change_id = ? AND path = ?`, j.id, path)
 }
 
-// message is an error with paths made relative to the music folder.
 func (j *journal) message(err error) string {
 	return strings.ReplaceAll(err.Error(), j.root+string(filepath.Separator), "")
 }
 
-// stateOf is a change's state from how many of its files were replaced.
 func stateOf(written, files int) string {
 	switch {
 	case written == files:
@@ -377,11 +339,9 @@ func stateOf(written, files int) string {
 	return StateFailed
 }
 
-// finish stores how a change ended. An undo or redo that changed a file
-// moves its save's undone flag.
 func (s store) finish(ctx context.Context, tx *sqlx.Tx, id int64, state, reason, msg string, at time.Time, out *changeRow) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE library_changes SET state = ?, reason = ?, error = ?, finished_at = ?
-		WHERE id = ?`, state, reason, cut(msg, 4000), db.At(at), id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE library_changes SET state = ?, reason = ?, error = ?, finished_at = ? WHERE id = ?`,
+		state, reason, cut(msg, 4000), db.At(at), id); err != nil {
 		return err
 	}
 	c, err := s.change(ctx, tx, id)
@@ -397,7 +357,6 @@ func (s store) finish(ctx context.Context, tx *sqlx.Tx, id int64, state, reason,
 	return nil
 }
 
-// reasonOf names why a write stopped.
 func reasonOf(err error) string {
 	switch {
 	case errors.Is(err, tagio.ErrConflict), errors.Is(err, fs.ErrNotExist):
@@ -414,9 +373,6 @@ func reasonOf(err error) string {
 	return ReasonError
 }
 
-// reconcile settles a change a stop cut off while it wrote. Each file holds
-// its tags from before or after the write, or a third tool's, and the
-// change ends with what the files hold.
 func (m *Module) reconcile(ctx context.Context, c changeRow) error {
 	files, err := m.store.changeFiles(ctx, c.ID)
 	if err != nil {
@@ -443,28 +399,24 @@ func (m *Module) reconcile(ctx context.Context, c changeRow) error {
 		landed[f.Path] = tf.Revision()
 	}
 	return m.store.db.Write(ctx, func(tx *sqlx.Tx) error {
-		// The job and the start may both settle one change.
 		if now, err := m.store.change(ctx, tx, c.ID); err != nil || now.State != StateWriting {
 			return err
 		}
 		for p, rev := range landed {
-			if _, err := tx.ExecContext(ctx, `UPDATE library_change_files SET revision = ?, written = 1
-				WHERE change_id = ? AND path = ?`, rev, c.ID, p); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE library_change_files SET revision = ?, written = 1 WHERE change_id = ? AND path = ?`, rev, c.ID, p); err != nil {
 				return err
 			}
 		}
-		written := len(landed)
 		var out changeRow
-		if err := m.store.finish(ctx, tx, c.ID, stateOf(written, len(files)), ReasonInterrupted,
+		if err := m.store.finish(ctx, tx, c.ID, stateOf(len(landed), len(files)), ReasonInterrupted,
 			"shelf stopped while it wrote these files", time.Now(), &out); err != nil {
 			return err
 		}
-		m.log.Info("library: settled an interrupted change", "change", c.ID, "state", out.State, "written", written, "files", len(files))
+		m.log.Info("library: settled an interrupted change", "change", c.ID, "state", out.State, "written", len(landed), "files", len(files))
 		return nil
 	})
 }
 
-// reconcileAll settles every change a stop cut off.
 func (m *Module) reconcileAll(ctx context.Context) error {
 	rows, err := m.store.writingChanges(ctx)
 	if err != nil {
@@ -477,6 +429,439 @@ func (m *Module) reconcileAll(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func sameTags(a, b map[string][]string) bool {
-	return len(a) == len(b) && keysChanged(a, b) == 0
+func sameTags(a, b map[string][]string) bool { return len(a) == len(b) && keysChanged(a, b) == 0 }
+
+func inReleaseGroup(ft *tagio.Format, key string) bool {
+	return slices.ContainsFunc(tagio.FieldsOf(ft, key), func(f tagio.Field) bool { return slices.Contains(releaseGroup, f.Name) })
+}
+
+type reversal struct {
+	change    tagio.Change
+	stored    storedChange
+	trackOf   map[string]int64
+	conflicts []conflictJSON
+}
+
+func (m *Module) reverse(ctx context.Context, kind string, files []changeFile) reversal {
+	type op struct {
+		path, key string
+		values    []string
+		group     bool
+		cover     *string
+		coverDesc string
+	}
+	var ops []op
+	var conflicts []conflictJSON
+	out := reversal{trackOf: map[string]int64{}}
+	groupConflict := false
+	revs := map[string]string{}
+	for _, f := range files {
+		if !f.Written {
+			continue
+		}
+		from, to := f.After, f.Before
+		fromC, toC, toDesc := f.CoverAfter, f.CoverBefore, f.CoverBeforeDesc
+		if kind == KindRedo {
+			from, to = f.Before, f.After
+			fromC, toC, toDesc = toC, fromC, f.CoverAfterDesc
+		}
+		abs := m.abs(f.Path)
+		if f.Kind == fileCover {
+			switch h, _, err := fileHash(abs); {
+			case err == nil && h == toC:
+			case err == nil && h == fromC:
+				out.stored.Folder = append(out.stored.Folder, folderOp{Path: f.Path, ID: toC, Was: fromC})
+			default:
+				conflicts = append(conflicts, conflictJSON{Path: f.Path, Key: "cover"})
+			}
+			continue
+		}
+		if fromC != toC {
+			b, err := tagio.FrontCover(abs)
+			switch h := coverHash(b); {
+			case err == nil && h == toC:
+			case err == nil && h == fromC:
+				ops = append(ops, op{path: f.Path, cover: &toC, coverDesc: toDesc})
+			default:
+				conflicts = append(conflicts, conflictJSON{Path: f.Path, Key: "cover"})
+			}
+		}
+		ft := tagio.FormatOf(abs)
+		tf, err := tagio.Read(abs)
+		for _, k := range diffKeys(f.Before, f.After) {
+			group := inReleaseGroup(ft, k.Key)
+			var cur []string
+			if err == nil {
+				cur = tf.Tags[k.Key]
+			}
+			switch {
+			case err == nil && slices.Equal(cur, to[k.Key]):
+			case err == nil && slices.Equal(cur, from[k.Key]):
+				ops = append(ops, op{path: f.Path, key: k.Key, values: to[k.Key], group: group})
+			default:
+				conflicts = append(conflicts, conflictJSON{Path: f.Path, Key: k.Key})
+				groupConflict = groupConflict || group
+			}
+		}
+		if err == nil {
+			revs[f.Path] = tf.Revision()
+		}
+	}
+	byPath := map[string]int{}
+	for _, o := range ops {
+		if o.group && groupConflict {
+			conflicts = append(conflicts, conflictJSON{Path: o.path, Key: o.key})
+			continue
+		}
+		i, ok := byPath[o.path]
+		if !ok {
+			i = len(out.stored.Files)
+			byPath[o.path] = i
+			out.stored.Files = append(out.stored.Files, storedFile{Path: o.path, Revision: revs[o.path]})
+			out.change.Files = append(out.change.Files, tagio.FileChange{Path: m.abs(o.path), Revision: revs[o.path]})
+			if id, err := m.store.fileByPath(ctx, o.path); err == nil {
+				out.trackOf[m.abs(o.path)] = id
+			}
+		}
+		if o.cover != nil {
+			var data []byte
+			if *o.cover != "" {
+				b, err := m.covers.get(*o.cover)
+				if err != nil {
+					conflicts = append(conflicts, conflictJSON{Path: o.path, Key: "cover"})
+					continue
+				}
+				data = b
+			}
+			out.stored.Files[i].Cover = &storedCover{ID: *o.cover, Description: o.coverDesc}
+			out.change.Files[i].Cover = &tagio.Cover{Data: data, Description: o.coverDesc}
+			continue
+		}
+		out.stored.Files[i].Edits = append(out.stored.Files[i].Edits, editJSON{Key: o.key, Values: o.values})
+		out.change.Files[i].Edits = append(out.change.Files[i].Edits, tagio.Edit{Key: o.key, Values: o.values})
+	}
+	slices.SortFunc(conflicts, func(a, b conflictJSON) int {
+		return cmp.Or(cmp.Compare(a.Path, b.Path), cmp.Compare(a.Key, b.Key))
+	})
+	out.conflicts = conflicts
+	return out
+}
+
+func (m *Module) undo(c *echo.Context) error { return m.reverseSave(c, KindUndo) }
+func (m *Module) redo(c *echo.Context) error { return m.reverseSave(c, KindRedo) }
+
+func (m *Module) reverseSave(c *echo.Context, kind string) error {
+	id, err := idParam(c, "change")
+	if err != nil {
+		return err
+	}
+	confirm, err := decodeConfirm(c)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	save, err := m.store.change(ctx, m.store.db.R, id)
+	if errors.Is(err, errNotFound) || err == nil && save.Kind != KindSave {
+		return echo.NewHTTPError(http.StatusNotFound, "no such save")
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case save.Parent != nil:
+		return echo.NewHTTPError(http.StatusConflict, "this save is part of a run, and a run undoes as one step")
+	case save.State != StateDone && save.State != StatePartial:
+		return echo.NewHTTPError(http.StatusConflict, "this save wrote nothing")
+	case kind == KindUndo && save.Undone:
+		return echo.NewHTTPError(http.StatusConflict, "this save is undone already")
+	case kind == KindRedo && !save.Undone:
+		return echo.NewHTTPError(http.StatusConflict, "this save isn't undone")
+	}
+	isRun, err := m.store.isRun(ctx, id)
+	if err != nil {
+		return err
+	}
+	if isRun {
+		return m.reverseRun(c, save, kind)
+	}
+	files, err := m.store.changeFiles(ctx, id)
+	if err != nil {
+		return err
+	}
+	rv := m.reverse(ctx, kind, files)
+	if len(rv.change.Files) == 0 && len(rv.stored.Folder) == 0 {
+		return c.JSON(http.StatusConflict, refusal{Error: "every tag this save changed has changed since", Reason: ReasonConflict, Conflicts: rv.conflicts})
+	}
+	planned, err := m.writer(nil).Check(rv.change)
+	if err != nil {
+		return m.refuse(c, err, rv.trackOf)
+	}
+	albums, err := m.albumsOf(ctx, rv.stored)
+	if err != nil {
+		return err
+	}
+	warns, err := m.identity(ctx, albums, planned)
+	if err != nil {
+		return err
+	}
+	if ok, err := confirmed(c, warns, confirm); !ok {
+		return err
+	}
+	req, err := json.Marshal(rv.stored)
+	if err != nil {
+		return err
+	}
+	conflicts, err := json.Marshal(rv.conflicts)
+	if err != nil {
+		return err
+	}
+	cr := changeRow{Kind: kind, Target: &save.ID, AlbumID: save.AlbumID, Folder: save.Folder, Title: save.Title,
+		Artist: save.Artist, State: StateQueued, Request: string(req), Conflicts: string(conflicts), CreatedAt: db.At(time.Now())}
+	if len(albums) > 0 {
+		cr.AlbumID = albums[0].row.ID
+	}
+	if err := m.queueChange(ctx, &cr, "web"); errors.Is(err, errReversing) || errors.Is(err, errAlbumWriting) {
+		return echo.NewHTTPError(http.StatusConflict, err.Error())
+	} else if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusAccepted, m.changeJSON(ctx, cr))
+}
+
+func (m *Module) albumsOf(ctx context.Context, sc storedChange) ([]albumFiles, error) {
+	paths := make([]string, len(sc.Files))
+	for i, f := range sc.Files {
+		paths[i] = f.Path
+	}
+	byPath, err := m.store.albumsOf(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+	var out []albumFiles
+	seen := map[int64]bool{}
+	for _, p := range paths {
+		id := byPath[p]
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		row, err := m.store.album(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		files, err := m.store.albumFiles(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, albumFiles{row, files})
+	}
+	return out, nil
+}
+
+type historyJSON struct {
+	Changes []changeJSON `json:"changes"`
+	Next    *int64       `json:"next"`
+}
+
+func (m *Module) history(c *echo.Context) error {
+	limit, err := intParam(c, "limit", 50, 1, 200)
+	if err != nil {
+		return err
+	}
+	before, err := intParam(c, "before", 0, 0, 1<<62)
+	if err != nil {
+		return err
+	}
+	album, err := intParam(c, "album", 0, 1, 1<<62)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	rows, err := m.store.saves(ctx, int64(before), limit+1, int64(album))
+	if err != nil {
+		return err
+	}
+	out := historyJSON{Changes: []changeJSON{}}
+	if len(rows) > limit {
+		rows = rows[:limit]
+		next := rows[limit-1].ID
+		out.Next = &next
+	}
+	items := m.changesJSON(ctx, rows)
+	for i := range items {
+		if err := m.scopeRunTags(ctx, &items[i], int64(album)); err != nil {
+			return err
+		}
+	}
+	out.Changes = items
+	return c.JSON(http.StatusOK, out)
+}
+
+func (m *Module) clearHistory(c *echo.Context) error {
+	n, err := m.store.trim(c.Request().Context(), 0, time.Now())
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]int64{"deleted": n})
+}
+
+func (s store) saves(ctx context.Context, before int64, limit int, album int64) ([]changeRow, error) {
+	q := `SELECT ` + changeCols + ` FROM library_changes WHERE kind IN ('save', 'delete') AND parent IS NULL`
+	var args []any
+	if album > 0 {
+		q += ` AND id IN (
+			SELECT id FROM library_changes WHERE album_id = ? AND parent IS NULL
+			UNION
+			SELECT parent FROM library_changes WHERE album_id = ? AND parent IS NOT NULL
+			UNION
+			SELECT f.change_id FROM library_files lf JOIN library_change_files f ON f.path = lf.path WHERE lf.album_id = ?
+			UNION
+			SELECT k.parent FROM library_files lf JOIN library_change_files f ON f.path = lf.path JOIN library_changes k ON k.id = f.change_id WHERE lf.album_id = ? AND k.parent IS NOT NULL
+		)`
+		args = append(args, album, album, album, album)
+	}
+	if before > 0 {
+		q += ` AND id < ?`
+		args = append(args, before)
+	}
+	var rows []changeRow
+	err := s.db.R.SelectContext(ctx, &rows, q+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
+	return rows, err
+}
+
+func (s store) trim(ctx context.Context, keep int, now time.Time) (int64, error) {
+	through := int64(math.MaxInt64)
+	if s.historyReader != nil {
+		if err := s.db.R.GetContext(ctx, &through, `SELECT min(
+			coalesce(max(id),0),
+			coalesce(min(CASE WHEN state IN ('queued','writing') THEN id END)-1,?))
+			FROM library_changes WHERE parent IS NULL`, int64(math.MaxInt64)); err != nil {
+			return 0, err
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		confirmed, err := s.historyReader.CatchUpHistory(readCtx, through)
+		if err == nil {
+			err = readCtx.Err()
+		}
+		cancel()
+		if err != nil {
+			return 0, err
+		}
+		through = min(through, confirmed)
+	}
+	var n int64
+	err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		cond := `parent IS NULL AND state NOT IN ('queued', 'writing') AND NOT EXISTS (SELECT 1 FROM library_changes x
+			WHERE x.target = library_changes.id AND x.state IN ('queued', 'writing'))
+			AND NOT (origin IS NOT NULL AND EXISTS (SELECT 1 FROM library_changes x
+				WHERE (x.id = library_changes.id OR x.target = library_changes.id) AND x.finished_at > ?))`
+		args := []any{db.At(now.Add(-originGrace))}
+		if s.historyReader != nil {
+			cond += ` AND id <= ? AND NOT EXISTS (SELECT 1 FROM library_changes x WHERE x.target=library_changes.id AND x.id > ?)`
+			args = append(args, through, through)
+		}
+		if keep != 0 {
+			cond = `kind IN ('save', 'delete') AND ` + cond + ` AND id < (
+				SELECT id FROM library_changes WHERE kind IN ('save', 'delete') AND parent IS NULL ORDER BY id DESC LIMIT 1 OFFSET ?)`
+			args = append(args, keep-1)
+		}
+		var highest int64
+		if err := tx.GetContext(ctx, &highest, `SELECT coalesce(max(id), 0) FROM library_changes WHERE parent IS NULL AND (
+			id IN (SELECT id FROM library_changes WHERE `+cond+`) OR target IN (SELECT id FROM library_changes WHERE `+cond+`))`,
+			append(append([]any{}, args...), args...)...); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM library_changes WHERE `+cond, args...)
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		if highest == 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO library_state (key, value) VALUES (?, ?)
+			ON CONFLICT (key) DO UPDATE SET value = CAST(max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)`,
+			trimmedKey, strconv.FormatInt(highest, 10))
+		return err
+	})
+	return n, err
+}
+
+func (s store) trimmedThrough(ctx context.Context, q sqlx.QueryerContext) (int64, error) {
+	v, ok, err := s.stateGet(ctx, q, trimmedKey)
+	if !ok || err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(v, 10, 64)
+}
+
+func (m *Module) retain(ctx context.Context, r *jobs.Run) error {
+	now := time.Now()
+	if n, err := m.store.trim(ctx, HistoryLimit, now); err != nil {
+		return err
+	} else if n > 0 {
+		r.Log().Info("Removed %s old changes from the history", strconv.FormatInt(n, 10))
+	}
+	used, err := m.store.coverIDs(ctx)
+	if err != nil {
+		return err
+	}
+	sweep := func(fn func() (int, error), msg string) error {
+		n, err := fn()
+		if n > 0 {
+			r.Log().Info(msg, n)
+		}
+		return err
+	}
+	if err := sweep(func() (int, error) { return m.covers.sweep(used, now) }, "Removed %d covers no change needs"); err != nil {
+		return err
+	}
+	if err := sweep(func() (int, error) { return m.transcodes.sweep(now) }, "Removed %d old transcoded tracks"); err != nil {
+		return err
+	}
+	if m.thumbs != nil {
+		if err := sweep(func() (int, error) { return m.thumbs.sweep(now) }, "Removed %d old cover thumbnails"); err != nil {
+			return err
+		}
+	}
+	old, err := m.store.trimLookups(ctx, now)
+	if old > 0 {
+		r.Log().Info("Removed %d old lookups", old)
+	}
+	return err
+}
+
+func (s store) coverIDs(ctx context.Context) (map[string]bool, error) {
+	var ids []string
+	if err := s.db.R.SelectContext(ctx, &ids, `SELECT cover_before FROM library_change_files WHERE cover_before != ''
+		UNION SELECT cover_after FROM library_change_files WHERE cover_after != ''
+		UNION SELECT cover FROM library_cover_pins`); err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	var reqs []string
+	if err := s.db.R.SelectContext(ctx, &reqs, `SELECT request FROM library_changes WHERE state IN ('queued', 'writing')`); err != nil {
+		return nil, err
+	}
+	for _, r := range reqs {
+		var sc storedChange
+		if json.Unmarshal([]byte(r), &sc) != nil {
+			continue
+		}
+		for _, f := range sc.Files {
+			if f.Cover != nil && f.Cover.ID != "" {
+				out[f.Cover.ID] = true
+			}
+		}
+		for _, op := range sc.Folder {
+			out[op.ID], out[op.Was] = true, true
+		}
+	}
+	delete(out, "")
+	return out, nil
 }

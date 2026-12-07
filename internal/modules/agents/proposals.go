@@ -1,13 +1,13 @@
 package agents
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -76,14 +76,12 @@ func checkText(t *textFields) error {
 var errNoLibrary = fail(http.StatusServiceUnavailable, "unavailable", "the library is not available")
 
 func (m *Module) lib() (libraryport.Port, error) {
-	l := m.library()
-	if l == nil {
-		return nil, errNoLibrary
+	if l := m.library(); l != nil {
+		return l, nil
 	}
-	return l, nil
+	return nil, errNoLibrary
 }
 
-// prepared is a revision checked against the files as they are now.
 type prepared struct {
 	album   libraryport.Album
 	ops     []Op
@@ -96,23 +94,12 @@ type prepared struct {
 	images  []string
 }
 
-// prepare checks ops against album and plans them. pending are the op IDs
-// the revision leaves pending; only they are planned. With checkBase the
-// given base must match the current revision of every track the pending
-// ops touch, and of every track for a cover op. fresh are the ops an agent
-// sent new or changed. Each must change the files, so an agent can't fill
-// the Inbox with values the files already hold.
 func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album libraryport.Album, ops []Op, pending []string, base []BaseTrack, checkBase bool, fresh []string) (prepared, error) {
 	p := prepared{album: album, ops: ops, pending: pending, digests: map[string]string{}, fps: map[string]string{}}
-	tracks := map[int64]libraryport.Track{}
-	paths := map[int64]string{}
+	tracks, paths := make(map[int64]libraryport.Track, len(album.Tracks)), make(map[int64]string, len(album.Tracks))
+	validationTracks := make(map[int64]libraryport.Track, len(album.Tracks)+len(base))
 	for _, t := range album.Tracks {
-		tracks[t.ID] = t
-		paths[t.ID] = t.Path
-	}
-	validationTracks := map[int64]libraryport.Track{}
-	for id, t := range tracks {
-		validationTracks[id] = t
+		tracks[t.ID], paths[t.ID], validationTracks[t.ID] = t, t.Path, t
 	}
 	for _, b := range base {
 		if _, ok := validationTracks[b.TrackID]; !ok {
@@ -122,7 +109,8 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 			paths[b.TrackID] = b.Path
 		}
 	}
-	for _, o := range pick(ops, pending) {
+	pendOps := pick(ops, pending)
+	for _, o := range pendOps {
 		for _, tr := range o.Tracks {
 			if _, ok := tracks[tr.TrackID]; !ok {
 				return p, conflict("stale_base", "a pending operation targets a file outside the album")
@@ -132,13 +120,9 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 	if err := checkOps(ops, validationTracks); err != nil {
 		return p, err
 	}
-	pendOps := pick(ops, pending)
-	need := map[int64]bool{}
-	cover := false
+	need, cover := map[int64]bool{}, false
 	for _, o := range pendOps {
-		if o.Type == "cover" {
-			cover = true
-		}
+		cover = cover || o.Type == "cover"
 		for _, t := range o.Tracks {
 			need[t.TrackID] = true
 		}
@@ -149,9 +133,9 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 		}
 	}
 	if checkBase {
-		current := make([]BaseTrack, 0, len(album.Tracks))
-		for _, t := range album.Tracks {
-			current = append(current, BaseTrack{TrackID: t.ID, Path: t.Path, Revision: t.Revision})
+		current := make([]BaseTrack, len(album.Tracks))
+		for i, t := range album.Tracks {
+			current[i] = BaseTrack{TrackID: t.ID, Path: t.Path, Revision: t.Revision}
 		}
 		given := map[int64]string{}
 		for _, b := range base {
@@ -183,7 +167,7 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 		for _, b := range base {
 			p.base = append(p.base, BaseTrack{TrackID: b.TrackID, Path: paths[b.TrackID], Revision: b.Revision})
 		}
-		sort.Slice(p.base, func(i, j int) bool { return p.base[i].TrackID < p.base[j].TrackID })
+		slices.SortFunc(p.base, func(a, b BaseTrack) int { return cmp.Compare(a.TrackID, b.TrackID) })
 	} else {
 		p.base = base
 	}
@@ -205,7 +189,7 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 	for t := range targets {
 		p.targets = append(p.targets, t)
 	}
-	sort.Strings(p.targets)
+	slices.Sort(p.targets)
 	for _, o := range pendOps {
 		if o.Type != "cover" || o.Action != "replace" {
 			continue
@@ -230,17 +214,14 @@ func (m *Module) prepare(ctx context.Context, lib libraryport.Port, album librar
 	if err != nil {
 		return p, err
 	}
-	plan := plans[0]
-	if plan.Refusal != nil {
-		// When the whole plan changes nothing, every op in it changes nothing.
-		if plan.Refusal.Reason == libraryport.ReasonUnchanged && len(fresh) > 0 {
+	if plans[0].Refusal != nil {
+		if plans[0].Refusal.Reason == libraryport.ReasonUnchanged && len(fresh) > 0 {
 			return p, unchanged(fresh)
 		}
-		return p, refused(plan.Refusal)
+		return p, refused(plans[0].Refusal)
 	}
-	p.preview = plan.Preview
+	p.preview = plans[0].Preview
 	p.images = append(p.images, previewImages(p.preview)...)
-
 	var same []string
 	for i, id := range pending {
 		d, u := digestOf(plans[i+1])
@@ -268,13 +249,11 @@ func quoted(ids []string) string {
 	return strings.Join(q, ", ")
 }
 
-// planPending plans the full pending set followed by each pending op's closure
-// in one PlanBatch call so every audio file is read once.
 func planPending(ctx context.Context, lib libraryport.Port, ops []Op, pending []string, base []BaseTrack) ([]libraryport.Plan, error) {
 	reqs := make([]libraryport.PlanRequest, 1+len(pending))
 	reqs[0] = requestWithBase(pick(ops, pending), nil, base)
 	for i, id := range pending {
-		set := []string{}
+		var set []string
 		for _, r := range closure(ops, []string{id}) {
 			if slices.Contains(pending, r) {
 				set = append(set, r)
@@ -285,17 +264,13 @@ func planPending(ctx context.Context, lib libraryport.Port, ops []Op, pending []
 	return lib.PlanBatch(ctx, reqs)
 }
 
-// digestOf returns a single-op plan's digest and whether the files already
-// hold what the op would write. A refused op alone has the digest "".
-func digestOf(plan libraryport.Plan) (digest string, same bool) {
+func digestOf(plan libraryport.Plan) (string, bool) {
 	if plan.Refusal != nil {
 		return "", plan.Refusal.Reason == libraryport.ReasonUnchanged
 	}
 	return plan.Preview.Digest, false
 }
 
-// currentAlbum is the album the proposal's files are on now. Files spread
-// over albums, or lost, can't be reviewed against one album.
 func (m *Module) currentAlbum(ctx context.Context, lib libraryport.Port, proposal int64) (libraryport.Album, error) {
 	id, err := m.currentAlbumID(ctx, lib, proposal)
 	if err != nil {
@@ -328,15 +303,12 @@ func (m *Module) currentAlbumID(ctx context.Context, lib libraryport.Port, propo
 }
 
 func currentAlbumPaths(ops []Op, base []BaseTrack, decisions map[string]string) []string {
-	wanted := map[int64]bool{}
-	all := false
+	wanted, all := map[int64]bool{}, false
 	for _, o := range ops {
 		if decisions[o.ID] != "pending" {
 			continue
 		}
-		if o.Type == "cover" {
-			all = true
-		}
+		all = all || o.Type == "cover"
 		for _, t := range o.Tracks {
 			wanted[t.TrackID] = true
 		}
@@ -351,9 +323,6 @@ func currentAlbumPaths(ops []Op, base []BaseTrack, decisions map[string]string) 
 }
 
 func resolveAlbumFromMap(paths []string, of map[string]int64) int64 {
-	if len(paths) == 0 {
-		return 0
-	}
 	var id int64
 	for _, p := range paths {
 		a := of[p]
@@ -381,15 +350,13 @@ func resolveCurrentAlbumID(ctx context.Context, lib libraryport.Port, ops []Op, 
 	return resolveAlbumFromMap(paths, of), nil
 }
 
-// checkDuplicates refuses ops that repeat a pending or declined op of
-// another proposal. A follow-up may repeat what its original declined.
 func checkDuplicates(ctx context.Context, tx *sqlx.Tx, self, followUp int64, fps map[string]string, ids []string) error {
 	for _, id := range ids {
-		rows := []struct {
+		var rows []struct {
 			Proposal int64  `db:"proposal_id"`
 			Op       string `db:"op_id"`
 			Decision string `db:"decision"`
-		}{}
+		}
 		if err := tx.SelectContext(ctx, &rows, `SELECT proposal_id, op_id, decision FROM agents_ops
 			WHERE fingerprint = ? AND decision IN ('pending', 'declined') AND proposal_id != ? ORDER BY proposal_id`, fps[id], self); err != nil {
 			return err
@@ -447,7 +414,34 @@ func insertTargets(ctx context.Context, tx *sqlx.Tx, id int64, paths []string) e
 	return nil
 }
 
-// postProposal files a new proposal against one album.
+func (m *Module) finishProposal(c *echo.Context, id int64, live bool, status int) error {
+	m.publish(id)
+	d, err := m.detail(c.Request().Context(), id, m.reviewBase(c), live)
+	if err != nil {
+		return err
+	}
+	return c.JSON(status, d)
+}
+
+func (m *Module) loadActiveHead(ctx context.Context, id int64, wantRev int, withdrawnMsg string) (proposalRow, map[string]opRow, revisionRow, error) {
+	prop, err := getProposal(ctx, m.db.R, id)
+	if err != nil {
+		return prop, nil, revisionRow{}, err
+	}
+	if prop.withdrawn() {
+		return prop, nil, revisionRow{}, conflict("invalid", withdrawnMsg)
+	}
+	if wantRev != prop.Head {
+		return prop, nil, revisionRow{}, staleRevision(prop.Head)
+	}
+	rows, err := getOps(ctx, m.db.R, id)
+	if err != nil {
+		return prop, nil, revisionRow{}, err
+	}
+	head, err := getRevision(ctx, m.db.R, id, prop.Head)
+	return prop, rows, head, err
+}
+
 func (m *Module) postProposal(c *echo.Context) error {
 	ctx, conn := c.Request().Context(), current(c)
 	var b createBody
@@ -495,7 +489,7 @@ func (m *Module) postProposal(c *echo.Context) error {
 		return err
 	}
 	var id int64
-	err = m.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
 		if err := m.checkRun(ctx, tx, conn, b.RunID); err != nil {
 			return err
 		}
@@ -547,20 +541,12 @@ func (m *Module) postProposal(c *echo.Context) error {
 		e.Data = data
 		_, err = m.insertEvent(ctx, tx, e)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	m.publish(id)
-	d, err := m.detail(ctx, id, m.reviewBase(c), false)
-	if err != nil {
-		return err
-	}
-	return c.JSON(http.StatusCreated, d)
+	return m.finishProposal(c, id, false, http.StatusCreated)
 }
 
-// postRevision is an agent's new revision: the full op list, with decided
-// ops unchanged.
 func (m *Module) postRevision(c *echo.Context) error {
 	ctx, conn := c.Request().Context(), current(c)
 	id, err := idParam(c, "id")
@@ -577,26 +563,12 @@ func (m *Module) postRevision(c *echo.Context) error {
 	if err := m.checkRunRead(ctx, conn, b.RunID); err != nil {
 		return err
 	}
-	prop, err := getProposal(ctx, m.db.R, id)
-	if err != nil {
-		return err
-	}
-	if prop.withdrawn() {
-		return conflict("invalid", "the proposal was withdrawn")
-	}
-	if b.ParentRevision != prop.Head {
-		return staleRevision(prop.Head)
-	}
-	rows, err := getOps(ctx, m.db.R, id)
+	prop, rows, head, err := m.loadActiveHead(ctx, id, b.ParentRevision, "the proposal was withdrawn")
 	if err != nil {
 		return err
 	}
 	if prop.Pending == 0 {
 		return conflict("decided_op", "every op of this proposal is decided; file a follow-up proposal instead")
-	}
-	head, err := getRevision(ctx, m.db.R, id, prop.Head)
-	if err != nil {
-		return err
 	}
 	old := head.ops()
 	var changed, dropped, added, pending []string
@@ -612,8 +584,7 @@ func (m *Module) postRevision(c *echo.Context) error {
 		case !ok:
 			dropped = append(dropped, o.ID)
 		case !sameOp(n, o):
-			changed = append(changed, o.ID)
-			pending = append(pending, o.ID)
+			changed, pending = append(changed, o.ID), append(pending, o.ID)
 		default:
 			pending = append(pending, o.ID)
 		}
@@ -625,8 +596,7 @@ func (m *Module) postRevision(c *echo.Context) error {
 		if _, used := rows[n.ID]; used {
 			return invalid("op id %q was used before in this proposal; pick a new one", n.ID)
 		}
-		added = append(added, n.ID)
-		pending = append(pending, n.ID)
+		added, pending = append(added, n.ID), append(pending, n.ID)
 	}
 	if len(changed)+len(dropped)+len(added) == 0 && sameText(head, b.textFields) {
 		return invalid("the revision changes nothing")
@@ -646,13 +616,13 @@ func (m *Module) postRevision(c *echo.Context) error {
 	for i := range b.Base {
 		b.Base[i].Path = recordedPaths[b.Base[i].TrackID]
 	}
-	p, err := m.prepare(ctx, lib, album, b.Ops, pending, b.Base, true, append(append([]string{}, changed...), added...))
+	fresh := append(slices.Clone(changed), added...)
+	p, err := m.prepare(ctx, lib, album, b.Ops, pending, b.Base, true, fresh)
 	if err != nil {
 		return err
 	}
-	s := snap(prop, rows)
-	rev := prop.Head + 1
-	err = m.db.Write(ctx, func(tx *sqlx.Tx) error {
+	s, rev := snap(prop, rows), prop.Head+1
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
 		cur, err := recheck(ctx, tx, id, s)
 		if err != nil {
 			return err
@@ -670,7 +640,7 @@ func (m *Module) postRevision(c *echo.Context) error {
 		if revs >= maxAgentRevisions {
 			return fail(http.StatusTooManyRequests, "budget", fmt.Sprintf("this proposal reached the limit of %d agent revisions", maxAgentRevisions), "kind", "proposal_revisions")
 		}
-		if err := checkDuplicates(ctx, tx, id, prop.FollowUpOf.Int64, p.fps, append(append([]string{}, changed...), added...)); err != nil {
+		if err := checkDuplicates(ctx, tx, id, prop.FollowUpOf.Int64, p.fps, fresh); err != nil {
 			return err
 		}
 		now := m.now()
@@ -685,8 +655,7 @@ func (m *Module) postRevision(c *echo.Context) error {
 		}
 		for _, o := range b.Ops {
 			if slices.Contains(added, o.ID) {
-				_, err = tx.ExecContext(ctx, `INSERT INTO agents_ops (proposal_id, op_id, type, fingerprint, decision) VALUES (?, ?, ?, ?, 'pending')`,
-					id, o.ID, o.Type, p.fps[o.ID])
+				_, err = tx.ExecContext(ctx, `INSERT INTO agents_ops (proposal_id, op_id, type, fingerprint, decision) VALUES (?, ?, ?, ?, 'pending')`, id, o.ID, o.Type, p.fps[o.ID])
 			} else {
 				_, err = tx.ExecContext(ctx, `UPDATE agents_ops SET type = ?, fingerprint = ? WHERE proposal_id = ? AND op_id = ?`, o.Type, p.fps[o.ID], id, o.ID)
 			}
@@ -711,20 +680,14 @@ func (m *Module) postRevision(c *echo.Context) error {
 		e.Data = map[string]any{"from": prop.Head, "to": rev, "changed": orEmpty(changed), "dropped": orEmpty(dropped), "added": orEmpty(added)}
 		_, err = m.insertEvent(ctx, tx, e)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	m.publish(id)
-	d, err := m.detail(ctx, id, m.reviewBase(c), false)
-	if err != nil {
-		return err
-	}
-	return c.JSON(http.StatusCreated, d)
+	return m.finishProposal(c, id, false, http.StatusCreated)
 }
 
 func sameText(r revisionRow, t textFields) bool {
-	conf := sql.NullInt64{}
+	var conf sql.NullInt64
 	if t.Confidence != nil {
 		conf = sql.NullInt64{Int64: int64(*t.Confidence), Valid: true}
 	}
@@ -750,8 +713,6 @@ type userReviseBody struct {
 	Ops            []userEdit `json:"ops"`
 }
 
-// postUserRevision is a reviewer's edit of pending values. It adds no op,
-// track or image; it writes no file.
 func (m *Module) postUserRevision(c *echo.Context) error {
 	ctx := c.Request().Context()
 	id, err := idParam(c, "id")
@@ -765,21 +726,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 	if len(b.Ops) == 0 {
 		return invalid("name at least one op to edit")
 	}
-	prop, err := getProposal(ctx, m.db.R, id)
-	if err != nil {
-		return err
-	}
-	if prop.withdrawn() {
-		return conflict("invalid", "the proposal was withdrawn")
-	}
-	if b.ParentRevision != prop.Head {
-		return staleRevision(prop.Head)
-	}
-	rows, err := getOps(ctx, m.db.R, id)
-	if err != nil {
-		return err
-	}
-	head, err := getRevision(ctx, m.db.R, id, prop.Head)
+	prop, rows, head, err := m.loadActiveHead(ctx, id, b.ParentRevision, "the proposal was withdrawn")
 	if err != nil {
 		return err
 	}
@@ -791,8 +738,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 		After   any    `json:"after"`
 		Field   string `json:"field,omitempty"`
 	}
-	edits := []change{}
-	seen := map[string]bool{}
+	edits, seen := []change{}, map[string]bool{}
 	for _, e := range b.Ops {
 		if seen[e.ID] {
 			return invalid("op %q is listed twice", e.ID)
@@ -821,8 +767,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 			for _, t := range o.Tracks {
 				before[t.TrackID] = t.Values
 			}
-			next := []OpTrack{}
-			got := map[int64]bool{}
+			next, got := []OpTrack{}, map[int64]bool{}
 			for _, t := range *e.Tracks {
 				old, ok := before[t.TrackID]
 				if !ok {
@@ -835,7 +780,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 				if t.Values == nil {
 					t.Values = []string{}
 				}
-				if mustJSON(old) != mustJSON(t.Values) {
+				if !slices.Equal(old, t.Values) {
 					edits = append(edits, change{Op: e.ID, TrackID: t.TrackID, Before: old, After: t.Values})
 				}
 				next = append(next, t)
@@ -866,7 +811,7 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 	if len(edits) == 0 {
 		return invalid("the edit changes nothing")
 	}
-	pending := []string{}
+	var pending []string
 	for _, o := range ops {
 		if rows[o.ID].Decision == "pending" {
 			pending = append(pending, o.ID)
@@ -884,15 +829,13 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	a := userActor(ctx)
-	s := snap(prop, rows)
-	rev := prop.Head + 1
+	a, s, rev := userActor(ctx), snap(prop, rows), prop.Head+1
 	t := textFields{Title: head.Title, Reason: head.Reason, Uncertainties: head.Uncertainties, Evidence: head.evidence()}
 	if head.Confidence.Valid {
 		v := int(head.Confidence.Int64)
 		t.Confidence = &v
 	}
-	err = m.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
 		if _, err := recheck(ctx, tx, id, s); err != nil {
 			return err
 		}
@@ -915,20 +858,13 @@ func (m *Module) postUserRevision(c *echo.Context) error {
 			return err
 		}
 		e := userEvent(a, "proposal_edited")
-		e.Proposal, e.Revision = id, rev
-		e.Data = map[string]any{"from": prop.Head, "to": rev, "edits": edits}
+		e.Proposal, e.Revision, e.Data = id, rev, map[string]any{"from": prop.Head, "to": rev, "edits": edits}
 		_, err := m.insertEvent(ctx, tx, e)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	m.publish(id)
-	d, err := m.detail(ctx, id, m.reviewBase(c), true)
-	if err != nil {
-		return err
-	}
-	return c.JSON(http.StatusOK, d)
+	return m.finishProposal(c, id, true, http.StatusOK)
 }
 
 type withdrawBody struct {
@@ -937,7 +873,6 @@ type withdrawBody struct {
 	Reason   string `json:"reason"`
 }
 
-// postWithdraw is an agent taking back its pending ops.
 func (m *Module) postWithdraw(c *echo.Context) error {
 	ctx, conn := c.Request().Context(), current(c)
 	id, err := idParam(c, "id")
@@ -951,22 +886,12 @@ func (m *Module) postWithdraw(c *echo.Context) error {
 	if utf8.RuneCountInString(b.Reason) > maxBody {
 		return invalid("reason has at most %d characters", maxBody)
 	}
-	prop, err := getProposal(ctx, m.db.R, id)
-	if err != nil {
-		return err
-	}
-	if prop.withdrawn() {
-		return conflict("invalid", "the proposal was already withdrawn")
-	}
-	if b.Revision != prop.Head {
-		return staleRevision(prop.Head)
-	}
-	rows, err := getOps(ctx, m.db.R, id)
+	prop, rows, _, err := m.loadActiveHead(ctx, id, b.Revision, "the proposal was already withdrawn")
 	if err != nil {
 		return err
 	}
 	s := snap(prop, rows)
-	err = m.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
 		if _, err := recheck(ctx, tx, id, s); err != nil {
 			return err
 		}
@@ -988,21 +913,10 @@ func (m *Module) postWithdraw(c *echo.Context) error {
 		e.Proposal, e.Revision, e.Body = id, prop.Head, b.Reason
 		_, err := m.insertEvent(ctx, tx, e)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	m.publish(id)
-	d, err := m.detail(ctx, id, m.reviewBase(c), false)
-	if err != nil {
-		return err
-	}
-	return c.JSON(http.StatusOK, d)
-}
-
-type commentBody struct {
-	RunID int64  `json:"run_id"`
-	Body  string `json:"body"`
+	return m.finishProposal(c, id, false, http.StatusOK)
 }
 
 func checkComment(s string) error {
@@ -1010,6 +924,11 @@ func checkComment(s string) error {
 		return invalid("a comment has 1 to %d characters", maxBody)
 	}
 	return nil
+}
+
+type commentBody struct {
+	RunID int64  `json:"run_id"`
+	Body  string `json:"body"`
 }
 
 func (m *Module) postAgentComment(c *echo.Context) error {
@@ -1026,7 +945,7 @@ func (m *Module) postAgentComment(c *echo.Context) error {
 		return err
 	}
 	var eid int64
-	err = m.db.Write(ctx, func(tx *sqlx.Tx) error {
+	if err := m.db.Write(ctx, func(tx *sqlx.Tx) error {
 		p, err := getProposal(ctx, tx, id)
 		if err != nil {
 			return err
@@ -1045,8 +964,7 @@ func (m *Module) postAgentComment(c *echo.Context) error {
 		e.Proposal, e.Revision, e.Body = id, p.Head, b.Body
 		eid, err = m.insertEvent(ctx, tx, e)
 		return err
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	m.publish(id)

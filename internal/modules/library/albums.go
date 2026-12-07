@@ -3,61 +3,195 @@ package library
 import (
 	"cmp"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/tikhonp/shelf/internal/modules/library/tagio"
+	"github.com/tikhonp/shelf/internal/source"
 )
 
-// file is one audio file in the index.
+// factsVersion bumps whenever facts or checks change, forcing a re-read.
+const factsVersion = 2
+
+// facts is what the index keeps of one audio file to group and check without re-reading disk.
+type facts struct {
+	AlbumID     string            `json:"album_id"`
+	Album       string            `json:"album"`
+	AlbumKey    string            `json:"album_key"`
+	AlbumArtist string            `json:"album_artist"`
+	Artist      string            `json:"artist"`
+	Title       string            `json:"title"`
+	Track       int               `json:"track"`
+	Disc        int               `json:"disc"`
+	Year        int               `json:"year"`
+	Compilation bool              `json:"compilation"`
+	MBAlbumID   string            `json:"mb_album_id"`
+	HasPicture  bool              `json:"has_picture"`
+	Codec       string            `json:"codec"`
+	BitDepth    int               `json:"bit_depth"`
+	SampleRate  int               `json:"sample_rate"`
+	LengthMS    int64             `json:"length_ms"`
+	Shared      map[string]string `json:"shared"`
+	Issues      []Issue           `json:"issues"`
+}
+
+// Issue is one thing a check found.
+type Issue struct {
+	Kind   Kind     `json:"kind"`
+	Fields []string `json:"fields,omitempty"`
+}
+
+// Kind names a check.
+type Kind string
+
+const (
+	MissingTag     Kind = "missing_tag"
+	SplitAlbum     Kind = "split_album"
+	ValuesDiffer   Kind = "values_differ"
+	TagsDisagree   Kind = "tags_disagree"
+	ReissueYear    Kind = "reissue_year"
+	NoReleaseDate  Kind = "no_releasedate"
+	VariousArtists Kind = "various_artists"
+	ArtistSplit    Kind = "artist_split"
+	TwoReleases    Kind = "two_releases"
+	NoCover        Kind = "no_cover"
+
+	GuideAlbumArtists Kind = "guide_albumartists"
+	GuideReplayGain   Kind = "guide_replaygain"
+)
+
+// Kinds lists every check in filter menu order.
+var Kinds = []Kind{
+	MissingTag, SplitAlbum, ValuesDiffer, TagsDisagree, ReissueYear, NoReleaseDate,
+	VariousArtists, ArtistSplit, TwoReleases, NoCover, GuideAlbumArtists, GuideReplayGain,
+}
+
+func (k Kind) Guide() bool { return strings.HasPrefix(string(k), "guide_") }
+
+var (
+	required = []string{"title", "artist", "album", "track"}
+	shared   = []string{
+		"albumartist", "albumartists", "albumversion", "compilation", "releasedate", "originaldate",
+		"disctotal", "recordlabel", "catalognumber", "barcode", "releasetype", "releasecountry",
+		"releasestatus", "musicbrainz_albumartistid",
+	}
+	releaseIDs = []string{"musicbrainz_albumid", "musicbrainz_releasegroupid"}
+	discFolder = regexp.MustCompile(`(?i)^(cd|disc|disk)\s*\d+$`)
+)
+
+func read(r *tagio.Rules, f tagio.File, rel string) facts {
+	v := r.View(f, rel)
+	date, original, _ := v.Dates()
+	fc := facts{
+		AlbumID: v.AlbumID(), Album: v.Album(), AlbumKey: tagio.Fold(v.First("album")),
+		AlbumArtist: v.AlbumArtist(), Artist: v.Artist(), Title: v.Title(),
+		Track: v.Track(), Disc: v.Disc(), Year: tagio.Year(date), Compilation: v.Compilation(),
+		MBAlbumID: v.First("musicbrainz_albumid"), HasPicture: len(f.Pictures) > 0,
+		Codec: cmp.Or(f.Audio.Codec, f.Format.Name), BitDepth: int(f.Audio.BitDepth),
+		SampleRate: int(f.Audio.SampleRate), LengthMS: f.Audio.Length.Milliseconds(),
+		Shared: map[string]string{},
+	}
+	for _, list := range [][]string{shared, releaseIDs} {
+		for _, s := range list {
+			if vs := v.Tags[s]; len(vs) > 0 {
+				fc.Shared[s] = strings.Join(vs, "\x1f")
+			}
+		}
+	}
+	var missing []string
+	for _, field := range required {
+		if len(v.Tags[field]) == 0 {
+			missing = append(missing, field)
+		}
+	}
+	if missing != nil {
+		fc.Issues = append(fc.Issues, Issue{Kind: MissingTag, Fields: missing})
+	}
+	if d := r.Disagreements(f); d != nil {
+		fc.Issues = append(fc.Issues, Issue{Kind: TagsDisagree, Fields: d})
+	}
+	if original != "" && tagio.Year(date) > tagio.Year(original) {
+		fc.Issues = append(fc.Issues, Issue{Kind: ReissueYear, Fields: []string{"originaldate", "recordingdate", "releasedate"}})
+	}
+	if !hasKey(f, "RELEASEDATE") {
+		fc.Issues = append(fc.Issues, Issue{Kind: NoReleaseDate, Fields: []string{"releasedate"}})
+	}
+	var split []string
+	if ids := v.Tags["musicbrainz_artistid"]; len(ids) > 0 && len(ids) != len(v.Artists()) {
+		split = append(split, "artist")
+	}
+	if ids := v.Tags["musicbrainz_albumartistid"]; len(ids) > 0 && (len(v.Tags["albumartist"]) > 0 || len(v.Tags["albumartists"]) > 0) &&
+		len(ids) != len(v.AlbumArtists()) {
+		split = append(split, "albumartist")
+	}
+	if split != nil {
+		fc.Issues = append(fc.Issues, Issue{Kind: ArtistSplit, Fields: split})
+	}
+	if len(v.Tags["albumartists"]) == 0 {
+		fc.Issues = append(fc.Issues, Issue{Kind: GuideAlbumArtists, Fields: []string{"albumartists"}})
+	}
+	if len(v.Tags["replaygain_track_gain"]) == 0 && len(v.Tags["r128_track_gain"]) == 0 {
+		fc.Issues = append(fc.Issues, Issue{Kind: GuideReplayGain, Fields: []string{"replaygain_track_gain"}})
+	}
+	return fc
+}
+
+func hasKey(f tagio.File, key string) bool {
+	for k := range f.Tags {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func (fc facts) quality() source.Quality {
+	return source.Quality{Codec: fc.Codec, BitDepth: fc.BitDepth, SampleRate: fc.SampleRate}
+}
+
+func releaseFolder(rel string) string {
+	dir := path.Dir(rel)
+	if discFolder.MatchString(path.Base(dir)) {
+		return path.Dir(dir)
+	}
+	return dir
+}
+
 type file struct {
-	ID   int64
-	Path string // inside the music folder, with slashes
-	Size int64
-	// ModNS is the mtime in nanoseconds. A file whose size and mtime match
-	// the index isn't read again.
-	ModNS    int64
-	Revision string
-	// Rules and Version name what the facts were derived under.
-	Rules   string
-	Version int
-	// Error is why the file couldn't be read. Such a file joins no album.
-	Error string
-	// FirstSeen is the file's mtime when the index first saw it. It stays,
-	// so an album keeps its place in "date added" after a retag.
+	ID        int64
+	Path      string
+	Size      int64
+	ModNS     int64
+	Revision  string
+	Rules     string
+	Version   int
+	Error     string
 	FirstSeen time.Time
 	Facts     facts
 }
 
-// album is the files of one Navidrome album inside one release folder.
 type album struct {
-	Folder  string
-	AlbumID string
-	Files   []*file
-	Title   string
-	Artist  string
-	Year    int
-	Quality string
-	// LengthMS and Size are sums over the tracks.
+	Folder   string
+	AlbumID  string
+	Files    []*file
+	Title    string
+	Artist   string
+	Year     int
+	Quality  string
 	LengthMS int64
 	Size     int64
 	Added    time.Time
 	HasMBID  bool
 	Issues   []Issue
-	// Types are the release types its tracks hold, lower case and sorted.
-	Types []string
-	// Source is where it came from. The walk sets it after group.
-	Source AlbumSource
-	// CoverV fingerprints the album's shown cover for cache-busted cover URLs.
-	CoverV string
+	Types    []string
+	Source   AlbumSource
+	CoverV   string
 }
 
-// key names an album in the index.
 type albumKey struct{ folder, id string }
 
-// group sorts readable files into albums and runs the album checks. images
-// maps each folder to the lowercase names of the image files in it.
 func group(files []*file, images map[string][]string, r *tagio.Rules) []*album {
 	by := map[albumKey]*album{}
 	var out []*album
@@ -106,7 +240,6 @@ func (a *album) summarize() {
 			a.Added = f.FirstSeen
 		}
 		for t := range strings.SplitSeq(fc.Shared["releasetype"], "\x1f") {
-			// Navidrome lists an album under every type any of its tracks holds.
 			if t = strings.ToLower(strings.TrimSpace(t)); t != "" && !slices.Contains(a.Types, t) {
 				a.Types = append(a.Types, t)
 			}
@@ -122,8 +255,7 @@ func (a *album) summarize() {
 }
 
 func (a *album) check(images map[string][]string, r *tagio.Rules) {
-	fields := map[Kind][]string{}
-	has := map[Kind]bool{}
+	fields, has := map[Kind][]string{}, map[Kind]bool{}
 	add := func(k Kind, fs ...string) {
 		has[k] = true
 		for _, f := range fs {
@@ -161,15 +293,11 @@ func (a *album) check(images map[string][]string, r *tagio.Rules) {
 	}
 }
 
-// differ reports whether the tracks hold more than one value of a field. A
-// track without the field counts as one more value.
 func differ(files []*file, field string) bool {
 	v := files[0].Facts.Shared[field]
 	return slices.ContainsFunc(files[1:], func(f *file) bool { return f.Facts.Shared[field] != v })
 }
 
-// hasCover follows Navidrome's cover priority: an image file in one of the
-// album's folders that matches a pattern, or an embedded picture.
 func (a *album) hasCover(images map[string][]string, r *tagio.Rules) bool {
 	if r.EmbeddedCovers() && slices.ContainsFunc(a.Files, func(f *file) bool { return f.Facts.HasPicture }) {
 		return true
@@ -186,12 +314,8 @@ func (a *album) hasCover(images map[string][]string, r *tagio.Rules) bool {
 	return false
 }
 
-// folders are the album's release folder and every folder a track is in.
 func (a *album) folders() []string { return albumFolders(a.Folder, pathsOf(a.Files)) }
 
-// albumFolders are a release folder and the folders of its tracks, in the
-// order Navidrome looks through them for an album's cover: the release
-// folder, then the disc folders by name.
 func albumFolders(release string, paths []string) []string {
 	var discs []string
 	for _, p := range paths {
@@ -211,9 +335,6 @@ func pathsOf(files []*file) []string {
 	return out
 }
 
-// splits marks albums of one release folder that share a name: Navidrome
-// shows them apart. When their MusicBrainz album IDs differ, the folder
-// also holds tracks of two releases.
 func splits(albums []*album) {
 	type nameKey struct{ folder, name string }
 	by := map[nameKey][]*album{}
@@ -264,7 +385,6 @@ func sortIssues(is []Issue) {
 	})
 }
 
-// lamp reports whether an album has an issue that isn't style only.
 func (a *album) lamp() bool {
 	return slices.ContainsFunc(a.Issues, func(is Issue) bool { return !is.Kind.Guide() })
 }

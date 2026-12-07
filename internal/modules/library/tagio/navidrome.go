@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -20,30 +21,15 @@ import (
 	"github.com/google/uuid"
 )
 
-// Navidrome is the test of every write, so shelf reads a file the way
-// Navidrome's scanner does: its mappings, changed by the owner's Navidrome
-// settings, its artist split, its date rules and its album ID. The code
-// follows Navidrome 0.64.2's model/metadata and model/tag_mappings.go.
-
-// NavidromeConfig holds the Navidrome settings that change how it reads
-// tags. Navidrome's GET /api/config/ returns them.
 type NavidromeConfig struct {
-	// Tags is Navidrome's Tags setting: changes to the mappings, keyed by
-	// field name.
-	Tags map[string]TagConfig
-	// ArtistSplitExceptions are names Navidrome never splits.
+	Tags                  map[string]TagConfig
 	ArtistSplitExceptions []string
-	// ArtistJoiner joins several artists into one display name.
-	ArtistJoiner string
-	// GenreSeparators is the deprecated Scanner.GenreSeparators.
-	GenreSeparators string
-	// AlbumPID is the album ID spec, PID.Album.
-	AlbumPID string
-	// CoverArtPriority lists where Navidrome looks for an album's cover.
-	CoverArtPriority string
+	ArtistJoiner          string
+	GenreSeparators       string
+	AlbumPID              string
+	CoverArtPriority      string
 }
 
-// TagConfig is one entry of Navidrome's Tags setting.
 type TagConfig struct {
 	Ignore    bool
 	Aliases   []string
@@ -53,7 +39,6 @@ type TagConfig struct {
 	Album     bool
 }
 
-// Navidrome's defaults and fixed names.
 const (
 	DefaultAlbumPID         = "musicbrainz_albumid|albumartistid,album,albumversion,releasedate"
 	DefaultArtistJoiner     = " • "
@@ -61,14 +46,10 @@ const (
 	UnknownArtist           = "[Unknown Artist]"
 	UnknownAlbum            = "[Unknown Album]"
 	VariousArtists          = "Various Artists"
-	// libraryID is the one library the music folder is in Navidrome.
-	libraryID = 1
-	// defaultMaxLength is where Navidrome cuts a value of a field without
-	// its own limit.
-	defaultMaxLength = 1024
+	libraryID               = 1
+	defaultMaxLength        = 1024
 )
 
-// Rules are Navidrome's mappings with the owner's settings applied.
 type Rules struct {
 	fields     map[string]*rule
 	artistRx   *regexp.Regexp
@@ -87,11 +68,10 @@ type rule struct {
 	splitRx *regexp.Regexp
 }
 
-// DefaultRules are Navidrome's rules with no settings changed.
-func DefaultRules() *Rules { return NewRules(NavidromeConfig{}) }
+var defaultRules = sync.OnceValue(func() *Rules { return NewRules(NavidromeConfig{}) })
 
-// NewRules applies Navidrome's settings to its mappings, as its
-// loadTagMappings does.
+func DefaultRules() *Rules { return defaultRules() }
+
 func NewRules(c NavidromeConfig) *Rules {
 	r := &Rules{
 		fields:   make(map[string]*rule, len(fields)),
@@ -100,7 +80,7 @@ func NewRules(c NavidromeConfig) *Rules {
 		joiner:   cmp.Or(c.ArtistJoiner, DefaultArtistJoiner),
 		albumPID: cmp.Or(strings.TrimSpace(c.AlbumPID), DefaultAlbumPID),
 	}
-	base := map[string]TagConfig{}
+	base := make(map[string]TagConfig, len(fields))
 	for _, f := range fields {
 		base[f.Name] = TagConfig{Aliases: f.Aliases, Type: f.Type, MaxLength: f.MaxLength, Split: f.Split, Album: f.Album}
 	}
@@ -130,13 +110,12 @@ func NewRules(c NavidromeConfig) *Rules {
 	}
 	for name, tc := range base {
 		ru := &rule{aliases: tc.Aliases, typ: tc.Type, maxLen: cmp.Or(tc.MaxLength, defaultMaxLength)}
-		// Navidrome splits only text fields.
 		if tc.Type == "" || tc.Type == "string" {
 			ru.splitRx = splitRx(tc.Split)
 		}
 		r.fields[name] = ru
 	}
-	for _, p := range strings.Split(cmp.Or(c.CoverArtPriority, DefaultCoverArtPriority), ",") {
+	for p := range strings.SplitSeq(cmp.Or(c.CoverArtPriority, DefaultCoverArtPriority), ",") {
 		switch p = strings.ToLower(strings.TrimSpace(p)); p {
 		case "embedded":
 			r.embedded = true
@@ -151,13 +130,11 @@ func NewRules(c NavidromeConfig) *Rules {
 	return r
 }
 
-// ID names the rules, so a reading made under other rules can be redone.
-func (r *Rules) ID() string { return r.id }
+func (r *Rules) ID() string           { return r.id }
+func (r *Rules) AlbumPID() string     { return r.albumPID }
+func (r *Rules) CoverNames() []string { return slices.Clone(r.coverNames) }
+func (r *Rules) EmbeddedCovers() bool { return r.embedded }
 
-// AlbumPID is the album ID spec in force.
-func (r *Rules) AlbumPID() string { return r.albumPID }
-
-// splitRx matches any of the separators, ignoring case.
 func splitRx(seps []string) *regexp.Regexp {
 	var q []string
 	for _, s := range seps {
@@ -171,8 +148,6 @@ func splitRx(seps []string) *regexp.Regexp {
 	return regexp.MustCompile("(?i)(" + strings.Join(q, "|") + ")")
 }
 
-// exceptionsRx matches the longest exception first, since Go's alternation
-// takes the leftmost match.
 func exceptionsRx(names []string) *regexp.Regexp {
 	var ns []string
 	for _, n := range names {
@@ -183,19 +158,13 @@ func exceptionsRx(names []string) *regexp.Regexp {
 	if len(ns) == 0 {
 		return nil
 	}
-	slices.SortFunc(ns, func(a, b string) int {
-		if d := cmp.Compare(len(b), len(a)); d != 0 {
-			return d
-		}
-		return cmp.Compare(a, b)
-	})
+	slices.SortFunc(ns, func(a, b string) int { return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b)) })
 	for i, n := range ns {
 		ns[i] = regexp.QuoteMeta(n)
 	}
 	return regexp.MustCompile("(?i)(" + strings.Join(ns, "|") + ")")
 }
 
-// participant fields hold artist names, where the exceptions apply.
 var participant = map[string]bool{
 	"artist": true, "artists": true, "artistsort": true, "artistssort": true,
 	"albumartist": true, "albumartists": true, "albumartistsort": true, "albumartistssort": true,
@@ -232,19 +201,13 @@ func wordBounded(s string, start, end int) bool {
 	return !word(before) && !word(after)
 }
 
-// View is a file as Navidrome reads it.
 type View struct {
-	r *Rules
-	// Tags maps each field to its values after Navidrome's cleaning: aliases
-	// merged in order, values split, duplicates and empties dropped, dates
-	// and IDs parsed.
-	Tags map[string][]string
-	// Path is the file's path inside the music folder, with slashes.
+	r          *Rules
+	Tags       map[string][]string
 	Path       string
 	HasPicture bool
 }
 
-// View reads f as Navidrome would, at rel inside the music folder.
 func (r *Rules) View(f File, rel string) View {
 	raw := make(map[string][]string, len(f.Tags))
 	for k, vs := range f.Tags {
@@ -280,11 +243,8 @@ func (r *Rules) View(f File, rel string) View {
 	return v
 }
 
-// pairs reads a pair field such as lyrics. Only its values matter to shelf,
-// so the keys Navidrome pairs them with are left out.
 func pairs(name string, ru *rule, raw map[string][]string) []string {
-	var out []string
-	keys := make([]string, 0, len(raw))
+	var out, keys []string
 	for k := range raw {
 		if strings.HasPrefix(k, name+":") {
 			keys = append(keys, k)
@@ -333,8 +293,6 @@ func sanitize(ru *rule, v string) string {
 	return v
 }
 
-// parseDate keeps a full date or a year and month, and otherwise the
-// first year in the value.
 func parseDate(v string) string {
 	if len(v) < 4 {
 		return ""
@@ -355,8 +313,6 @@ func parseDate(v string) string {
 	return m[1]
 }
 
-// First is a field's first value, which is what Navidrome shows of a
-// single-value field.
 func (v View) First(field string) string {
 	if vs := v.Tags[field]; len(vs) > 0 {
 		return vs[0]
@@ -364,7 +320,6 @@ func (v View) First(field string) string {
 	return ""
 }
 
-// Title is the title, or the file name without its extension.
 func (v View) Title() string {
 	if t := v.First("title"); t != "" {
 		return t
@@ -373,16 +328,13 @@ func (v View) Title() string {
 	return strings.TrimSuffix(b, path.Ext(b))
 }
 
-// Album is the album's name, or Navidrome's placeholder.
 func (v View) Album() string { return cmp.Or(v.First("album"), UnknownAlbum) }
 
-// Compilation is the compilation flag as Navidrome parses it.
 func (v View) Compilation() bool {
 	b, _ := strconv.ParseBool(v.First("compilation"))
 	return b
 }
 
-// Track and Disc are the numbers before any "/total".
 func (v View) Track() int { return number(v.First("track")) }
 func (v View) Disc() int  { return number(v.First("disc")) }
 
@@ -395,8 +347,6 @@ func number(s string) int {
 	return int(n)
 }
 
-// Artists are the track's artists: the multi-value tag, or the single tag
-// split by Navidrome's separators.
 func (v View) Artists() []string {
 	if a := v.artistValues("artist", "artists"); len(a) > 0 {
 		return a
@@ -404,8 +354,6 @@ func (v View) Artists() []string {
 	return []string{UnknownArtist}
 }
 
-// AlbumArtists are the album's artists. Without a tag they are the track's
-// artists, or Various Artists on a compilation.
 func (v View) AlbumArtists() []string {
 	if a := v.artistValues("albumartist", "albumartists"); len(a) > 0 {
 		return a
@@ -437,12 +385,8 @@ func (v View) artistValues(single, multi string) []string {
 	return out
 }
 
-// Artist is the track artist's display name.
-func (v View) Artist() string {
-	return cmp.Or(v.joined("artist"), v.joined("artists"), UnknownArtist)
-}
+func (v View) Artist() string { return cmp.Or(v.joined("artist"), v.joined("artists"), UnknownArtist) }
 
-// AlbumArtist is the album artist's display name, which feeds the album ID.
 func (v View) AlbumArtist() string {
 	fallback := UnknownArtist
 	if v.Compilation() {
@@ -453,10 +397,6 @@ func (v View) AlbumArtist() string {
 
 func (v View) joined(field string) string { return strings.Join(v.Tags[field], v.r.joiner) }
 
-// Dates are the date Navidrome shows, the original date and the release
-// date. With an original date, no release date and a date no earlier,
-// Navidrome reads the date as the release date, because taggers long wrote the
-// release date there.
 func (v View) Dates() (date, original, release string) {
 	date, original, release = v.First("recordingdate"), v.First("originaldate"), v.First("releasedate")
 	if original != "" && release == "" && date >= original {
@@ -465,7 +405,6 @@ func (v View) Dates() (date, original, release string) {
 	return cmp.Or(date, original, release), original, release
 }
 
-// Year is the year of a date, or 0.
 func Year(date string) int {
 	if len(date) < 4 {
 		return 0
@@ -474,9 +413,6 @@ func Year(date string) int {
 	return y
 }
 
-// AlbumID is the album's ID in Navidrome. The spec names fields in
-// alternatives split by "|", and the first alternative with any value is
-// hashed.
 func (v View) AlbumID() string { return v.pid(v.r.albumPID) }
 
 func (v View) pid(spec string) string {
@@ -532,18 +468,13 @@ func (v View) legacyAlbumID() string {
 	return encodeID(md5.Sum([]byte(key)))
 }
 
-// hashID is Navidrome's id.NewHash of one value.
 func hashID(s string) string { return encodeID(md5.Sum([]byte(s + "\u200b"))) }
-
 func encodeID(b [16]byte) string {
 	return fmt.Sprintf("%022s", new(big.Int).SetBytes(b[:]).Text(62))
 }
 
-// Fold lowercases a name and turns typographic quotes and dashes into
-// ASCII ones, as Navidrome does before hashing it.
 func Fold(s string) string { return clearASCII(strings.ToLower(s)) }
 
-// clearASCII is Navidrome's str.Clear.
 var clearASCII = func() func(string) string {
 	var pairs []string
 	for ascii, from := range map[string]string{"'": "‘’‛′", `"`: "＂〃ˮײ᳓″‶˶ʺ“”˝‟", "-": "‐–—−―"} {
@@ -554,19 +485,6 @@ var clearASCII = func() func(string) string {
 	return strings.NewReplacer(pairs...).Replace
 }()
 
-// CoverNames are the file name patterns Navidrome tries for an album's
-// cover, lowercase, in order.
-func (r *Rules) CoverNames() []string { return slices.Clone(r.coverNames) }
-
-// EmbeddedCovers reports whether Navidrome shows embedded pictures.
-func (r *Rules) EmbeddedCovers() bool { return r.embedded }
-
-// Disagreements lists the fields that two keys of f feed with different
-// values, such as a stale ALBUM ARTIST beside ALBUMARTIST. Navidrome takes
-// the first alias of a single value and merges the aliases of a
-// multi-value tag, so either way one of them shows wrong. In a date field, a
-// year agrees with a full date in that year, such as Picard's
-// ORIGINALYEAR=1997 beside ORIGINALDATE=1997-07-01.
 func (r *Rules) Disagreements(f File) []string {
 	feeds := map[string][]string{}
 	for k := range f.Tags {
@@ -577,10 +495,7 @@ func (r *Rules) Disagreements(f File) []string {
 			}
 		}
 		for field, ru := range r.fields {
-			if ru.typ == "pair" {
-				continue
-			}
-			if slices.ContainsFunc(names, func(n string) bool { return slices.Contains(ru.aliases, n) }) {
+			if ru.typ != "pair" && slices.ContainsFunc(names, func(n string) bool { return slices.Contains(ru.aliases, n) }) {
 				feeds[field] = append(feeds[field], k)
 			}
 		}
@@ -588,8 +503,6 @@ func (r *Rules) Disagreements(f File) []string {
 	var out []string
 	for field, keys := range feeds {
 		isDate := r.fields[field].typ == "date"
-		// Agreement between dates is not transitive, so compare every pair. Then the
-		// random order of the map's keys can't change the result.
 	pairs:
 		for i, a := range keys {
 			for _, b := range keys[i+1:] {
@@ -611,8 +524,6 @@ func valuesAgree(a, b []string, date bool) bool {
 	return slices.EqualFunc(a, b, datesAgree)
 }
 
-// datesAgree reports whether two dates are equal or the shorter one is a year
-// or a year and month that starts the longer one.
 func datesAgree(a, b string) bool {
 	if a == b {
 		return true

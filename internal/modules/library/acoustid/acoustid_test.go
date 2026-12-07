@@ -19,7 +19,7 @@ func client(t *testing.T, h http.HandlerFunc) *Client {
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	c := New("secret-key", "test")
-	c.Base, c.limit = srv.URL, musicbrainz.NewLimiter(0)
+	c.Base, c.Limit = srv.URL, musicbrainz.NewLimiter(0)
 	return c
 }
 
