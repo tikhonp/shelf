@@ -58,8 +58,9 @@ Before committing: `make check`, `make lint`, `make web-check`, `docker build .`
 ```
 cmd/shelf/              serve | manage <command> | healthcheck | version
 cmd/shelf-wrapper/      supervisor for the wrapper-lite image: runs it, signs it in, serves the control API
-internal/platform/      config, obs, db, migrations, httpx, module, web, ui, jobs, backup, hub, testwait
+internal/platform/      config, obs, db, migrations, httpx, module, web, ui, jobs, backup, hub, auth, identity, testwait
 internal/source/        catalog types, the source interfaces and the registry
+internal/libraryport/   shared library port for external agents
 internal/wrapperapi/    the control API's types, shared by shelf and shelf-wrapper
 internal/modules/       downloads, catalog, fakesource, navidrome, telegram, qobuz, applemusic, library, agents
 web/                    the Vue app

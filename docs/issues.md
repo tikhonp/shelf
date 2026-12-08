@@ -15,5 +15,5 @@ Open bugs, upstream limits, and dependency constraints.
 
 ## Dependency constraints
 
-- **TypeScript pinned at `6.0.3`.** `vue-tsc` `3.4.0` cannot start with TypeScript 7, which dropped `lib/tsc`. Move when TypeScript 7.1 and `@vue/content-mapper` 4 are both stable, then put `vueCompilerOptions` under `contentMappers[].options` in `tsconfig` and declare global components in `GlobalComponents`.
+- **TypeScript pinned at `6.0.3`.** `vue-tsc` `3.4.1` cannot start with TypeScript 7, which dropped `lib/tsc`. Move when TypeScript 7.1 and `@vue/content-mapper` 4 are both stable, then put `vueCompilerOptions` under `contentMappers[].options` in `tsconfig` and declare global components in `GlobalComponents`.
 - **`web/package.json` overrides.** Keep the `overrides` for `glob >= 14.0.4` under `js-beautify` and `minimatch >= 11.0.10` under `editorconfig` until `js-beautify` depends on fixed versions.

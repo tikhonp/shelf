@@ -12,7 +12,7 @@ require (
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/sabhiram/go-gitignore v0.0.0-20210923224102-525f6e181f06
 	github.com/tikhonp/qobuz-dl-go v0.1.4
-	go.senan.xyz/taglib v0.15.0
+	go.senan.xyz/taglib v0.15.1
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
