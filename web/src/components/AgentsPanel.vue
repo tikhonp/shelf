@@ -19,6 +19,7 @@ const opWords: Record<string, { name: string; summary: string }> = {
 }
 const agents = useAgents(), inbox = useInbox(), now = useMinute(), phone = usePhone(), nut = `jk-${useId()}`
 const name = ref(''), ops = ref<string[]>([]), asking = ref<{ id: number; what: 'revoke' | 'renew' } | null>(null), choosing = ref(false)
+const showRevoked = ref(false), justRevoked = ref<number[]>([])
 const copied = ref(false), copyNote = ref(''), closing = ref(false), tokenEl = ref<HTMLElement[] | HTMLElement | null>(null), promptEl = ref<HTMLElement[] | HTMLElement | null>(null)
 const allOps = () => agents.setup?.operations.map((o) => o.name) ?? []
 
@@ -29,7 +30,10 @@ watch(() => agents.setup?.operations, (list) => { if (list && !ops.value.length)
 watch(() => agents.created?.token, () => { copied.value = false; copyNote.value = ''; closing.value = false })
 
 const active = computed(() => agents.connections.filter((c) => !c.revoked_at))
-const units = computed(() => [...active.value, ...agents.connections.filter((c) => c.revoked_at)])
+const revoked = computed(() => agents.connections.filter((c) => c.revoked_at))
+const visibleRevoked = computed(() => (showRevoked.value ? revoked.value : revoked.value.filter((c) => justRevoked.value.includes(c.id))))
+const hiddenRevokedCount = computed(() => revoked.value.length - visibleRevoked.value.length)
+const units = computed(() => [...active.value, ...visibleRevoked.value])
 const pending = computed(() => agents.connections.reduce((n, c) => n + (c.proposals ?? 0), 0))
 const fresh = computed(() => (agents.created && !agents.created.renewed ? agents.created : null))
 const renewed = (c: Connection) => (agents.created?.renewed && agents.created.connection.id === c.id ? agents.created : null)
@@ -45,7 +49,16 @@ const note = (c: Connection) => c.revoked_at ? (c.revoked_by ? `Revoked by ${c.r
 const asks = (c: Connection, what: 'revoke' | 'renew') => asking.value?.id === c.id && asking.value.what === what
 const jack = (c: Connection) => (c.revoked_at ? 'out' : asks(c, 'revoke') ? 'asking' : 'in')
 const create = () => agents.create(name.value.trim(), ops.value)
-const revoke = async (id: number) => { if (await agents.revoke(id)) asking.value = null }
+const revoke = async (id: number) => {
+  // Keep a newly revoked unit mounted so the plug-out transition and confirmation remain visible.
+  if (!justRevoked.value.includes(id)) justRevoked.value = [...justRevoked.value, id]
+  if (await agents.revoke(id)) asking.value = null
+  else justRevoked.value = justRevoked.value.filter((x) => x !== id)
+}
+const toggleRevoked = () => {
+  if (hiddenRevokedCount.value > 0) showRevoked.value = true
+  else { showRevoked.value = false; justRevoked.value = [] }
+}
 const renew = async (id: number) => { if (await agents.renew(id)) asking.value = null }
 const closeSecret = (resetForm: boolean) => { agents.forget(); if (resetForm) { name.value = ''; ops.value = allOps(); choosing.value = false } }
 const toggleOp = (n: string) => { if (!locked.value) ops.value = ops.value.includes(n) ? ops.value.filter((x) => x !== n) : [...ops.value, n] }
@@ -64,6 +77,7 @@ const doneSecret = (resetForm: boolean) => { if (!copied.value) { closing.value 
       <div class="ag-gear">
         <RouterLink class="msgbtn" to="/inbox" :data-lit="pending > 0 ? '' : undefined" :aria-label="pending > 0 ? 'Open the Inbox, proposals wait' : 'Open the Inbox'"><span class="msg-cap" aria-hidden="true"><span class="msg-lens"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h5l1.5 3h5L16 13h5" /><path d="M5 5h14l2 8v6H3v-6z" /></svg></span></span><span class="gear-name" aria-hidden="true">{{ phone ? 'Inbox' : 'Open the Inbox' }}</span></RouterLink>
         <RouterLink class="key fdbtn" to="/inbox/memory"><span class="fd" aria-hidden="true"><span class="fd-disk"></span><span class="fd-face"></span></span>Memory</RouterLink>
+        <button v-if="revoked.length" type="button" class="key ag-rev" :aria-expanded="!hiddenRevokedCount" @click="toggleRevoked">{{ hiddenRevokedCount ? `Show ${hiddenRevokedCount} revoked` : 'Hide revoked' }}</button>
       </div>
       <p v-if="agents.error" class="bad-text sm ag-full" role="alert">{{ agents.error }}</p>
     </PartCard>
@@ -132,7 +146,7 @@ const doneSecret = (resetForm: boolean) => { if (!copied.value) { closing.value 
 </template>
 
 <style scoped>
-.rs .ag-gear { display: flex; align-items: center; gap: 18px; } .rs .ag-full { flex: 1 1 100%; }
+.rs .ag-gear { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; } .rs .ag-full { flex: 1 1 100%; }
 .rs .ag-c :deep(.unit-body) { align-items: flex-start; } .rs .ag-c :deep(.plate h2) { overflow-wrap: anywhere; } .rs .ag-c.gone { opacity: .8; }
 .rs .ag-side { flex: 1 1 260px; min-width: 0; } .rs .ag-form { flex: 1 1 640px; min-width: 0; }
 .rs .stks { display: flex; flex-wrap: wrap; gap: 6px; } .rs .jackbtn.idle { cursor: default; }
@@ -142,5 +156,5 @@ const doneSecret = (resetForm: boolean) => { if (!copied.value) { closing.value 
 .rs .tok, .rs .prompt { background: var(--field); border: 1px solid var(--ink); border-radius: 5px; color: var(--text); overflow-wrap: anywhere; }
 .rs .tok { display: block; padding: 8px 10px; user-select: all; } .rs .prompt { max-height: 230px; margin: 0; padding: 10px; overflow: auto; white-space: pre-wrap; }
 .rs .smod .ag-gear { justify-content: space-between; gap: 10px; } .rs .smod .msgbtn, .rs .smod .jackbtn { min-height: 54px; }
-.rs .smod .fdbtn { min-height: 46px; } .rs .smod .secret .key.sm { min-height: 46px; } .rs .smod .op-grid { grid-template-columns: 1fr; gap: 2px; }
+.rs .smod .fdbtn, .rs .smod .ag-rev { min-height: 46px; } .rs .smod .ag-rev { flex: 1 1 100%; } .rs .smod .secret .key.sm { min-height: 46px; } .rs .smod .op-grid { grid-template-columns: 1fr; gap: 2px; }
 </style>

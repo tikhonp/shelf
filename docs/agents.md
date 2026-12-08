@@ -10,7 +10,7 @@ Migrations run even while disabled, so proposals and memory survive toggling the
 
 With Shelf sign-in enabled, open Status, then Agents, to create a named connection. New connections get every permission by default; Choose opens rockers to restrict them. Shelf shows the setup prompt with the embedded secret once, alongside the raw token for `SHELF_AGENT_TOKEN`. While the prompt is open, the Connect form stays locked. If nothing was copied, Done asks for confirmation before closing. Shelf stores only the token hash and never shows the prompt again.
 
-To replace a lost token without losing the connection's history, use New secret on Status or `shelf manage agents secret <id>`. The old token stops working at once. Each connection card on Status shows its permissions, last run, pending proposals, active rules, and a Revoke jack. Revoked connections stay visible in a dimmed state and keep their proposals in the Inbox.
+To replace a lost token without losing the connection's history, use New secret on Status or `shelf manage agents secret <id>`. The old token stops working at once. Each connection card on Status shows its permissions, last run, pending proposals, active rules, and a Revoke jack. Status hides revoked connections by default, and their proposals stay in the Inbox. Use Show N revoked in the Agents card to list them in a dimmed state. A connection revoked during the current visit stays visible until you hide it.
 
 Without Shelf sign-in, manage connections from the CLI (requires a migrated database):
 
