@@ -7,9 +7,10 @@ WRAPPER_IMAGE ?= ghcr.io/tikhonp/shelf-wrapper
 
 # CI passes GOTESTFLAGS=-timeout=30m, because its runner is slower than a laptop.
 GOTESTFLAGS ?=
-# modernc SQLite is C translated to Go: instrumenting it for -race makes every
-# test several times slower and checks only the C library, never shelf's code.
-RACEFLAGS = -race -gcflags='modernc.org/...=-race=false'
+# Keep -race uniform across all packages: disabling -race on modernc.org
+# deduplicates uninstrumented sync.Map generic symbols into the whole binary
+# and causes spurious data races in testing (go.dev/issue/83598).
+RACEFLAGS = -race
 
 # gofmt, vet and the tests: everything CI's test job runs, on the host.
 check:

@@ -174,20 +174,22 @@ func (s *Service) Queue(ctx context.Context, r QueueRequest) (Download, error) {
 		author: a, ref: ref, url: r.URL, format: f, force: r.Force, origin: r.Origin, originRef: r.OriginRef,
 		createdBy: identity.Job(ctx, createdBy(r.Origin, r.OriginRef)),
 	}
-	var id int64
-	if err := s.db.Write(ctx, func(tx *sqlx.Tx) (err error) {
-		id, err = s.create(ctx, tx, nd)
+	var d Download
+	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		id, err := s.create(ctx, tx, nd)
+		if err != nil {
+			return err
+		}
+		d, err = loadWith(ctx, tx, id)
 		return err
 	}); err != nil {
 		return Download{}, err
 	}
-	s.jobs.Kick()
-	d, err := s.load(ctx, id)
-	if err != nil {
-		return d, err
-	}
 	d = s.fillSkipped(ctx, d, dl)
 	s.publish(d, "")
+	if d.Status != Skipped {
+		s.jobs.Kick()
+	}
 	return d, nil
 }
 
@@ -433,7 +435,8 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 	if !s.enabled {
 		return Download{}, ErrDisabled
 	}
-	var touched []int64
+	var updated []Download
+	var ret Download
 	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		d, err := loadWith(ctx, tx, id)
 		if err != nil {
@@ -451,35 +454,52 @@ func (s *Service) Retry(ctx context.Context, id int64, by string) (Download, err
 				return err
 			}
 		}
+		var touched []int64
 		if len(kids) == 0 {
 			touched = append(touched, id)
-			return s.requeue(ctx, tx, d, by)
-		}
-		for _, kd := range kids {
-			if !kd.Status.Retryable() {
-				continue
+			if err := s.requeue(ctx, tx, d, by); err != nil {
+				return err
 			}
-			touched = append(touched, kd.ID)
-			if err := s.requeue(ctx, tx, kd, by); err != nil {
+		} else {
+			for _, kd := range kids {
+				if !kd.Status.Retryable() {
+					continue
+				}
+				touched = append(touched, kd.ID)
+				if err := s.requeue(ctx, tx, kd, by); err != nil {
+					return err
+				}
+			}
+			touched = append(touched, id)
+			if _, err := tx.ExecContext(ctx, `UPDATE downloads SET status = 'running', error = '', finished_at = NULL, notified = 0 WHERE id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := s.refreshParent(ctx, tx, id, false); err != nil {
 				return err
 			}
 		}
-		touched = append(touched, id)
-		if _, err := tx.ExecContext(ctx, `UPDATE downloads SET status = 'running', error = '', finished_at = NULL, notified = 0 WHERE id = ?`, id); err != nil {
-			return err
+		// Snapshot committed rows before kicking the runner so the caller and
+		// SSE stream do not observe an already-claimed running row or out-of-order event.
+		updated = make([]Download, 0, len(touched))
+		for _, t := range touched {
+			row, err := loadWith(ctx, tx, t)
+			if err != nil {
+				return err
+			}
+			updated = append(updated, row)
+			if t == id {
+				ret = row
+			}
 		}
-		_, err = s.refreshParent(ctx, tx, id, false)
-		return err
+		return nil
 	}); err != nil {
 		return Download{}, err
 	}
-	s.jobs.Kick()
-	for _, t := range touched {
-		if d, err := s.load(ctx, t); err == nil {
-			s.publish(d, "")
-		}
+	for _, d := range updated {
+		s.publish(d, "")
 	}
-	return s.load(ctx, id)
+	s.jobs.Kick()
+	return ret, nil
 }
 
 func (s *Service) requeue(ctx context.Context, tx *sqlx.Tx, d Download, by string) error {

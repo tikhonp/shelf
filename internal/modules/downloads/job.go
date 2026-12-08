@@ -212,37 +212,48 @@ func (s *Service) expand(ctx context.Context, r *jobs.Run, d Download, item sour
 		}
 	}
 	r.Log().Info("%s: %d albums", item.Title, len(albums))
-	var created []int64
+	var updated []Download
 	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE downloads SET title = ?, artist = ?, cover_url = ? WHERE id = ?`,
 			item.Title, item.Artist, item.CoverURL, d.ID); err != nil {
 			return err
 		}
 		var n int
-		if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM downloads WHERE parent_id = ?`, d.ID); err != nil || n > 0 {
+		if err := tx.GetContext(ctx, &n, `SELECT count(*) FROM downloads WHERE parent_id = ?`, d.ID); err != nil {
 			return err
 		}
-		for _, a := range albums {
-			id, err := s.create(ctx, tx, newDownload{
-				ref: a.Ref, format: d.Format, force: d.Force, origin: d.Origin, parentID: d.ID,
-				createdBy: r.Info().Actor(), title: a.Title, artist: a.Artist, cover: a.CoverURL,
-			})
+		var created []int64
+		if n == 0 {
+			for _, a := range albums {
+				id, err := s.create(ctx, tx, newDownload{
+					ref: a.Ref, format: d.Format, force: d.Force, origin: d.Origin, parentID: d.ID,
+					createdBy: r.Info().Actor(), title: a.Title, artist: a.Artist, cover: a.CoverURL,
+				})
+				if err != nil {
+					return err
+				}
+				created = append(created, id)
+			}
+			if _, err := s.refreshParent(ctx, tx, d.ID, true); err != nil {
+				return err
+			}
+		}
+		updated = make([]Download, 0, len(created)+1)
+		for _, id := range append(created, d.ID) {
+			c, err := loadWith(ctx, tx, id)
 			if err != nil {
 				return err
 			}
-			created = append(created, id)
+			updated = append(updated, c)
 		}
-		_, err := s.refreshParent(ctx, tx, d.ID, true)
-		return err
+		return nil
 	}); err != nil {
 		return err
 	}
-	s.jobs.Kick()
-	for _, id := range append(created, d.ID) {
-		if c, err := s.load(ctx, id); err == nil {
-			s.publish(c, "")
-		}
+	for _, c := range updated {
+		s.publish(c, "")
 	}
+	s.jobs.Kick()
 	return nil
 }
 
