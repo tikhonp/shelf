@@ -799,3 +799,117 @@ func TestRunFixesBuildAndAgree(t *testing.T) {
 		t.Fatalf("the agreeing track: %v", tags)
 	}
 }
+
+func TestRunShutdownMidWriteResumes(t *testing.T) {
+	r := newRig(t)
+	var paths []string
+	for _, n := range []string{"A1", "A2"} {
+		paths = append(paths, r.album(n, legacy())...)
+	}
+	r.walk()
+	r.sys.Grace = 10 * time.Millisecond
+	reached := make(chan struct{})
+	var once sync.Once
+	r.m.afterBegin = func(ctx context.Context) {
+		once.Do(func() {
+			close(reached)
+			<-ctx.Done()
+		})
+	}
+	r.startJobs()
+	run := r.startRun(every(string(NoReleaseDate)))
+	<-reached
+	r.stopJobs()
+
+	var queuedChildren int
+	if err := r.m.store.db.R.Get(&queuedChildren, `SELECT count(*) FROM library_changes WHERE parent = ? AND state = ?`, run.ID, StateQueued); err != nil || queuedChildren != 1 {
+		t.Fatalf("queued children = %d err=%v", queuedChildren, err)
+	}
+	if tags := tagsOf(t, paths[0]); tags["RELEASEDATE"] != nil {
+		t.Fatalf("interrupted album written before rename: %v", tags)
+	}
+
+	r.m = r.module(nil)
+	r.startJobs()
+	r.drain()
+	got := r.run(run.ID)
+	if got.State != StateDone || got.Done != 2 || got.Files != 2 {
+		t.Fatalf("resumed run = %+v", got)
+	}
+	for _, p := range paths {
+		if tags := tagsOf(t, p); !slices.Equal(tags["RELEASEDATE"], []string{"2010-05-01"}) {
+			t.Fatalf("%s %v", p, tags)
+		}
+	}
+}
+
+func TestRunCancelMidWriteAndAfterRestart(t *testing.T) {
+	t.Run("run cancelled before shutdown does not write untouched album on restart", func(t *testing.T) {
+		r := newRig(t)
+		p := r.album("A1", legacy())
+		r.walk()
+		r.sys.Grace = 10 * time.Millisecond
+		reached := make(chan struct{})
+		var once sync.Once
+		r.m.afterBegin = func(ctx context.Context) {
+			once.Do(func() {
+				close(reached)
+				<-ctx.Done()
+			})
+		}
+		r.startJobs()
+		run := r.startRun(every(string(NoReleaseDate)))
+		<-reached
+		if rec := r.post("/api/library/runs/"+itoa(run.ID)+"/cancel", nil); rec.Code != http.StatusAccepted {
+			t.Fatalf("cancel run: %d %s", rec.Code, rec.Body)
+		}
+		r.stopJobs()
+
+		r.m = r.module(nil)
+		r.startJobs()
+		r.drain()
+		got := r.run(run.ID)
+		if got.State != StateFailed || got.Reason != ReasonCancelled || got.Done != 0 {
+			t.Fatalf("cancelled run after restart = %+v", got)
+		}
+		if tags := tagsOf(t, p[0]); tags["RELEASEDATE"] != nil {
+			t.Fatalf("cancelled run wrote album on restart: %v", tags)
+		}
+		var active int
+		if err := r.m.store.db.R.Get(&active, `SELECT count(*) FROM library_changes WHERE parent = ? AND state IN (?, ?)`, run.ID, StateQueued, StateWriting); err != nil || active != 0 {
+			t.Fatalf("stranded child changes = %d err=%v", active, err)
+		}
+	})
+
+	t.Run("direct job cancel settles queued child change", func(t *testing.T) {
+		r := newRig(t)
+		p := r.album("A1", legacy())
+		r.walk()
+		reached := make(chan struct{})
+		var once sync.Once
+		r.m.afterBegin = func(ctx context.Context) {
+			once.Do(func() {
+				close(reached)
+				<-ctx.Done()
+			})
+		}
+		r.startJobs()
+		run := r.startRun(every(string(NoReleaseDate)))
+		<-reached
+		var jobID int64
+		if err := r.m.store.db.R.Get(&jobID, `SELECT id FROM jobs WHERE type = ? AND resource_key = ?`, RunJob, "library-run:"+itoa(run.ID)); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.sys.Cancel(bg, jobID, "web"); err != nil {
+			t.Fatal(err)
+		}
+		r.drain()
+		if tags := tagsOf(t, p[0]); tags["RELEASEDATE"] != nil {
+			t.Fatalf("cancelled run wrote album: %v", tags)
+		}
+		var active int
+		if err := r.m.store.db.R.Get(&active, `SELECT count(*) FROM library_changes WHERE parent = ? AND state IN (?, ?)`, run.ID, StateQueued, StateWriting); err != nil || active != 0 {
+			t.Fatalf("stranded child changes = %d err=%v", active, err)
+		}
+	})
+}

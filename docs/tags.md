@@ -65,14 +65,14 @@ At start the library module removes temp files a crash left. It walks the music 
 
    A change of the whole album to a new ID asks nothing, since Navidrome moves its star and rating to the new ID.
 3. **Queue.** The change goes into `library_changes` as `queued`, with the edits, and a `library.write` job on the `tags` queue, which runs one write at a time. The answer is 202 with the change. The job's payload holds only the change's ID, because payloads stop at 64 KiB.
-4. **Write.** The job runs the writer on the stored edits, so a file that changed since the check is a conflict then. Its journal sets the change `writing` and stores each file's tags before and as planned. When the write ends, each file gets the tags it read back, its new revision, and whether it was replaced. The change ends `done` when every file was replaced, `partial` when some were, and `failed` when none was, with a reason: `conflict`, `locked`, `busy`, `refused`, `verify` or `error`. A failed write fails the change, not the job.
+4. **Write.** The job runs the writer on the stored edits, so a file that changed since the check is a conflict then. Its journal sets the change `writing` and stores each file's tags before and as planned. When the write ends, each file gets the tags it read back, its new revision, and whether it was replaced. The change ends `done` when every file was replaced, `partial` when some were, and `failed` when none was, with a reason: `conflict`, `locked`, `busy`, `refused`, `verify`, `cancelled` or `error`. A failed write fails the change, not the job. Cancelling a write before any file is renamed leaves the originals untouched. On shutdown the change resets to `queued` so the interrupted job resumes at the next start. If a write job is cancelled explicitly, a queued change ends `failed` with reason `cancelled` and publishes on the `change` topic, while a hard-stopped `writing` change stays for reconciliation to inspect disk.
 5. **After.** The hub's `change` topic hears the change when it is queued and when it ends. A change that replaced a file asks Navidrome for a scan, labeled `library`, and the index for a walk.
 
 `GET /api/library/changes/{id}` answers the change with each file's changed keys before and after. Its `album_id` is the album the files belong to now, which differs from the one saved once a new Navidrome album ID reaches the index.
 
 **Busy folders.** A source names each folder it writes in through `source.Reporter.Working`, and the downloads module keeps them until `Download` returns. Qobuz names its work folder `[IN PROGRESS] <name>`, and the plain and `[INCOMPLETE]` names it ends with. amdl names its folders only at the end, so Apple Music names its whole folder, `apple-music`. A write checks for busy folders at the start and again before the renames.
 
-**Interrupted writes.** A stop between a change's journal and its end leaves it `writing`. At start, and when the job resumes, shelf reads each of its files: one that holds the planned tags was replaced. The change ends `done`, `partial` or `failed` by that count, with the reason `interrupted`.
+**Interrupted writes.** Startup cleanup sweeps leftover temp files and settles hard-stopped writes before any resumed write, run, or delete job touches disk. A graceful stop before the renames resets the change to `queued` and lets the job resume at the next start. A hard stop between a change's journal and its end leaves it `writing`. At start, and when the job resumes, shelf reads each of its files: one that holds the planned tags was replaced. The change ends `done`, `partial` or `failed` by that count, with the reason `interrupted`.
 
 ## Covers
 
@@ -320,7 +320,7 @@ Each check is a kind that the filter menu offers. Guide kinds are style only and
 | `split_album` | Two albums of one release folder share an album name. Navidrome shows them apart. |
 | `values_differ` | Its tracks hold different values, or a value and none, of a field the album should share: album artist, album artists, album version, compilation, release date, original date, disc total, label, catalogue number, barcode, release type, country and status, and the MusicBrainz album artist ID. |
 | `tags_disagree` | Two keys of one track feed one field with different values, such as `ALBUMARTIST` and a stale `ALBUM ARTIST`. In a date field, a year or a year and month agrees with a longer date that starts with it, such as `ORIGINALYEAR=1997` beside `ORIGINALDATE=1997-07-01`. |
-| `reissue_year` | Navidrome shows a year later than the original date's. |
+| `reissue_year` | Every track with an original date shows a year later than its original date, so Navidrome shows a reissue year for the whole album. Reissues whose main tracks keep the original year and include later bonus or live tracks stay clear. |
 | `no_releasedate` | A track has no `RELEASEDATE` key. |
 | `various_artists` | The album artist is Various Artists and a track lacks the compilation flag. |
 | `artist_split` | A track's MusicBrainz artist IDs, or album artist IDs, don't match in number the artists Navidrome splits from its tags. Without IDs there is nothing to judge by. |
@@ -371,7 +371,7 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | A file or folder that changes before the renames | `TestWriteRestatSeesAChange` |
 | The first rename fails; the second of three fails | `TestWriteRenameFails` |
 | The folder fsync fails | `TestWriteDirSyncFails` |
-| Cancellation before the renames; a journal that refuses to begin | `TestWriteCanceled`, `TestWriteJournalBeginFails` |
+| Cancellation before the renames (multi-track, final single track, and non-FLAC ffmpeg audio verification); a journal that refuses to begin | `TestWriteCanceled`, `TestWriteJournalBeginFails` |
 | The returned revision lets the next write run | `TestWriteResultFeedsTheNextWrite` |
 | Every key shelf adds feeds its own field; the alias traps | `TestFieldKeyFeedsItsField`, `TestFieldTraps` |
 | FLAC audio hash across tags, an ID3v2 prefix and an ID3v1 trailer; broken headers | `TestFLACHashSkipsTags` |
@@ -385,7 +385,8 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | Disagreeing aliases; lyrics in two languages are no disagreement; M4A's `DATE` against `RELEASEDATE`; a year or a year and month agrees with a longer date that starts with it; a year beside another year's date, two dates of one year, and a year beside two dates that differ disagree, in any key order | `TestDisagreements` |
 | A run's Fix leaves a track whose keys agree alone | `TestRunFixLeavesAgreeingTracksAlone` |
 | Navidrome's settings read with an admin login; a user who isn't an admin; a wrong password kept out of the error | `TestConfigReadsTheTagSettings`, `TestConfigRefusals` |
-| Each file check, the legacy date rule that is no reissue, and a split that matches its IDs | `TestFileChecks`, `TestFactsOfAWellTaggedFile` |
+| Each file check and a split that matches its IDs | `TestFactsChecksAndGrouping` |
+| Album-level reissue year check, flagging whole-album reissue years while keeping the legacy date rule, Special Editions with later bonus tracks, and conflicting original years clear | `TestReissueYearAlbumCheck` |
 | Disc folders merging; discs that disagree splitting; two releases in a folder; a playlist folder that is no split | `TestGroupMergesDiscFolders`, `TestGroupFindsSplits` |
 | Shared values differing, Various Artists without the flag, two release groups | `TestAlbumChecks` |
 | Cover files, embedded pictures and the owner's cover priority | `TestCovers` |
@@ -421,6 +422,7 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | Two values in a WMA file are refused, naming the field and the track | `TestSaveRefusesSeveralValuesInWMA` |
 | A file another tool changes between the check and the job | `TestSaveSeesAChangeBeforeItsJob` |
 | Interrupted changes settled as done, partial and failed, at start and by a resumed job, and only once | `TestInterruptedChangeIsSettled` |
+| Shutdown cancelling a write before any rename resets it to queued and resumes alongside startup cleanup; explicit job cancel marks queued and mid-staging writes failed with reason `cancelled`, publishes on `change`, and leaves hard-stopped `writing` rows for reconciliation; pre-begin and cover-only cancellations leave disk untouched; cancel reason mapping | `TestWriteCancelResumesAndCancels`, `TestReasonOf` |
 | The probe in each top folder, a folder shelf can't write, files another UID owns | `TestProbeAndLockedFiles` |
 | Undo and redo in turn restore every key, added and removed ones too, and move the save's flag; the refusals | `TestUndoAndRedo` |
 | A key another tool changed since stays as a conflict; a redo with nothing left to redo | `TestUndoLeavesWhatChangedSince` |
@@ -485,7 +487,7 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | No fix, nothing to fix, a second run at once, the working run | `TestStartRunRefuses` |
 | A busy folder, a split a Save would ask about, nothing to change, an album gone from the index | `TestRunSkipsWhatItCantDecide`, `TestRunWithNothingToChangeEndsWell`, `TestRunSkipsAnAlbumThatLeftTheIndex` |
 | A Save between two slices | `TestSaveGoesBetweenSlices` |
-| A restart mid-run, a write cut off, a start leaving the head alone | `TestRunSurvivesARestart`, `TestRunSettlesAWriteAStopCutOff`, `TestStartLeavesARunningRunAlone` |
+| A restart mid-run, a restart mid-write, a cancelled run restarted mid-write, a write cut off, a start leaving the head alone | `TestRunSurvivesARestart`, `TestRunShutdownMidWriteResumes`, `TestRunCancelMidWriteAndAfterRestart`, `TestRunSettlesAWriteAStopCutOff`, `TestStartLeavesARunningRunAlone` |
 | Cancel of a write, of a waiting analysis, of an undo, and a job that fails | `TestCancelRun`, `TestCancelStopsTheAnalysis`, `TestCancelledUndoFinishesOnTheNextPress`, `TestFailedAnalysisClosesTheRun` |
 | An undo that meets a tag changed since | `TestRunUndoLeavesWhatChangedSince` |
 | Retention and Clear history keep a run whole | `TestHistoryRetentionKeepsARunWhole` |

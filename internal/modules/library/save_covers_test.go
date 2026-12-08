@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -979,4 +981,302 @@ func TestCoversAndUploads(t *testing.T) {
 			t.Fatalf("embedded PNG hash = %s, want %s", got, wantDigest)
 		}
 	})
+}
+
+func TestWriteCancelResumesAndCancels(t *testing.T) {
+	t.Run("shutdown before rename resets to queued and resumes with concurrent startup cleanup", func(t *testing.T) {
+		r := newRig(t)
+		p := r.add("folk/Blue/01.flac", "track.flac", blue("1", nil))
+		r.walk()
+		d := r.open(r.albums("").Albums[0].ID)
+
+		rec := r.post("/api/library/albums/"+itoa(d.ID)+"/save", saveBody{Tracks: everyTrack(d, editJSON{Key: "MOOD", Values: []string{"calm"}})})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("save: %d %s", rec.Code, rec.Body)
+		}
+		saved := decode[changeJSON](t, rec)
+
+		r.sys.Grace = 10 * time.Millisecond
+		reached := make(chan struct{})
+		var once sync.Once
+		r.m.afterBegin = func(ctx context.Context) {
+			once.Do(func() {
+				close(reached)
+				<-ctx.Done()
+			})
+		}
+		r.startJobs()
+		<-reached
+		r.stopJobs()
+
+		ch := r.change(saved.ID)
+		if ch.State != StateQueued || ch.Reason != "" || ch.Error != "" || ch.FinishedAt != nil || ch.Tags != 0 {
+			t.Fatalf("change after shutdown: %+v", ch)
+		}
+		var fileRows int
+		if err := r.m.store.db.R.Get(&fileRows, `SELECT count(*) FROM library_change_files WHERE change_id = ?`, saved.ID); err != nil || fileRows != 0 {
+			t.Fatalf("change files = %d err=%v", fileRows, err)
+		}
+		var jobState string
+		if err := r.m.store.db.R.Get(&jobState, `SELECT state FROM jobs WHERE id = ?`, *saved.JobID); err != nil || jobState != string(jobs.Interrupted) {
+			t.Fatalf("job state = %q err=%v, want interrupted", jobState, err)
+		}
+		if tags := tagsOf(t, p); tags["MOOD"] != nil {
+			t.Fatalf("file touched before rename: %v", tags)
+		}
+
+		// Plant a leftover temp file and simulate production startup ordering:
+		// jobs.Start and library.Module.Run start concurrently.
+		staleTmp := filepath.Join(r.root, "folk", "Blue", ".shelf-tmp-0123456789abcdef")
+		r.write("folk/Blue/.shelf-tmp-0123456789abcdef", []byte("stale"))
+		r.m = r.module(nil)
+		r.m.Every = time.Hour
+		runCtx, stopRun := context.WithCancel(bg)
+		runDone := make(chan error, 1)
+		r.startJobs()
+		go func() { runDone <- r.m.Run(runCtx) }()
+		r.drain()
+		stopRun()
+		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("module run: %v", err)
+		}
+
+		if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+			t.Errorf("leftover temp file was not swept: %v", err)
+		}
+		ch = r.change(saved.ID)
+		if ch.State != StateDone || ch.Reason != "" || ch.Error != "" || ch.FinishedAt == nil {
+			t.Fatalf("resumed change: %+v", ch)
+		}
+		if err := r.m.store.db.R.Get(&jobState, `SELECT state FROM jobs WHERE id = ?`, *saved.JobID); err != nil || jobState != string(jobs.Succeeded) {
+			t.Fatalf("resumed job state = %q err=%v", jobState, err)
+		}
+		if tags := tagsOf(t, p); !slices.Equal(tags["MOOD"], []string{"calm"}) {
+			t.Fatalf("resumed file tags = %v", tags)
+		}
+	})
+
+	t.Run("explicit cancel marks queued and mid-staging writes cancelled and publishes", func(t *testing.T) {
+		r := newRig(t)
+		p := r.add("folk/Blue/01.flac", "track.flac", blue("1", nil))
+		r.walk()
+		d := r.open(r.albums("").Albums[0].ID)
+
+		events, stop := r.hub.Subscribe(ChangeTopic)
+		defer stop()
+		waitEvent := func(id int64, wantState, wantReason string) {
+			t.Helper()
+			deadline := time.After(testwait.For(5 * time.Second))
+			for {
+				select {
+				case e := <-events:
+					got := e.Data.(changeJSON)
+					if got.ID == id && got.State == wantState && got.Reason == wantReason {
+						return
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for change %d %s/%s event", id, wantState, wantReason)
+				}
+			}
+		}
+
+		// Cancel while still queued.
+		rec := r.post("/api/library/albums/"+itoa(d.ID)+"/save", saveBody{Tracks: everyTrack(d, editJSON{Key: "MOOD", Values: []string{"calm"}})})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("save: %d %s", rec.Code, rec.Body)
+		}
+		queued := decode[changeJSON](t, rec)
+		if err := r.sys.Cancel(bg, *queued.JobID, "web"); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(queued.ID, StateFailed, ReasonCancelled)
+		if ch := r.change(queued.ID); ch.State != StateFailed || ch.Reason != ReasonCancelled || ch.FinishedAt == nil {
+			t.Fatalf("cancelled queued change: %+v", ch)
+		}
+
+		// Cancel mid-staging after journal.Begin.
+		rec = r.post("/api/library/albums/"+itoa(d.ID)+"/save", saveBody{Tracks: everyTrack(d, editJSON{Key: "MOOD", Values: []string{"warm"}})})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("save 2: %d %s", rec.Code, rec.Body)
+		}
+		running := decode[changeJSON](t, rec)
+		reached := make(chan struct{})
+		var once sync.Once
+		r.m.afterBegin = func(ctx context.Context) {
+			once.Do(func() {
+				close(reached)
+				<-ctx.Done()
+			})
+		}
+		r.startJobs()
+		<-reached
+		if err := r.sys.Cancel(bg, *running.JobID, "web"); err != nil {
+			t.Fatal(err)
+		}
+		r.drain()
+		waitEvent(running.ID, StateFailed, ReasonCancelled)
+		if ch := r.change(running.ID); ch.State != StateFailed || ch.Reason != ReasonCancelled || ch.FinishedAt == nil {
+			t.Fatalf("cancelled running change: %+v", ch)
+		}
+		var jobState string
+		if err := r.m.store.db.R.Get(&jobState, `SELECT state FROM jobs WHERE id = ?`, *running.JobID); err != nil || jobState != string(jobs.Cancelled) {
+			t.Fatalf("job state = %q err=%v, want cancelled", jobState, err)
+		}
+		if tags := tagsOf(t, p); tags["MOOD"] != nil {
+			t.Fatalf("cancelled write touched disk: %v", tags)
+		}
+	})
+
+	t.Run("explicit cancel of hard-stopped writing change leaves reconciliation intact", func(t *testing.T) {
+		r := newRig(t)
+		p1 := r.add("folk/Blue/01.flac", "track.flac", blue("1", nil))
+		p2 := r.add("folk/Blue/02.flac", "track.flac", blue("2", nil))
+		before1 := tagsOf(t, p1)
+		before1["TITLE"] = []string{"Old"}
+		id := r.writing(
+			changeFile{Path: "folk/Blue/01.flac", Before: before1, After: tagsOf(t, p1)},
+			changeFile{Path: "folk/Blue/02.flac", Before: tagsOf(t, p2), After: map[string][]string{"TITLE": {"New"}}},
+		)
+		var jobID int64
+		if err := r.m.store.db.Write(bg, func(tx *sqlx.Tx) error {
+			e, err := r.sys.Enqueue(bg, tx, jobsRequest(id))
+			if err != nil {
+				return err
+			}
+			jobID = e.ID
+			if _, err := tx.Exec(`UPDATE jobs SET state = 'interrupted' WHERE id = ?`, jobID); err != nil {
+				return err
+			}
+			_, err = tx.Exec(`UPDATE library_changes SET job_id = ? WHERE id = ?`, jobID, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.sys.Cancel(bg, jobID, "web"); err != nil {
+			t.Fatal(err)
+		}
+		if ch := r.change(id); ch.State != StateWriting {
+			t.Fatalf("writeCancelled overwrote hard-stopped writing change: %+v", ch)
+		}
+		if err := r.m.reconcileAll(bg); err != nil {
+			t.Fatal(err)
+		}
+		ch := r.change(id)
+		if ch.State != StatePartial || ch.Reason != ReasonInterrupted || !ch.Files[0].Written || ch.Files[1].Written {
+			t.Fatalf("reconciled change = %+v", ch)
+		}
+	})
+
+	t.Run("cancel before begin and on cover-only save leaves disk untouched", func(t *testing.T) {
+		r := newRig(t)
+		r.add("folk/Blue/01.flac", "track.flac", blue("1", nil))
+		origCover := jpegOf(t, 40, 40)
+		r.write("folk/Blue/cover.jpg", origCover)
+		r.walk()
+		d := r.open(r.albums("").Albums[0].ID)
+
+		// Pre-journal.Begin cancellation leaves change queued and returns ctx.Err().
+		rec := r.post("/api/library/albums/"+itoa(d.ID)+"/save", saveBody{Tracks: everyTrack(d, editJSON{Key: "MOOD", Values: []string{"calm"}})})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("save: %d %s", rec.Code, rec.Body)
+		}
+		pre := decode[changeJSON](t, rec)
+		row, err := r.m.store.change(bg, r.m.store.db.R, pre.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var preErr error
+		if err := r.sys.Register("test", jobs.Type{
+			Name: "test.prebegin", Queue: jobs.QueueSystem, MaxAttempts: 1,
+			Steps: []jobs.Step{{Name: "run", Run: func(_ context.Context, jr *jobs.Run) error {
+				canceledCtx, cancelNow := context.WithCancel(bg)
+				cancelNow()
+				preErr = r.m.writeChange(canceledCtx, row, jr.Log())
+				return nil
+			}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.sys.Cancel(bg, *pre.JobID, "web"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.m.store.db.W.Exec(`UPDATE library_changes SET state = ?, reason = '', error = '', finished_at = NULL WHERE id = ?`, StateQueued, pre.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.sys.EnqueueNow(bg, jobs.Request{Type: "test.prebegin", CreatedBy: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		r.startJobs()
+		r.drain()
+		r.stopJobs()
+		if !errors.Is(preErr, context.Canceled) {
+			t.Fatalf("writeChange pre-begin = %v, want context.Canceled", preErr)
+		}
+		if ch := r.change(pre.ID); ch.State != StateQueued {
+			t.Fatalf("pre-begin change state = %+v", ch)
+		}
+		if _, err := r.m.store.db.W.Exec(`UPDATE library_changes SET state = ?, reason = ?, finished_at = ? WHERE id = ?`, StateFailed, ReasonCancelled, db.Now(), pre.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cover-only save canceled after journal.Begin resets to queued and keeps cover.jpg intact.
+		up := r.upload(jpegOf(t, 60, 60))
+		rec = r.post("/api/library/albums/"+itoa(d.ID)+"/save", saveBody{
+			Tracks: everyTrack(d),
+			Cover:  &coverEdit{Upload: up.ID},
+		})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("cover save: %d %s", rec.Code, rec.Body)
+		}
+		cov := decode[changeJSON](t, rec)
+		r.sys.Grace = 10 * time.Millisecond
+		reached := make(chan struct{})
+		var once sync.Once
+		r.m.afterBegin = func(ctx context.Context) {
+			once.Do(func() {
+				close(reached)
+				<-ctx.Done()
+			})
+		}
+		r.startJobs()
+		<-reached
+		r.stopJobs()
+
+		if ch := r.change(cov.ID); ch.State != StateQueued || ch.FinishedAt != nil {
+			t.Fatalf("cover-only change after shutdown: %+v", ch)
+		}
+		var fileRows int
+		if err := r.m.store.db.R.Get(&fileRows, `SELECT count(*) FROM library_change_files WHERE change_id = ?`, cov.ID); err != nil || fileRows != 0 {
+			t.Fatalf("cover-only change files = %d err=%v", fileRows, err)
+		}
+		gotCover, err := os.ReadFile(filepath.Join(r.root, "folk", "Blue", "cover.jpg"))
+		if err != nil || !bytes.Equal(gotCover, origCover) {
+			t.Fatalf("cover.jpg changed despite cancel before writeFolder: err=%v", err)
+		}
+	})
+}
+
+func TestReasonOf(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"canceled", context.Canceled, ReasonCancelled},
+		{"deadline", context.DeadlineExceeded, ReasonCancelled},
+		{"canceled wrapped in verify", errors.Join(tagio.ErrVerify, context.Canceled), ReasonCancelled},
+		{"conflict", tagio.ErrConflict, ReasonConflict},
+		{"not exist", fs.ErrNotExist, ReasonConflict},
+		{"locked", tagio.ErrLocked, ReasonLocked},
+		{"permission", fs.ErrPermission, ReasonLocked},
+		{"busy", tagio.ErrBusy, ReasonBusy},
+		{"refused", tagio.ErrRefused, ReasonRefused},
+		{"verify", tagio.ErrVerify, ReasonVerify},
+		{"other", errors.New("boom"), ReasonError},
+	} {
+		if got := reasonOf(tc.err); got != tc.want {
+			t.Errorf("%s: reasonOf(%v) = %q, want %q", tc.name, tc.err, got, tc.want)
+		}
+	}
 }

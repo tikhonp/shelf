@@ -13,28 +13,29 @@ import (
 )
 
 // factsVersion bumps whenever facts or checks change, forcing a re-read.
-const factsVersion = 2
+const factsVersion = 3
 
 // facts is what the index keeps of one audio file to group and check without re-reading disk.
 type facts struct {
-	AlbumID     string            `json:"album_id"`
-	Album       string            `json:"album"`
-	AlbumKey    string            `json:"album_key"`
-	AlbumArtist string            `json:"album_artist"`
-	Artist      string            `json:"artist"`
-	Title       string            `json:"title"`
-	Track       int               `json:"track"`
-	Disc        int               `json:"disc"`
-	Year        int               `json:"year"`
-	Compilation bool              `json:"compilation"`
-	MBAlbumID   string            `json:"mb_album_id"`
-	HasPicture  bool              `json:"has_picture"`
-	Codec       string            `json:"codec"`
-	BitDepth    int               `json:"bit_depth"`
-	SampleRate  int               `json:"sample_rate"`
-	LengthMS    int64             `json:"length_ms"`
-	Shared      map[string]string `json:"shared"`
-	Issues      []Issue           `json:"issues"`
+	AlbumID      string            `json:"album_id"`
+	Album        string            `json:"album"`
+	AlbumKey     string            `json:"album_key"`
+	AlbumArtist  string            `json:"album_artist"`
+	Artist       string            `json:"artist"`
+	Title        string            `json:"title"`
+	Track        int               `json:"track"`
+	Disc         int               `json:"disc"`
+	Year         int               `json:"year"`
+	OriginalYear int               `json:"original_year"`
+	Compilation  bool              `json:"compilation"`
+	MBAlbumID    string            `json:"mb_album_id"`
+	HasPicture   bool              `json:"has_picture"`
+	Codec        string            `json:"codec"`
+	BitDepth     int               `json:"bit_depth"`
+	SampleRate   int               `json:"sample_rate"`
+	LengthMS     int64             `json:"length_ms"`
+	Shared       map[string]string `json:"shared"`
+	Issues       []Issue           `json:"issues"`
 }
 
 // Issue is one thing a check found.
@@ -87,7 +88,7 @@ func read(r *tagio.Rules, f tagio.File, rel string) facts {
 	fc := facts{
 		AlbumID: v.AlbumID(), Album: v.Album(), AlbumKey: tagio.Fold(v.First("album")),
 		AlbumArtist: v.AlbumArtist(), Artist: v.Artist(), Title: v.Title(),
-		Track: v.Track(), Disc: v.Disc(), Year: tagio.Year(date), Compilation: v.Compilation(),
+		Track: v.Track(), Disc: v.Disc(), Year: tagio.Year(date), OriginalYear: tagio.Year(original), Compilation: v.Compilation(),
 		MBAlbumID: v.First("musicbrainz_albumid"), HasPicture: len(f.Pictures) > 0,
 		Codec: cmp.Or(f.Audio.Codec, f.Format.Name), BitDepth: int(f.Audio.BitDepth),
 		SampleRate: int(f.Audio.SampleRate), LengthMS: f.Audio.Length.Milliseconds(),
@@ -111,9 +112,6 @@ func read(r *tagio.Rules, f tagio.File, rel string) facts {
 	}
 	if d := r.Disagreements(f); d != nil {
 		fc.Issues = append(fc.Issues, Issue{Kind: TagsDisagree, Fields: d})
-	}
-	if original != "" && tagio.Year(date) > tagio.Year(original) {
-		fc.Issues = append(fc.Issues, Issue{Kind: ReissueYear, Fields: []string{"originaldate", "recordingdate", "releasedate"}})
 	}
 	if !hasKey(f, "RELEASEDATE") {
 		fc.Issues = append(fc.Issues, Issue{Kind: NoReleaseDate, Fields: []string{"releasedate"}})
@@ -279,6 +277,9 @@ func (a *album) check(images map[string][]string, r *tagio.Rules) {
 			add(TwoReleases, s)
 		}
 	}
+	if a.reissueYear() {
+		add(ReissueYear, "originaldate", "recordingdate", "releasedate")
+	}
 	if strings.EqualFold(a.Artist, tagio.VariousArtists) &&
 		slices.ContainsFunc(a.Files, func(f *file) bool { return !f.Facts.Compilation }) {
 		add(VariousArtists, "compilation")
@@ -291,6 +292,24 @@ func (a *album) check(images map[string][]string, r *tagio.Rules) {
 			a.Issues = append(a.Issues, Issue{Kind: k, Fields: fields[k]})
 		}
 	}
+}
+
+// reissueYear reports whether every track with an original date shows a later
+// year. Checking at album level avoids flagging reissues whose main tracks keep
+// the original year while later bonus or live tracks carry theirs.
+func (a *album) reissueYear() bool {
+	hasOrig := false
+	for _, f := range a.Files {
+		fc := f.Facts
+		if fc.OriginalYear == 0 {
+			continue
+		}
+		hasOrig = true
+		if fc.Year <= fc.OriginalYear {
+			return false
+		}
+	}
+	return hasOrig
 }
 
 func differ(files []*file, field string) bool {

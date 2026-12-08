@@ -324,6 +324,7 @@ func runRequest(id int64, by string) jobs.Request {
 }
 
 func (m *Module) runSlice(ctx context.Context, r *jobs.Run) error {
+	m.startupCleanup(ctx)
 	var p runPayload
 	if err := r.Payload(&p); err != nil {
 		return jobs.Permanent(err)
@@ -346,8 +347,19 @@ func (m *Module) runSlice(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
-	if info.Cancelled && (!ok || a.State != albumWriting || a.ChangeID == nil) {
-		return m.endRun(ctx, head, true)
+	if info.Cancelled {
+		if !ok || a.State != albumWriting || a.ChangeID == nil {
+			return m.endRun(ctx, head, true)
+		}
+		c, err := m.store.change(ctx, m.store.db.R, *a.ChangeID)
+		if err != nil {
+			return err
+		}
+		// A child reset back to queued by a shutdown never touched disk, so do not
+		// write it after the user cancelled the run.
+		if c.State == StateQueued {
+			return m.endRun(ctx, head, true)
+		}
 	}
 	if !ok {
 		var left int
@@ -418,12 +430,6 @@ func (m *Module) runOne(ctx context.Context, head changeRow, info runRow, a runA
 	bg := context.WithoutCancel(ctx)
 	if c, err = m.store.change(bg, m.store.db.R, c.ID); err != nil {
 		return err
-	}
-	if c.State == StateFailed && ctx.Err() != nil {
-		if err := m.store.execWrite(bg, `UPDATE library_run_albums SET change_id = NULL, state = ? WHERE run = ? AND position = ?`, albumReady, a.Run, a.Position); err != nil {
-			return err
-		}
-		return ctx.Err()
 	}
 	var written int
 	if err := m.store.db.R.GetContext(bg, &written, `SELECT count(*) FROM library_change_files WHERE change_id = ? AND written = 1 AND kind = ?`, c.ID, fileAudio); err != nil {
@@ -541,6 +547,10 @@ func (m *Module) endRun(ctx context.Context, head changeRow, cancelled bool) err
 				albumCancelled, db.Now(), head.ID, albumWaiting, albumAnalyzing, albumReady, albumWriting); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `UPDATE library_changes SET state = ?, reason = ?, error = ?, finished_at = ? WHERE parent = ? AND state = ?`,
+				StateFailed, ReasonCancelled, "The run was cancelled.", db.Now(), head.ID, StateQueued); err != nil {
+				return err
+			}
 		}
 		var n struct {
 			Written int `db:"written"`
@@ -627,6 +637,10 @@ func (m *Module) closeRun(ctx context.Context, tx *sqlx.Tx, j jobs.Info, reason,
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE library_run_albums SET state = ?, finished_at = ? WHERE run = ? AND state IN (?, ?, ?, ?)`,
 		albumCancelled, db.Now(), id, albumWaiting, albumAnalyzing, albumReady, albumWriting); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE library_changes SET state = ?, reason = ?, error = ?, finished_at = ? WHERE parent = ? AND state = ?`,
+		StateFailed, reason, cut(msg, 4000), db.Now(), id, StateQueued); err != nil {
 		return err
 	}
 	var written int

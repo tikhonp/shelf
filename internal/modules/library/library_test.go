@@ -773,7 +773,6 @@ func TestFactsChecksAndGrouping(t *testing.T) {
 	}{
 		{"missing tags", tagged(map[string][]string{"TITLE": nil, "TRACKNUMBER": nil}), MissingTag, []string{"title", "track"}},
 		{"stale alias", tagged(map[string][]string{"ALBUM ARTIST": {"Joni"}}), TagsDisagree, []string{"albumartist"}},
-		{"reissue year", tagged(map[string][]string{"DATE": {"1984"}, "ORIGINALDATE": {"1958"}}), ReissueYear, []string{"originaldate", "recordingdate", "releasedate"}},
 		{"no release date", tagged(map[string][]string{"RELEASEDATE": nil}), NoReleaseDate, []string{"releasedate"}},
 		{"artist over-split", tagged(map[string][]string{"ARTIST": {"Crosby; Stills"}, "MUSICBRAINZ_ARTISTID": {"6b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11"}}), ArtistSplit, []string{"artist"}},
 		{"album artists without IDs", tagged(map[string][]string{"ALBUMARTISTS": {"A", "B"}, "MUSICBRAINZ_ALBUMARTISTID": {"6b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11"}}), ArtistSplit, []string{"albumartist"}},
@@ -785,8 +784,8 @@ func TestFactsChecksAndGrouping(t *testing.T) {
 			t.Errorf("%s: issues %+v", c.name, is)
 		}
 	}
-	if fc := factsOf(t, "a/b.flac", tagged(map[string][]string{"DATE": {"2006"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": nil})); fc.Year != 1958 || slices.Contains(kinds(fc.Issues), ReissueYear) {
-		t.Errorf("legacy dates: year=%d issues=%+v", fc.Year, fc.Issues)
+	if fc := factsOf(t, "a/b.flac", tagged(map[string][]string{"DATE": {"2006"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": nil})); fc.Year != 1958 || fc.OriginalYear != 1958 {
+		t.Errorf("legacy dates: year=%d orig=%d issues=%+v", fc.Year, fc.OriginalYear, fc.Issues)
 	}
 	if fc := factsOf(t, "a/b.flac", tagged(map[string][]string{"ARTIST": {"Alpha feat. Beta"}, "MUSICBRAINZ_ARTISTID": {"6b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11", "7b4ab5f6-3a2f-4b2e-9d1a-0a1c3a5e2f11"}})); fc.Issues != nil {
 		t.Errorf("valid split: %+v", fc.Issues)
@@ -872,6 +871,95 @@ func TestFactsChecksAndGrouping(t *testing.T) {
 	summ = append(summ, &file{Path: "folk/Blue/04.flac", Error: "broken"})
 	if a := group(summ, map[string][]string{"folk/Blue": {"cover.jpg"}}, tagio.DefaultRules())[0]; len(a.Files) != 3 || a.Quality != "FLAC 24/96" || a.LengthMS != 3000 || a.lamp() {
 		t.Errorf("summary %+v", a)
+	}
+}
+
+func TestReissueYearAlbumCheck(t *testing.T) {
+	t.Parallel()
+	covers := map[string][]string{"rock/Album": {"cover.jpg"}}
+	for _, tc := range []struct {
+		name   string
+		tracks map[string]map[string][]string
+		want   bool
+	}{
+		{
+			name: "every track shows reissue year",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"1984"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": {"1984"}}),
+				"rock/Album/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}, "DATE": {"1984"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": {"1984"}}),
+			},
+			want: true,
+		},
+		{
+			name: "legacy date rule without releasedate",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"2006"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": nil}),
+			},
+			want: false,
+		},
+		{
+			name: "legitimate reissue keeping original date",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"1971"}, "ORIGINALDATE": {"1971-03-19"}, "RELEASEDATE": {"2007-05-19"}, "ALBUMVERSION": {"Special Edition"}}),
+			},
+			want: false,
+		},
+		{
+			name: "special edition with later bonus track",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"1971"}, "ORIGINALDATE": {"1971-03-19"}, "RELEASEDATE": {"2007-05-19"}, "ALBUMVERSION": {"Special Edition"}}),
+				"rock/Album/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}, "DATE": {"1996"}, "ORIGINALDATE": {"1971-03-19"}, "RELEASEDATE": {"2007-05-19"}, "ALBUMVERSION": {"Special Edition"}}),
+			},
+			want: false,
+		},
+		{
+			name: "conflicting original years where one track matches its original",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"1990"}, "ORIGINALDATE": {"1990"}, "RELEASEDATE": {"2007"}}),
+				"rock/Album/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}, "DATE": {"2000"}, "ORIGINALDATE": {"1980"}, "RELEASEDATE": {"2007"}}),
+			},
+			want: false,
+		},
+		{
+			name: "track without originaldate beside reissue-year track",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"1984"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": {"1984"}}),
+				"rock/Album/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}, "DATE": {"1984"}, "RELEASEDATE": {"1984"}}),
+			},
+			want: true,
+		},
+		{
+			name: "undated track beside reissue-year track",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"1984"}, "ORIGINALDATE": {"1958"}, "RELEASEDATE": {"1984"}}),
+				"rock/Album/02.flac": tagged(map[string][]string{"TRACKNUMBER": {"2"}, "DATE": nil, "RELEASEDATE": nil}),
+			},
+			want: true,
+		},
+		{
+			name: "no originaldate on any track",
+			tracks: map[string]map[string][]string{
+				"rock/Album/01.flac": tagged(map[string][]string{"DATE": {"2007"}, "RELEASEDATE": {"2007"}}),
+			},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := indexed(t, tc.tracks)
+			for _, f := range files {
+				if _, ok := issue(f.Facts.Issues, ReissueYear); ok {
+					t.Fatalf("%s has track-level reissue_year: %+v", f.Path, f.Facts.Issues)
+				}
+			}
+			a := group(files, covers, tagio.DefaultRules())[0]
+			got, ok := issue(a.Issues, ReissueYear)
+			if ok != tc.want {
+				t.Fatalf("reissue_year = %v, want %v (issues %+v)", ok, tc.want, a.Issues)
+			}
+			if tc.want && !slices.Equal(got.Fields, []string{"originaldate", "recordingdate", "releasedate"}) {
+				t.Fatalf("fields = %q", got.Fields)
+			}
+		})
 	}
 }
 

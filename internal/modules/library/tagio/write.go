@@ -172,6 +172,12 @@ func (w *Writer) Write(ctx context.Context, ch Change) (res Result, err error) {
 			return res, &FileError{Path: p.file.Path, Err: err}
 		}
 	}
+	// Check cancellation right before the first rename so a cancel during the last
+	// track's staging still leaves every original untouched. Once renames start they
+	// run back to back ignoring ctx.
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
 	for i := range plans {
 		p := &plans[i]
 		err := w.at(stageRename, p.file.Path)
@@ -627,6 +633,9 @@ func (w *Writer) checkAudio(ctx context.Context, p *plan, flacSum string) error 
 	}
 	got, err := ffmpegHash(ctx, w.FFmpeg, p.tmp)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return fmt.Errorf("%w: %w", ErrVerify, err)
 	}
 	if got != want {

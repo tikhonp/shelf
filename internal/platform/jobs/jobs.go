@@ -68,16 +68,17 @@ var (
 )
 
 type Type struct {
-	Name        string
-	Queue       Queue
-	MaxAttempts int
-	Backoff     []time.Duration
-	Steps       []Step
-	Merge       func(queued, incoming json.RawMessage) (json.RawMessage, error)
-	OnFailed    func(ctx context.Context, tx *sqlx.Tx, j Info, err error) error
-	OnCancelled func(ctx context.Context, tx *sqlx.Tx, j Info, by string) error
-	NoResume    bool
-	Quiet       bool
+	Name           string
+	Queue          Queue
+	MaxAttempts    int
+	Backoff        []time.Duration
+	Steps          []Step
+	Merge          func(queued, incoming json.RawMessage) (json.RawMessage, error)
+	OnFailed       func(ctx context.Context, tx *sqlx.Tx, j Info, err error) error
+	OnCancelled    func(ctx context.Context, tx *sqlx.Tx, j Info, by string) error
+	AfterCancelled func(ctx context.Context, j Info, by string)
+	NoResume       bool
+	Quiet          bool
 }
 
 type Step struct {
@@ -185,7 +186,7 @@ func New(d *db.DB, loc *time.Location, log *slog.Logger) *System {
 		loc = time.UTC
 	}
 	return &System{
-		Now: time.Now, Grace: 3 * time.Second, Poll: 500 * time.Millisecond, SchedulerPoll: 5 * time.Second,
+		Now: time.Now, Grace: 8 * time.Second, Poll: 500 * time.Millisecond, SchedulerPoll: 5 * time.Second,
 		Location: loc, d: d, log: log, bootID: hex.EncodeToString(b[:]), hub: newHub(), kickc: kickChans(),
 		types: map[string]Type{}, schedules: map[string]Schedule{}, running: map[int64]*Run{}, ticks: map[string]time.Time{},
 		jitter: func(limit time.Duration) time.Duration {

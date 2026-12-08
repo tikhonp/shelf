@@ -41,14 +41,16 @@ type Module struct {
 	// coverInputMu bounds allocations while decoding externally supplied artwork.
 	coverInputMu sync.Mutex
 
-	Every      time.Duration
-	FFmpeg     string
-	MB         *musicbrainz.Client
-	Lyrics     *lrclib.Client
-	HTTP       *http.Client
-	Prints     *acoustid.Client
-	DeleteWait time.Duration
-	afterSlice func()
+	Every       time.Duration
+	FFmpeg      string
+	MB          *musicbrainz.Client
+	Lyrics      *lrclib.Client
+	HTTP        *http.Client
+	Prints      *acoustid.Client
+	DeleteWait  time.Duration
+	afterSlice  func()
+	afterBegin  func(context.Context)
+	cleanupOnce sync.Once
 
 	historyReader libraryport.HistoryReader
 	root          string
@@ -181,6 +183,24 @@ func (m *Module) Kick() {
 	}
 }
 
+// startupCleanup sweeps leftover tag temp files and settles hard-stopped
+// writes once per process start so resumed jobs cannot race with startup cleanup.
+func (m *Module) startupCleanup(ctx context.Context) {
+	m.cleanupOnce.Do(func() {
+		bg := context.WithoutCancel(ctx)
+		removed, err := tagio.Sweep(m.root, os.Getuid())
+		for _, p := range removed {
+			m.log.Info("removed a temp file", "path", p)
+		}
+		if err != nil {
+			m.log.Warn("temp sweep", "error", err)
+		}
+		if err := m.reconcileAll(bg); err != nil {
+			m.log.Error("library: settle interrupted changes", "error", err)
+		}
+	})
+}
+
 // Run sweeps leftover temp files, settles interrupted changes, probes top
 // folders, then walks the music folder at start, every m.Every, and on Kick.
 func (m *Module) Run(ctx context.Context) error {
@@ -193,16 +213,7 @@ func (m *Module) Run(ctx context.Context) error {
 	}
 	sweep("transcode", m.transcodes.sweepTmp)
 	sweep("thumbnail", m.thumbs.sweepTmp)
-	removed, err := tagio.Sweep(m.root, os.Getuid())
-	for _, p := range removed {
-		m.log.Info("removed a temp file", "path", p)
-	}
-	if err != nil {
-		m.log.Warn("temp sweep", "error", err)
-	}
-	if err := m.reconcileAll(ctx); err != nil {
-		m.log.Error("library: settle interrupted changes", "error", err)
-	}
+	m.startupCleanup(ctx)
 	if err := m.ix.load(ctx); err != nil {
 		return err
 	}

@@ -104,6 +104,9 @@ func ffmpegHash(ctx context.Context, ffmpeg, path string) (string, error) {
 		"-map", "0:a:0", "-c", "copy", "-f", "hash", "-hash", "sha256", "-")
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("ffmpeg hash %s: %w", path, ctx.Err())
+		}
 		line, _, _ := strings.Cut(stderr.String(), "\n")
 		return "", fmt.Errorf("ffmpeg hash %s: %w: %s", path, err, strings.TrimRight(line, "\r"))
 	}

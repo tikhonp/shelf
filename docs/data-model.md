@@ -151,7 +151,7 @@ CREATE TABLE library_state (
 
 Rules:
 
-- `facts` holds what the list and the checks need: the Navidrome album ID, the album and artists as Navidrome shows them, track and disc, the year shown, the compilation flag, the MusicBrainz album ID, whether a picture is embedded, the quality and length, the values of the fields an album should share, and the file's own issues. [tags.md](tags.md) has the checks.
+- `facts` holds what the list and the checks need: the Navidrome album ID, the album and artists as Navidrome shows them, track and disc, the year shown and the original year, the compilation flag, the MusicBrainz album ID, whether a picture is embedded, the quality and length, the values of the fields an album should share, and the file's own issues. [tags.md](tags.md) has the checks.
 - A file is read again when its size or mtime changes, or when `rules` or `version` differ from the running ones. A file that can't be read keeps its `error` and no `album_id`.
 - `first_seen` is the file's mtime when the index first saw it. A later read keeps it, so "date added" doesn't move with a retag.
 - An album is one `(folder, nd_id)` pair. Each walk writes every album it found and deletes the rest, and an unchanged pair keeps its row ID. A walk that finds the same albums as the last one writes nothing.
@@ -170,7 +170,7 @@ CREATE TABLE library_changes (
     title       TEXT NOT NULL,             -- the album and its artist when asked for
     artist      TEXT NOT NULL,
     state       TEXT NOT NULL CHECK (state IN ('queued', 'writing', 'done', 'partial', 'failed')),
-    reason      TEXT NOT NULL DEFAULT '',  -- 'conflict', 'locked', 'busy', 'refused', 'verify', 'interrupted', 'error'
+    reason      TEXT NOT NULL DEFAULT '',  -- 'conflict', 'locked', 'busy', 'refused', 'verify', 'interrupted', 'cancelled', 'error'
     error       TEXT NOT NULL DEFAULT '' CHECK (length(error) <= 4100),
     undone      INTEGER NOT NULL DEFAULT 0 CHECK (undone IN (0, 1)),
     request     TEXT NOT NULL DEFAULT '{}', -- JSON: the edits as asked, or what a delete removed
@@ -198,7 +198,7 @@ CREATE TABLE library_change_files (
 ```
 
 - A delete is a change with no files. Its `request` holds `{"files", "bytes", "albums", "forgot", "navidrome", "navidrome_tracks"}`, which the job fills in as it goes. Nothing undoes it.
-- A change moves from `queued` to `writing` when its journal begins, then to `done`, `partial` or `failed` by how many of its files were replaced. A change the checks stopped goes from `queued` to `failed` and has no files.
+- A change moves from `queued` to `writing` when its journal begins, then to `done`, `partial` or `failed` by how many of its files were replaced. A graceful stop before any file is renamed resets `writing` back to `queued` and removes its `library_change_files` rows so the interrupted job resumes on restart. A change the checks stopped goes from `queued` to `failed` and has no files.
 - `request` holds the edits with each file's path and revision, because a job's payload stops at 64 KiB. The job's payload names only the change.
 - A file row holds the full tag map before and after, so an undo can restore any key. `after` is the plan until the write ends, then what the file read back.
 - An `audio` row holds its front cover's hash and description before and after. The hashes are equal when the change left the cover alone. An undo that puts a removed cover back gives it its description. A `cover` row is a folder's cover file, with `{}` for its tags. The images live in `/data/library/covers` under their hashes.

@@ -479,7 +479,7 @@ Proposals
 - Call GET /albums/:id first and copy each touched track's id and revision into "base", or every track for a cover op. Never invent IDs.
 - Give the reason, the uncertainties, a confidence from 0 to 100, and evidence with links, following any wording rules in memory.
 - "group" is an optional short label that the proposals of one pass share.
-- Leave out every field whose values the files already hold. Shelf refuses a new or changed op that writes nothing, with code "unchanged" and the IDs in "ops".
+- Leave out every field whose values the files already hold, including through a Navidrome alias key such as WRITER for composer. Field ops update present alias keys in place, so Shelf refuses a new or changed op that writes nothing with code "unchanged" and the IDs in "ops". To rename a raw key, use tag_key ops to set the new key and clear the old one.
 - Shelf refuses an op that repeats a pending or declined op of another proposal. Propose a declined value again only with new evidence. Set follow_up_of to the ID of the proposal where the user declined it, and explain why in follow_up_reason.
 - To revise, start from the proposal's "current", which holds the user's edits, and send the whole new revision with parent_revision set to its "head". Keep decided ops unchanged and give new ops new IDs.
 - Withdraw a proposal that turned out wrong.

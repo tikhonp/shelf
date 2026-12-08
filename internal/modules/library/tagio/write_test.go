@@ -682,25 +682,82 @@ func TestWriteDirSyncFails(t *testing.T) {
 }
 
 func TestWriteCanceled(t *testing.T) {
-	dir, paths, ch := album(t)
-	orig := snapshot(t, paths)
-	ctx, cancel := context.WithCancel(context.Background())
-	w, _ := writer(t)
-	w.fault = func(s, _ string) error {
-		if s == stageSync {
-			cancel()
+	t.Run("multi-track cancel during staging", func(t *testing.T) {
+		dir, paths, ch := album(t)
+		orig := snapshot(t, paths)
+		ctx, cancel := context.WithCancel(context.Background())
+		w, _ := writer(t)
+		w.fault = func(s, _ string) error {
+			if s == stageSync {
+				cancel()
+			}
+			return nil
 		}
-		return nil
-	}
-	if _, err := w.Write(ctx, ch); !errors.Is(err, context.Canceled) {
-		t.Fatalf("got %v", err)
-	}
-	for i, b := range snapshot(t, paths) {
-		if !bytes.Equal(b, orig[i]) {
-			t.Errorf("file %d changed", i+1)
+		if _, err := w.Write(ctx, ch); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
 		}
-	}
-	noTemps(t, dir)
+		for i, b := range snapshot(t, paths) {
+			if !bytes.Equal(b, orig[i]) {
+				t.Errorf("file %d changed", i+1)
+			}
+		}
+		noTemps(t, dir)
+	})
+
+	t.Run("single-track cancel during final staging stops before rename", func(t *testing.T) {
+		dir := t.TempDir()
+		p := flacFile(t, dir, "01.flac", map[string][]string{"TITLE": {"Old"}})
+		orig := mustBytes(t, p)
+		ctx, cancel := context.WithCancel(context.Background())
+		w, _ := writer(t)
+		w.fault = func(s, _ string) error {
+			if s == stageSync {
+				cancel()
+			}
+			return nil
+		}
+		res, err := w.Write(ctx, change(edit(t, p, set("title", "New"))))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+		if len(res.Files) != 1 || res.Files[0].Written {
+			t.Fatalf("res = %+v", res)
+		}
+		if !bytes.Equal(mustBytes(t, p), orig) {
+			t.Error("single track was overwritten despite cancel before rename")
+		}
+		noTemps(t, dir)
+	})
+
+	t.Run("non-FLAC ffmpegHash cancel keeps path and avoids ErrVerify", func(t *testing.T) {
+		needFFmpeg(t)
+		dir := t.TempDir()
+		p := fixture(t, dir, "track.wav", "01.wav")
+		seed(t, p, map[string][]string{"TITLE": {"Old"}})
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		if _, err := ffmpegHash(canceledCtx, "ffmpeg", p); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), p) {
+			t.Fatalf("ffmpegHash canceled = %v", err)
+		}
+
+		orig := mustBytes(t, p)
+		ctx, cancel := context.WithCancel(context.Background())
+		w, _ := writer(t)
+		w.fault = func(s, _ string) error {
+			if s == stageAudio {
+				cancel()
+			}
+			return nil
+		}
+		_, err := w.Write(ctx, change(edit(t, p, set("title", "New"))))
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrVerify) {
+			t.Fatalf("stageAudio cancel = %v, want context.Canceled without ErrVerify", err)
+		}
+		if !bytes.Equal(mustBytes(t, p), orig) {
+			t.Error("wav changed despite cancel")
+		}
+		noTemps(t, dir)
+	})
 }
 
 func TestWriteJournalBeginFails(t *testing.T) {

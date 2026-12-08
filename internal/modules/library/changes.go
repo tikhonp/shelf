@@ -211,14 +211,17 @@ func keysChanged(before, after map[string][]string) int {
 }
 
 type journal struct {
-	s      store
-	root   string
-	id     int64
-	now    func() time.Time
-	covers map[string]coverRecord
-	folder []folderOp
-	begun  bool
-	closed bool
+	s          store
+	root       string
+	id         int64
+	now        func() time.Time
+	covers     map[string]coverRecord
+	folder     []folderOp
+	canceled   func() bool
+	afterBegin func(context.Context)
+	begun      bool
+	closed     bool
+	requeued   bool
 }
 
 func (j *journal) rel(abs string) string {
@@ -269,11 +272,19 @@ func (j *journal) Begin(ctx context.Context, r tagio.Result) (int64, error) {
 	})
 	if err == nil {
 		j.begun = true
+		if j.afterBegin != nil {
+			j.afterBegin(ctx)
+		}
 	}
 	return j.id, err
 }
 
 func (j *journal) End(ctx context.Context, _ int64, r tagio.Result, werr error) error {
+	// Cancellation before any file rename leaves the originals untouched, so reset
+	// the change back to queued and let the jobs runner interrupt or cancel it cleanly.
+	if isCanceled(werr) && (j.canceled == nil || j.canceled()) && !anyWritten(r.Files) {
+		return j.reset(ctx)
+	}
 	err := j.s.db.Write(ctx, func(tx *sqlx.Tx) error {
 		for _, f := range r.Files {
 			after, err := json.Marshal(f.After)
@@ -321,6 +332,30 @@ func (j *journal) fail(ctx context.Context, werr error) error {
 	})
 }
 
+func (j *journal) reset(ctx context.Context) error {
+	err := j.s.db.Write(ctx, func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM library_change_files WHERE change_id = ?`, j.id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE library_changes SET state = ?, tags = 0 WHERE id = ? AND state = ?`,
+			StateQueued, j.id, StateWriting)
+		return err
+	})
+	if err == nil {
+		j.closed = true
+		j.requeued = true
+	}
+	return err
+}
+
+func isCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func anyWritten(files []tagio.FileResult) bool {
+	return slices.ContainsFunc(files, func(f tagio.FileResult) bool { return f.Written })
+}
+
 func (j *journal) wrote(ctx context.Context, path string) error {
 	return j.s.execWrite(ctx, `UPDATE library_change_files SET written = 1 WHERE change_id = ? AND path = ?`, j.id, path)
 }
@@ -359,6 +394,8 @@ func (s store) finish(ctx context.Context, tx *sqlx.Tx, id int64, state, reason,
 
 func reasonOf(err error) string {
 	switch {
+	case isCanceled(err):
+		return ReasonCancelled
 	case errors.Is(err, tagio.ErrConflict), errors.Is(err, fs.ErrNotExist):
 		return ReasonConflict
 	case errors.Is(err, tagio.ErrLocked), errors.Is(err, fs.ErrPermission):

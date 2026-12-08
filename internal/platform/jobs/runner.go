@@ -425,6 +425,9 @@ func (s *System) finishCancelled(ctx context.Context, run *Run, t *Type, by stri
 	err := s.owned(ctx, run, func(tx *sqlx.Tx) error { return s.cancelTx(ctx, tx, run.info, t, by, "Cancelled by "+by) })
 	s.hub.notify(run.info.ID)
 	s.logIfOwned("cancel", run.info.ID, err)
+	if err == nil && t != nil && t.AfterCancelled != nil {
+		t.AfterCancelled(ctx, run.info, by)
+	}
 }
 
 func (s *System) cancelTx(ctx context.Context, tx *sqlx.Tx, j Info, t *Type, by, line string) error {
@@ -449,6 +452,8 @@ func (s *System) Cancel(ctx context.Context, id int64, by string) error {
 	if by == "web" {
 		by = identity.Job(ctx, by)
 	}
+	var cancelledInfo Info
+	var cancelledType *Type
 	err := s.d.Write(ctx, func(tx *sqlx.Tx) error {
 		r, err := getRow(ctx, tx, id)
 		if err != nil {
@@ -460,7 +465,8 @@ func (s *System) Cancel(ctx context.Context, id int64, by string) error {
 			if t, ok := s.typeOf(r.Type); ok {
 				tp = &t
 			}
-			return s.cancelTx(ctx, tx, r.info(), tp, by, "Cancelled by "+by)
+			cancelledInfo, cancelledType = r.info(), tp
+			return s.cancelTx(ctx, tx, cancelledInfo, tp, by, "Cancelled by "+by)
 		case Running:
 			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET cancel_requested_at = COALESCE(cancel_requested_at, ?), cancel_requested_by = COALESCE(cancel_requested_by, ?) WHERE id = ?`, s.now(), by, id); err != nil {
 				return err
@@ -471,6 +477,9 @@ func (s *System) Cancel(ctx context.Context, id int64, by string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if cancelledType != nil && cancelledType.AfterCancelled != nil {
+		cancelledType.AfterCancelled(ctx, cancelledInfo, by)
 	}
 	s.mu.Lock()
 	run := s.running[id]

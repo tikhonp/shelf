@@ -241,6 +241,7 @@ func (m *Module) description(c *echo.Context) error {
 			"The API refuses unknown JSON fields.",
 			"Use actual track IDs and revisions returned by GET /albums/:id. Replace example IDs and hashes.",
 			"An empty values array removes a tag. Values are independent literal strings.",
+			"A field op updates existing alias keys in place, so an alias Navidrome already reads, such as WRITER for composer, needs no change. To rename a raw key, use tag_key ops to set the new key and clear the old one.",
 			"A revision has at most one cover op, and two ops may not set the same field of one track.",
 			"A proposal takes one anchor. Shelf refuses an anchored op that would leave a track with another musicbrainz_albumid.",
 			"requires lists operation IDs that must be reviewed together. Cycles are refused.",

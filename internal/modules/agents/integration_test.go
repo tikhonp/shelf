@@ -556,3 +556,48 @@ func TestDetailEvaluatesRetryMatchesWhenProposalRegrouped(t *testing.T) {
 	}
 	want(t, r.call(t, "POST", path+"/preview", map[string]any{"revision": 1, "ops": []string{"a"}}, false), 422)
 }
+
+func TestAliasFieldUnchangedAndRawKeyNormalization(t *testing.T) {
+	var t1 string
+	r := newRealRig(t, 1, func(music string) {
+		t1 = filepath.Join(music, "source", "Album", "1.flac")
+		writeFixtureTrack(t, "flac", t1, map[string][]string{
+			"TITLE": {"Track 1"}, "ALBUM": {"Album"}, "ARTIST": {"Artist"}, "ALBUMARTIST": {"Artist"},
+			"WRITER": {"Flea", "Anthony Kiedis"},
+		})
+	})
+	id := r.trackID("1.flac")
+	vals := []string{"Flea", "Anthony Kiedis"}
+
+	// Proposing field "composer" with the values WRITER already holds returns 422 unchanged
+	// because field ops update present alias keys in place.
+	res := r.call(t, "POST", "/api/agent/v1/proposals", map[string]any{
+		"run_id": r.run, "album_id": r.album.ID, "title": "Normalize composer", "reason": "Move WRITER to COMPOSER",
+		"base": r.base(),
+		"ops":  []Op{{ID: "composer", Type: "tag", Field: "composer", Tracks: []OpTrack{{TrackID: id, Values: vals}}}},
+	}, true)
+	want(t, res, 422)
+	var refusal struct {
+		Code string   `json:"code"`
+		Ops  []string `json:"ops"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &refusal)
+	if refusal.Code != "unchanged" || !slices.Equal(refusal.Ops, []string{"composer"}) {
+		t.Fatalf("unexpected 422 body: %s", res.Body.String())
+	}
+
+	// Renaming WRITER -> COMPOSER explicitly uses two raw tag_key ops.
+	propID := r.propose("Rename WRITER to COMPOSER", "Normalize raw Vorbis key", r.base(), []Op{
+		{ID: "set-composer", Type: "tag", TagKey: "COMPOSER", Tracks: []OpTrack{{TrackID: id, Values: vals}}},
+		{ID: "drop-writer", Type: "tag", TagKey: "WRITER", Tracks: []OpTrack{{TrackID: id, Values: []string{}}}, Requires: []string{"set-composer"}},
+	})
+	r.acceptAndWait(propID, []string{"set-composer", "drop-writer"}, "rename-writer")
+
+	tags, err := taglib.ReadTags(t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(tags["COMPOSER"], vals) || len(tags["WRITER"]) != 0 {
+		t.Fatalf("tags after rename = %v", tags)
+	}
+}

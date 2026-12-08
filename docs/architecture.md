@@ -141,7 +141,7 @@ Downloads, catalog search, sources, and the Telegram bot are off by default unle
 - The resource key `item:<source>:<kind>:<id>` keeps two downloads of one item from running at once.
 - Cancel ends the running step's context. A queued download ends `canceled` at once, a running one when the source returns. A download that ends canceled, or whose job fails, never reaches its `notify` step, so a `downloads.notify` job on `system` sends the final message instead. Canceling an artist or label cancels its albums.
 - Retry accepts `failed`, `partial` and `canceled` downloads. It starts a new job from `resolve` and keeps the old job and its log. Retry of an artist or label retries its albums that did not end done. To retry an album of an artist, retry the artist.
-- At shutdown the jobs platform gives running steps 3 seconds, then marks them `interrupted`. At start they resume from their first unfinished step; sources skip files that are already complete.
+- At shutdown the jobs platform gives running steps 8 seconds, then marks them `interrupted`. At start they resume from their first unfinished step; sources skip files that are already complete.
 - A parent's status follows its children: running while any child is queued or running, then `done` when all are done or skipped, `failed` when all failed, `canceled` when all were canceled, and `partial` otherwise. A parent without children ends `failed` if it already recorded an error, and otherwise ends `done` with the note "nothing to download" in `error`. Its counts are the sums of its children's.
 
 ## Library

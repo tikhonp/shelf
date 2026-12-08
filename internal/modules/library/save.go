@@ -619,7 +619,7 @@ type writePayload struct {
 
 func (m *Module) JobTypes() []jobs.Type {
 	return []jobs.Type{
-		{Name: WriteJob, Queue: jobs.QueueTags, MaxAttempts: 1, Steps: []jobs.Step{{Name: "write", Run: m.write}}},
+		{Name: WriteJob, Queue: jobs.QueueTags, MaxAttempts: 1, OnCancelled: m.writeCancelled, AfterCancelled: m.writeAfterCancelled, Steps: []jobs.Step{{Name: "write", Run: m.write}}},
 		{Name: DeleteJob, Queue: jobs.QueueTags, MaxAttempts: 1, Steps: []jobs.Step{{Name: "delete", Run: m.deleteStep}, {Name: "navidrome", Run: m.navidromeStep}}},
 		{Name: RunJob, Queue: jobs.QueueTags, MaxAttempts: 1, OnFailed: m.runFailed, OnCancelled: m.runCancelled, Steps: []jobs.Step{{Name: "album", Run: m.runSlice}}},
 		{Name: AnalyzeJob, Queue: jobs.QueueAnalysis, MaxAttempts: 1, OnFailed: m.runFailed, Steps: []jobs.Step{{Name: "album", Run: m.analyzeSlice}}},
@@ -634,14 +634,37 @@ func (*Module) Schedules() []jobs.Schedule {
 	}}}
 }
 
+func (m *Module) writeCancelled(ctx context.Context, tx *sqlx.Tx, j jobs.Info, _ string) error {
+	// Only finalize queued rows: pre-rename cancels already reset writing -> queued,
+	// while a hard-stopped writing row must stay for reconcileAll to inspect disk.
+	_, err := tx.ExecContext(ctx, `UPDATE library_changes SET state = ?, reason = ?, error = ?, finished_at = ? WHERE job_id = ? AND state = ?`,
+		StateFailed, ReasonCancelled, "The write was cancelled.", db.Now(), j.ID, StateQueued)
+	return err
+}
+
+func (m *Module) writeAfterCancelled(ctx context.Context, j jobs.Info, _ string) {
+	bg := context.WithoutCancel(ctx)
+	var c changeRow
+	if err := m.store.db.R.GetContext(bg, &c, `SELECT `+changeCols+` FROM library_changes WHERE job_id = ?`, j.ID); err != nil {
+		return
+	}
+	if c.State == StateFailed && c.Reason == ReasonCancelled {
+		m.publishChange(bg, c)
+	}
+}
+
 func (m *Module) write(ctx context.Context, r *jobs.Run) error {
+	m.startupCleanup(ctx)
 	var p writePayload
 	if err := r.Payload(&p); err != nil {
 		return jobs.Permanent(err)
 	}
 	c, err := m.store.change(ctx, m.store.db.R, p.Change)
-	if err != nil {
+	if errors.Is(err, errNotFound) {
 		return jobs.Permanent(err)
+	}
+	if err != nil {
+		return err
 	}
 	switch c.State {
 	case StateQueued:
@@ -666,15 +689,30 @@ func (m *Module) writeChange(ctx context.Context, c changeRow, log *jobs.Logger)
 		return jobs.Permanent(err)
 	}
 	ch, covers, perr := m.prepare(ctx, sc)
-	j := &journal{s: m.store, root: m.root, id: c.ID, now: time.Now, covers: covers, folder: sc.Folder}
+	j := &journal{
+		s: m.store, root: m.root, id: c.ID, now: time.Now, covers: covers, folder: sc.Folder,
+		canceled: func() bool { return ctx.Err() != nil }, afterBegin: m.afterBegin,
+	}
 	var res tagio.Result
 	werr := perr
 	if perr == nil {
 		res, werr = m.writer(j).Write(ctx, ch)
 	}
 	bg := context.WithoutCancel(ctx)
+	if !j.begun && ctx.Err() != nil {
+		log.Warn("The write stopped: %s", j.message(cmp.Or(werr, ctx.Err())))
+		return ctx.Err()
+	}
+	if j.requeued {
+		log.Warn("The write stopped: %s", j.message(cmp.Or(werr, ctx.Err())))
+		return cmp.Or(ctx.Err(), werr)
+	}
 	if !j.begun && werr == nil {
-		if _, err := j.Begin(bg, tagio.Result{}); err != nil {
+		if _, err := j.Begin(ctx, tagio.Result{}); err != nil {
+			if ctx.Err() != nil {
+				log.Warn("The write stopped: %s", j.message(err))
+				return ctx.Err()
+			}
 			werr = err
 		}
 	}
@@ -683,6 +721,13 @@ func (m *Module) writeChange(ctx context.Context, c changeRow, log *jobs.Logger)
 			return err
 		}
 	} else if !j.closed {
+		if werr == nil && len(res.Files) == 0 && ctx.Err() != nil {
+			if err := j.reset(bg); err != nil {
+				return err
+			}
+			log.Warn("The write stopped: %s", j.message(ctx.Err()))
+			return ctx.Err()
+		}
 		if werr == nil {
 			werr = m.writeFolder(ctx, j)
 		}

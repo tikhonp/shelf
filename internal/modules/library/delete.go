@@ -216,6 +216,7 @@ func (s store) albumsUnder(ctx context.Context, folder string) ([]albumRow, erro
 }
 
 func (m *Module) deleteStep(ctx context.Context, r *jobs.Run) error {
+	m.startupCleanup(ctx)
 	var p deletePayload
 	if err := r.Payload(&p); err != nil {
 		return jobs.Permanent(err)
