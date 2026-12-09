@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 
 # web: the Vue build, which shelf embeds. Its output is the same for every
 # platform, so it runs on the build machine's.
@@ -26,7 +26,7 @@ CMD ["air", "-c", ".air.toml"]
 # lint: `make lint` builds this stage. The caches are BuildKit cache mounts,
 # so the stage fetches modules once and analyzes only changed packages again.
 # Keep the versions equal to CI's.
-FROM golangci/golangci-lint:v2.15.0 AS lint
+FROM golangci/golangci-lint:v2.16.0 AS lint
 WORKDIR /src
 RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=type=cache,target=/root/.cache \
