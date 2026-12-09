@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { fieldNote } from '../lib/notes'
 import { fieldView, foldOffers, isLong as tooLong, offersFor, pastedRelease, suggestionsFor, wasText, type MainField, type TagRow } from '../lib/tags'
 import { useEditor } from '../stores/editor'
+import GenreInput from './GenreInput.vue'
 import Icon from './Icon.vue'
 import LibSugs from './LibSugs.vue'
 import LibTip from './LibTip.vue'
@@ -14,6 +15,7 @@ const editor = useEditor()
 const target = computed(() => props.f?.field ?? props.row!.target)
 const label = computed(() => props.f?.label ?? props.row!.key)
 const multi = computed(() => !!(props.f?.multi ?? props.row?.multi))
+const isGenre = computed(() => props.f?.field === 'genre' || props.row?.target === 'genre' || !!props.row?.fields.includes('genre') || props.row?.key.toUpperCase() === 'GENRE')
 const view = computed(() => fieldView(editor.scope, target.value, editor.stage))
 const locked = computed(() => !!(props.f?.perTrack ?? props.row?.perTrack) && !editor.selected)
 const readOnly = computed(() => locked.value || view.value.readOnly)
@@ -32,13 +34,14 @@ const offers = computed(() =>
 const notes = computed(() => (props.f ? (editor.suggestions?.notes ?? []).filter((n) => n.field === target.value && (!n.track || n.track === editor.trackId)) : []))
 const on = computed(() => view.value.values[0] === '1')
 
-function typeAt(i: number, e: Event) {
-  const v = (e.target as HTMLInputElement).value
+function setAt(i: number, v: string) {
   const release = props.row?.fields.includes('musicbrainz_albumid') ? pastedRelease(v) : null
   if (release) void editor.loadSuggestions(release)
   if (view.value.mixed || !multi.value) return editor.edit(target.value, v === '' ? [] : [v])
   const next = [...view.value.values]; next[i] = v; editor.edit(target.value, next)
 }
+const typeAt = (i: number, e: Event) => setAt(i, (e.target as HTMLInputElement).value)
+const otherValues = (i: number) => (multi.value ? rows.value.filter((_, n) => n !== i) : [])
 const removeAt = (i: number) => editor.edit(target.value, view.value.values.filter((_, n) => n !== i))
 </script>
 
@@ -63,13 +66,33 @@ const removeAt = (i: number) => editor.edit(target.value, view.value.values.filt
         <button :id="id" type="button" class="lib-in long" :class="{ stg: view.staged, ro: readOnly }" :disabled="locked" @click="$emit('long')"><span class="ell">{{ view.mixed ? 'Mixed' : view.values[0] || 'Empty' }}</span></button>
       </span>
       <template v-else>
-        <span v-for="(v, i) in (multi ? rows : [view.values[0] ?? ''])" :key="i" class="lf-in">
-          <input :id="i === 0 ? id : undefined" class="lib-in" :class="{ mixed: view.mixed && !readOnly, stg: view.staged, ro: readOnly }" :value="v" :placeholder="placeholder" :list="list" :readonly="readOnly" :aria-label="multi ? `${label}, value ${i + 1}` : undefined" @input="typeAt(i, $event)" />
-          <span v-if="readOnly" class="lf-lock" aria-hidden="true"><Icon name="lock" /></span>
-          <button v-else-if="multi && rows.length > 1" type="button" class="lf-rev" :aria-label="`Remove ${label} value ${i + 1}`" title="Remove" @click="removeAt(i)"><Icon name="close" /></button>
-          <button v-else-if="view.staged" type="button" class="lf-rev" :aria-label="`Revert ${label}`" title="Revert" @click="editor.drop(target)"><Icon name="revert" /></button>
-          <button v-else-if="row?.group === 'extended' && view.values.length > 0" type="button" class="lf-rev" :aria-label="`Delete ${label}`" title="Delete" @click="editor.edit(target, [])"><Icon name="close" /></button>
-        </span>
+        <template v-for="(v, i) in (multi ? rows : [view.values[0] ?? ''])" :key="i">
+          <GenreInput
+            v-if="isGenre"
+            :id="i === 0 ? id : undefined"
+            :model-value="v"
+            :input-class="['lib-in', { mixed: view.mixed && !readOnly, stg: view.staged, ro: readOnly }]"
+            :placeholder="placeholder"
+            :readonly="readOnly"
+            :aria-label="multi ? `${label}, value ${i + 1}` : undefined"
+            :exclude="otherValues(i)"
+            @update:model-value="setAt(i, $event)"
+          >
+            <template #inside>
+              <span v-if="readOnly" class="lf-lock" aria-hidden="true"><Icon name="lock" /></span>
+              <button v-else-if="multi && rows.length > 1" type="button" class="lf-rev" :aria-label="`Remove ${label} value ${i + 1}`" title="Remove" @click="removeAt(i)"><Icon name="close" /></button>
+              <button v-else-if="view.staged" type="button" class="lf-rev" :aria-label="`Revert ${label}`" title="Revert" @click="editor.drop(target)"><Icon name="revert" /></button>
+              <button v-else-if="row?.group === 'extended' && view.values.length > 0" type="button" class="lf-rev" :aria-label="`Delete ${label}`" title="Delete" @click="editor.edit(target, [])"><Icon name="close" /></button>
+            </template>
+          </GenreInput>
+          <span v-else class="lf-in">
+            <input :id="i === 0 ? id : undefined" class="lib-in" :class="{ mixed: view.mixed && !readOnly, stg: view.staged, ro: readOnly }" :value="v" :placeholder="placeholder" :list="list" :readonly="readOnly" :aria-label="multi ? `${label}, value ${i + 1}` : undefined" @input="typeAt(i, $event)" />
+            <span v-if="readOnly" class="lf-lock" aria-hidden="true"><Icon name="lock" /></span>
+            <button v-else-if="multi && rows.length > 1" type="button" class="lf-rev" :aria-label="`Remove ${label} value ${i + 1}`" title="Remove" @click="removeAt(i)"><Icon name="close" /></button>
+            <button v-else-if="view.staged" type="button" class="lf-rev" :aria-label="`Revert ${label}`" title="Revert" @click="editor.drop(target)"><Icon name="revert" /></button>
+            <button v-else-if="row?.group === 'extended' && view.values.length > 0" type="button" class="lf-rev" :aria-label="`Delete ${label}`" title="Delete" @click="editor.edit(target, [])"><Icon name="close" /></button>
+          </span>
+        </template>
         <datalist v-if="list" :id="list"><option v-for="c in f!.choices" :key="c" :value="c" /></datalist>
         <span v-if="multi && !readOnly && (!view.mixed || (view.staged && rows.length > 1))" class="lf-adds">
           <button v-if="!view.mixed" type="button" class="lf-add" @click="editor.edit(target, [...view.values, ''])"><Icon name="plus" size="s" />Add value</button>

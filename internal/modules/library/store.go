@@ -200,19 +200,23 @@ func (s store) saveAlbums(ctx context.Context, albums []*album) error {
 			if len(a.Types) > 0 {
 				types += strings.Join(a.Types, ",") + ","
 			}
+			genres, err := json.Marshal(nonNil(a.Genres))
+			if err != nil {
+				return err
+			}
 			var id int64
 			err = tx.GetContext(ctx, &id, `INSERT INTO library_albums
 				(folder, nd_id, title, artist, year, tracks, quality, length_ms, size, added_at, has_mbid, lamp, issues, kinds, search,
-				source, source_info, types, cover_v)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				source, source_info, types, genres, cover_v)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (folder, nd_id) DO UPDATE SET title = excluded.title, artist = excluded.artist, year = excluded.year,
 					tracks = excluded.tracks, quality = excluded.quality, length_ms = excluded.length_ms, size = excluded.size,
 					added_at = excluded.added_at, has_mbid = excluded.has_mbid, lamp = excluded.lamp, issues = excluded.issues,
 					kinds = excluded.kinds, search = excluded.search, source = excluded.source, source_info = excluded.source_info,
-					types = excluded.types, cover_v = excluded.cover_v
+					types = excluded.types, genres = excluded.genres, cover_v = excluded.cover_v
 				RETURNING id`,
 				a.Folder, a.AlbumID, a.Title, a.Artist, a.Year, len(a.Files), a.Quality, a.LengthMS, a.Size, db.At(a.Added),
-				a.HasMBID, a.lamp(), string(issues), kinds, searchText(a.Title, a.Artist, a.Folder), a.Source.ID, string(src), types, a.CoverV)
+				a.HasMBID, a.lamp(), string(issues), kinds, searchText(a.Title, a.Artist, a.Folder), a.Source.ID, string(src), types, string(genres), a.CoverV)
 			if err != nil {
 				return fmt.Errorf("library: save album %s: %w", a.Folder, err)
 			}
@@ -395,7 +399,7 @@ func (s store) folderAlbums(ctx context.Context, folder string) ([]albumRow, err
 	return rows, err
 }
 
-// counts are the numbers the filter menu shows.
+// counts are the numbers the filter menu and genre list show.
 type counts struct {
 	Albums  int
 	Issues  int
@@ -403,6 +407,7 @@ type counts struct {
 	Folders map[string]int
 	Sources map[string]int
 	Types   map[string]int
+	Genres  map[string]int
 	NoMBID  int
 }
 
@@ -418,7 +423,7 @@ func (s store) counts(ctx context.Context) (counts, error) {
 		gen = s.countsCache.gen
 		s.countsCache.mu.Unlock()
 	}
-	c := counts{Kinds: map[Kind]int{}, Folders: map[string]int{}, Sources: map[string]int{}, Types: map[string]int{}}
+	c := counts{Kinds: map[Kind]int{}, Folders: map[string]int{}, Sources: map[string]int{}, Types: map[string]int{}, Genres: map[string]int{}}
 	var rows []struct {
 		Folder  string `db:"folder"`
 		Kinds   string `db:"kinds"`
@@ -426,8 +431,9 @@ func (s store) counts(ctx context.Context) (counts, error) {
 		Lamp    bool   `db:"lamp"`
 		Source  string `db:"source"`
 		Types   string `db:"types"`
+		Genres  string `db:"genres"`
 	}
-	if err := s.db.R.SelectContext(ctx, &rows, `SELECT folder, kinds, has_mbid, lamp, source, types FROM library_albums`); err != nil {
+	if err := s.db.R.SelectContext(ctx, &rows, `SELECT folder, kinds, has_mbid, lamp, source, types, genres FROM library_albums`); err != nil {
 		return c, err
 	}
 	for _, r := range rows {
@@ -447,6 +453,14 @@ func (s store) counts(ctx context.Context) (counts, error) {
 		for t := range strings.SplitSeq(strings.Trim(r.Types, ","), ",") {
 			if t != "" {
 				c.Types[t]++
+			}
+		}
+		var gs []string
+		if json.Unmarshal([]byte(r.Genres), &gs) == nil {
+			for _, g := range gs {
+				if g != "" {
+					c.Genres[g]++
+				}
 			}
 		}
 		for k := range strings.SplitSeq(strings.Trim(r.Kinds, ","), ",") {

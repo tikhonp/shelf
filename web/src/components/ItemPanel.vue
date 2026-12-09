@@ -186,5 +186,5 @@ async function confirmAll() {
   .rs .body { padding: 12px; } .rs .tilt { right: -4px; bottom: 6px; } .rs .release { grid-template-columns: 52px minmax(0, 1fr) 46px; min-height: 72px; padding: 8px 2px; }
   .rs .link-body { flex-direction: column; align-items: stretch; gap: 14px; } .rs .link-art { align-self: center; margin: 8px 0 0; } .rs .info { flex: none; } .rs .words { align-items: center; text-align: center; }
 }
-@media (min-width: 720px) { .rs .panel-win .body { overflow: visible; } }
+.rs .panel-win { flex: 1 1 auto; min-height: 0; }
 </style>

@@ -554,6 +554,35 @@ func TestListFiltersAndSupersededOps(t *testing.T) {
 	if storedType != "tag" || len(listIDs("kind=cover")) != 0 || !slices.Contains(listIDs("kind=tag"), changedID) {
 		t.Fatalf("type=%q cover=%v tag=%v", storedType, listIDs("kind=cover"), listIDs("kind=tag"))
 	}
+
+	// Text search matches album, revision title, decoded op fields and values, and escapes LIKE wildcards.
+	rnbID := proposeOps(t, r, "Genre update", base, []Op{
+		{ID: "g-rnb", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"R&B", "Drum & Bass"}}}},
+	})
+	if ids := listIDs("q=Blues"); !slices.Equal(ids, []int64{changedID}) {
+		t.Fatalf("q=Blues: %v, want [%d]", ids, changedID)
+	}
+	if ids := listIDs("q=R%26B"); !slices.Equal(ids, []int64{rnbID}) {
+		t.Fatalf("q=R&B: %v, want [%d]", ids, rnbID)
+	}
+	if ids := listIDs("q=Drum+%26+Bass"); !slices.Equal(ids, []int64{rnbID}) {
+		t.Fatalf("q=Drum & Bass: %v, want [%d]", ids, rnbID)
+	}
+	if ids := listIDs("state=all&q=remove"); !slices.Equal(ids, []int64{withdrawnID}) {
+		t.Fatalf("q=remove: %v, want [%d]", ids, withdrawnID)
+	}
+	if ids := listIDs("q=track_id"); len(ids) != 0 {
+		t.Fatalf("q=track_id should not match JSON keys: %v", ids)
+	}
+	if ids := listIDs("q=values"); len(ids) != 0 {
+		t.Fatalf("q=values should not match JSON keys: %v", ids)
+	}
+	if ids := listIDs("q=Tag+only"); !slices.Equal(ids, []int64{id}) {
+		t.Fatalf("q=Tag+only: %v, want [%d]", ids, id)
+	}
+	if ids := listIDs("q=%25_"); len(ids) != 0 {
+		t.Fatalf("q=%%_ should not act as wildcard: %v", ids)
+	}
 }
 
 func TestPartialRetryAndDependencies(t *testing.T) {

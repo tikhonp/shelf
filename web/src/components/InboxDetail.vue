@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import type { Acceptance, Evidence } from '../api/agents'
 import { useMinute } from '../lib/async'
 import { albumCoverUrl } from '../lib/covers'
 import { ago, count } from '../lib/format'
 import { eventLine, fieldGroup, fieldGroups, opName, stateClass, stateWord } from '../lib/inbox'
+import { matchKey } from '../lib/keys'
 import { inboxNotes, reviewNote } from '../lib/notes'
 import { fieldLabel } from '../lib/tags'
 import { useHelp } from '../stores/help'
@@ -20,10 +21,10 @@ import LibTip from './LibTip.vue'
 
 const props = defineProps<{ phone?: boolean }>()
 defineEmits<{ close: [] }>()
-const inbox = useInbox(), help = useHelp(), now = useMinute(), tip = (note: string) => (props.phone ? '' : note), d = computed(() => inbox.detail)
+const inbox = useInbox(), help = useHelp(), now = useMinute(), router = useRouter(), tip = (note: string) => (props.phone ? '' : note), d = computed(() => inbox.detail)
 const tabs = [{ id: 'fields', label: 'Fields' }, { id: 'brief', label: 'Brief' }, { id: 'files', label: 'Files' }, { id: 'talkback', label: 'Talkback' }] as const
 type Tab = typeof tabs[number]['id']
-const tab = ref<Tab>('fields'), body = ref<HTMLElement>(), tabBar = ref<HTMLElement>(), heading = ref<HTMLElement>()
+const tab = ref<Tab>('fields'), body = ref<HTMLElement>(), tabBar = ref<HTMLElement>(), heading = ref<HTMLElement>(), bar = ref<InstanceType<typeof InboxBar>>(), replyEl = ref<HTMLTextAreaElement>()
 const keepPinned = ref(false), fileChoice = ref<number | 'planned'>(), folded = ref<Partial<Record<keyof typeof fieldGroups, boolean>>>({ ids: true })
 
 watch(() => d.value?.id, () => (keepPinned.value = false))
@@ -48,7 +49,16 @@ function tabKey(e: KeyboardEvent, i: number) {
 }
 const openFiles = (acceptanceId?: number) => { fileChoice.value = acceptanceId ?? 'planned'; chooseTab('files', true) }
 const focusHeading = (scroll = false) => { if (scroll) heading.value?.closest('.ib-detail')?.scrollIntoView?.({ block: 'start' }); heading.value?.focus({ preventScroll: scroll }) }
-defineExpose({ openFiles, focusHeading })
+const toggleAllFields = () => { if (!eligible.value.length) return false; inbox.selectAll(inbox.shown.length < eligible.value.length); return true }
+const toggleFold = () => { if (tab.value !== 'fields' || !groups.value.length) return false; foldAll(); return true }
+const focusReply = () => { chooseTab('talkback'); void nextTick(() => replyEl.value?.focus()); return true }
+const openAlbum = () => { if (!albumId.value) return false; void router.push(`/library/${albumId.value}`); return true }
+const acceptProposal = () => (!inbox.declining && inbox.canAccept ? (void bar.value?.accept(), true) : false)
+const openDecline = () => (!inbox.declining ? !!bar.value?.openDecline() : false)
+const cancelDecline = () => !!bar.value?.cancelDecline(true)
+const saveValues = () => !!bar.value?.saveValues()
+const discardValues = () => !!bar.value?.discardValues()
+defineExpose({ openFiles, focusHeading, chooseTab, toggleAllFields, toggleFold, focusReply, openAlbum, accept: acceptProposal, openDecline, cancelDecline, saveValues, discardValues })
 
 const albumId = computed(() => d.value?.album.current_id ?? 0), cover = computed(() => albumCoverUrl(albumId.value, d.value?.album.cover_v))
 const head = computed(() => d.value?.revisions.find((r) => r.revision === d.value?.head))
@@ -110,6 +120,7 @@ async function send() {
   else if (inbox.replyDraft.startsWith(sent)) inbox.replyDraft = inbox.replyDraft.slice(sent.length).trimStart()
 }
 const sendAsComment = () => { inbox.replyAsking = false; return send() }
+const replyKey = (e: KeyboardEvent) => { if (matchKey(e, { key: 'Enter', mod: true, inInput: true })) { e.preventDefault(); void send() } }
 </script>
 
 <template>
@@ -199,7 +210,7 @@ const sendAsComment = () => { inbox.replyAsking = false; return send() }
         </ol>
         <form class="col g8 pad" aria-label="Reply" @submit.prevent="send">
           <div v-if="askBlocked" class="note ib-ask-blocked col g4 sm" role="alert"><span>No pending fields remain, so this can no longer ask for changes. Your draft is kept.</span><div class="line g12 wrap"><button type="button" class="link sm" :disabled="inbox.busy || !inbox.replyDraft.trim()" @click="sendAsComment">Send as comment</button><button type="button" class="link sm" @click="inbox.replyAsking = false">Keep editing as comment</button></div></div>
-          <label class="lbl-f">Reply<textarea v-model="inbox.replyDraft" class="ib-text" rows="3" maxlength="4000"></textarea></label>
+          <label class="lbl-f">Reply<textarea ref="replyEl" v-model="inbox.replyDraft" class="ib-text" rows="3" maxlength="4000" @keydown="replyKey"></textarea></label>
           <div class="line g12 wrap">
             <span v-if="!phone" class="grow"></span>
             <button v-if="hasPending" type="button" class="rocker" :class="{ flat: phone }" role="switch" :aria-checked="inbox.replyAsking" @click="inbox.replyAsking = !inbox.replyAsking"><span class="rk" aria-hidden="true">ON<span class="rk-case"><span class="rk-paddle"></span></span>OFF</span><span class="rk-t"><span class="rk-name"><LibTip title="Ask for changes" :note="tip(inboxNotes.ask)">Ask for changes</LibTip></span></span></button>
@@ -208,7 +219,7 @@ const sendAsComment = () => { inbox.replyAsking = false; return send() }
         </form>
       </div>
     </div>
-    <InboxBar v-if="d && !phone" @files="openFiles" />
+    <InboxBar v-if="d && !phone" ref="bar" @files="openFiles" />
   </section>
 </template>
 

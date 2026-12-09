@@ -13,7 +13,10 @@ import (
 )
 
 // factsVersion bumps whenever facts or checks change, forcing a re-read.
-const factsVersion = 3
+const (
+	factsVersion       = 4
+	genresFactsVersion = 4
+)
 
 // facts is what the index keeps of one audio file to group and check without re-reading disk.
 type facts struct {
@@ -34,6 +37,7 @@ type facts struct {
 	BitDepth     int               `json:"bit_depth"`
 	SampleRate   int               `json:"sample_rate"`
 	LengthMS     int64             `json:"length_ms"`
+	Genres       []string          `json:"genres,omitempty"`
 	Shared       map[string]string `json:"shared"`
 	Issues       []Issue           `json:"issues"`
 }
@@ -92,6 +96,7 @@ func read(r *tagio.Rules, f tagio.File, rel string) facts {
 		MBAlbumID: v.First("musicbrainz_albumid"), HasPicture: len(f.Pictures) > 0,
 		Codec: cmp.Or(f.Audio.Codec, f.Format.Name), BitDepth: int(f.Audio.BitDepth),
 		SampleRate: int(f.Audio.SampleRate), LengthMS: f.Audio.Length.Milliseconds(),
+		Genres: slices.Clone(v.Tags["genre"]),
 		Shared: map[string]string{},
 	}
 	for _, list := range [][]string{shared, releaseIDs} {
@@ -184,6 +189,7 @@ type album struct {
 	HasMBID  bool
 	Issues   []Issue
 	Types    []string
+	Genres   []string
 	Source   AlbumSource
 	CoverV   string
 }
@@ -242,6 +248,11 @@ func (a *album) summarize() {
 				a.Types = append(a.Types, t)
 			}
 		}
+		for _, g := range fc.Genres {
+			if g = strings.TrimSpace(g); g != "" && !slices.Contains(a.Genres, g) {
+				a.Genres = append(a.Genres, g)
+			}
+		}
 		q := fc.quality().Short()
 		qualities[q]++
 		if best == "" || qualities[q] > qualities[best] {
@@ -250,6 +261,7 @@ func (a *album) summarize() {
 	}
 	a.Quality = best
 	slices.Sort(a.Types)
+	slices.Sort(a.Genres)
 }
 
 func (a *album) check(images map[string][]string, r *tagio.Rules) {

@@ -121,6 +121,7 @@ CREATE TABLE library_albums (
     source      TEXT NOT NULL DEFAULT '',        -- a source's ID; empty when nothing tells (00008)
     source_info TEXT NOT NULL DEFAULT '{}',      -- JSON: the album's source as the API answers it (00008)
     types       TEXT NOT NULL DEFAULT ',',       -- release types, lower case: ',single,soundtrack,' (00011)
+    genres      TEXT NOT NULL DEFAULT '[]',      -- JSON array of distinct album genres as Navidrome reads them (00013)
     cover_v     TEXT NOT NULL DEFAULT '',        -- fingerprint of the shown folder cover for ?v= URLs (00012)
     UNIQUE (folder, nd_id)
 ) STRICT;
@@ -151,7 +152,7 @@ CREATE TABLE library_state (
 
 Rules:
 
-- `facts` holds what the list and the checks need: the Navidrome album ID, the album and artists as Navidrome shows them, track and disc, the year shown and the original year, the compilation flag, the MusicBrainz album ID, whether a picture is embedded, the quality and length, the values of the fields an album should share, and the file's own issues. [tags.md](tags.md) has the checks.
+- `facts` holds what the list and the checks need: the Navidrome album ID, the album and artists as Navidrome shows them, track and disc, the year shown and the original year, the compilation flag, the MusicBrainz album ID, whether a picture is embedded, the quality and length, the track's genres as Navidrome splits them, the values of the fields an album should share, and the file's own issues. [tags.md](tags.md) has the checks.
 - A file is read again when its size or mtime changes, or when `rules` or `version` differ from the running ones. A file that can't be read keeps its `error` and no `album_id`.
 - `first_seen` is the file's mtime when the index first saw it. A later read keeps it, so "date added" doesn't move with a retag.
 - An album is one `(folder, nd_id)` pair. Each walk writes every album it found and deletes the rest, and an unchanged pair keeps its row ID. A walk that finds the same albums as the last one writes nothing.

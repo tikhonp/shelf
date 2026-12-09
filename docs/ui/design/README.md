@@ -142,13 +142,13 @@ The app's root element carries `rs` and these classes:
 | `console` | Desktop only. Adds the wooden sides and widens the side gutter from 24px to 38px. |
 | `compact` | Desktop only. The Compact density: 40px rows instead of 58px, 36px track rows instead of 44px, and 30px covers instead of 46px. Without it the rows are Comfortable. |
 
-The canvas sets `ph` per board. The app applies the same rules through a media query below 720px of width. The canvas draws only 390px and 1440px frames. 720px holds up in the app, and between 720px and about 950px the grids drop columns and the menubar wraps.
+The canvas sets `ph` per board. The app applies the same rules through a media query below 720px of width. The canvas draws only 390px and 1440px frames. 720px holds up in the app. The menubar stays on one row by hiding secondary readouts, the brand wordmark, and the status LEDs and clock as width narrows, and between 720px and about 950px the grids drop columns.
 
 ## Layout
 
 On the phone, `.stack` holds the modules between the top edge and the tab bar (`.dock`). The main window takes the free height. A slot module (`.win.slot`), such as Queued or a confirm, takes its own height and the main window shrinks. The tab bar has Search, Downloads, Library and Status, and the current tab is backlit peach.
 
-On the desktop, the menubar holds the brand, the same four tabs, one lamp for each part (Qobuz, Apple Music, Navidrome), the theme switch and a clock. Below it, the results window and a side column share the row and wrap when the window is narrow. The side column shows the current download and the queue, or one panel: album, artist or playlist. A pasted link replaces the results with that item and keeps the current download beside it. The menubar and the content line up on one side gutter.
+On the desktop, the menubar stays fixed at the top and every page fits the viewport height (`100dvh`) so scrolling stays inside each window or panel rather than the whole page. Below the menubar, the results window and a side column share the row and wrap below 1100px with internal scrollbars inside the console rails. A pasted link replaces the results with that item and keeps the current download beside it. The menubar and the content line up on one side gutter.
 
 ## Type
 
@@ -221,7 +221,7 @@ Quality labels look like masking tape. The words always name the quality, and th
 
 ## Lists
 
-- Desktop results are a grid with a row cursor. The up and down arrows move it, Enter opens the row's panel, Esc closes the panel, and `/` jumps to the search field. Clicking a title also opens the panel.
+- Desktop lists share one keyboard module (`web/src/lib/keys.ts`). Up and Down arrows, or `K` and `J`, move the row cursor when no panel is open and switch to the previous or next item when a detail panel is open. `Enter` opens the highlighted row, `/` focuses search on Search, Library, and Inbox, and `Esc` closes popups or forms, blurs an active input, closes the open panel, or clears the row cursor in turn. Clicking a title also opens the panel.
 - The columns follow the type. Albums show cover, album, tracks, length, quality, status, download and link. Track rows leave out the count. Artists show a round picture and the number of releases, and an open button takes the place of download. Playlists show tracks, length and quality. While a panel is open, the grid drops tracks, length and link (`.g-res-n`).
 - Download on a row uses the default format, and the caret next to it picks another one. Both follow the item's quality, as on the album.
 - A phone row has the cover, two or three lines and one 46px button. The button queues the item in the default format and then shows its state.
@@ -246,7 +246,7 @@ The canvas boards are `project/Lib-*.dc.html`, styled by `project/retro.css` and
 - The Save bar sits at the foot of the Editor on the desktop. On the phone it takes a slot above the tab bar, and so does the player. The desktop player sits at the foot of the track list. Both players appear only while a track plays.
 - Select and History are caps in the Library title bar, and the bulk run and History open beside the album list. The phone has neither. An album's own History opens on both, from a History cap in the Editor's title bar on the desktop and in the album's title bar on the phone. On the phone the Inbox links an accepted change to its album's History. When the index no longer has the album, the Inbox names the change without a link, as "Change 84 is in History on a desktop".
 - Dividers (`.lib-split`) resize the panels by dragging or with the left and right arrows. Below 1100px the panels stack and the dividers go.
-- The desktop Inbox uses the same row of panels (`.lib-main`), so it fits the window and each window scrolls by itself.
+- The desktop Inbox uses the same row of panels (`.lib-main`) and the same `SearchField` above the state rotary as Library and Search, so each panel fits the window and scrolls by itself.
 - The filter menu shows how many albums each entry holds. Its groups are Show, Issues, Guide, Sources, Release type and Folders, each shown when it has entries.
 - A phone confirm, such as the split warning, is a slot. A desktop confirm is a dialog.
 
@@ -256,7 +256,7 @@ Help never shows on a screen at rest, and the design adds no helper text beside 
 
 - On the desktop, a note (`.tipbox`) opens 350ms after the pointer reaches a name, and closes when it leaves. Names with a note gain a dotted underline under the pointer. That covers field and tag names, the display that says which tracks an edit reaches, issue names, Standard and Extended, filter entries, suggestions, the Save bar's count, Undo and Redo, and the fixes of a bulk run. A field with nothing worth explaining has no note.
 - The `N` key shows the same note for the field the cursor is on. In the app, the note is also the field's `aria-describedby`.
-- The menubar's `?` opens the Help sheet at the Tagging guide, and the `?` key opens it at Keyboard.
+- The menubar's `?` button sits on every desktop page. It opens the Tagging guide on Library and Keyboard shortcuts on other pages. Pressing `?` on any desktop page opens the Help sheet at Keyboard for that page, and `G` opens the Tagging guide.
 - The Tagging guide's Several artists part says how to tag a single with guests. While the Inbox is enabled, an Agents part says that an agent can research tags and propose them.
 - The phone has no hover. A small `?` cap (`.wbtn.q`) sits in the title bar of the album, field and History pages and on each issue. It opens the note in a slot above the tab bar, and the slot links to the Tagging guide page, except on History. The album list stays as it is.
 - On a phone 400px wide or less, the album's title bar drops its stripes and uses 6px gaps, so History, Delete and `?` fit. At 340px or less it hides the word Album too, and screen readers still read it.

@@ -8,7 +8,8 @@ import InboxDetail from '../components/InboxDetail.vue'
 import InboxList from '../components/InboxList.vue'
 import LibSplit from '../components/LibSplit.vue'
 import Modal from '../components/Modal.vue'
-import { keepNum, readNum, usePhone, useStacked, vVars } from '../lib/async'
+import { isTyping, keepNum, readNum, usePhone, useStacked, vVars } from '../lib/async'
+import { blurActiveInput, useKeys } from '../lib/keys'
 import { useAgents } from '../stores/agents'
 import { useHelp } from '../stores/help'
 import { filtersFromQuery, filtersToQuery, useInbox } from '../stores/inbox'
@@ -49,6 +50,35 @@ const onBeforeUnload = (e: BeforeUnloadEvent) => { if (inbox.hasUnsaved) { e.pre
 watch(() => inbox.enabled, (on) => { if (on === false) void router.replace('/library') }, { immediate: true })
 const retryDetect = async () => { await inbox.detect(); if (inbox.enabled) { void agents.loadConnections(); void inbox.loadList(); if (id.value) void inbox.open(id.value) } }
 const tryRestoreFocus = () => { if (pendingFocusId.value !== null && !id.value && list.value?.focusRow(pendingFocusId.value)) pendingFocusId.value = null }
+
+useKeys([
+  { key: 'Escape', inInput: true, run: () => {
+    if (inbox.declining && proposal.value?.cancelDecline()) return true
+    if (blurActiveInput()) return true
+    if (id.value) { close(); return true }
+    return !!list.value?.clearRow()
+  } },
+  { key: 's', mod: true, inInput: true, run: () => { if (!id.value) return false; proposal.value?.saveValues(); return true } },
+  { key: 'd', mod: true, shift: true, inInput: true, run: () => { if (!id.value) return false; proposal.value?.discardValues(); return true } },
+  { key: 'Enter', mod: true, run: (e) => !isTyping(e) && !!id.value && !inbox.declining && !!proposal.value?.accept() },
+  { key: 'ArrowUp', run: () => !inbox.declining && !!list.value?.step(-1) },
+  { key: 'ArrowDown', run: () => !inbox.declining && !!list.value?.step(1) },
+  { key: 'k', run: () => !inbox.declining && !!list.value?.step(-1) },
+  { key: 'j', run: () => !inbox.declining && !!list.value?.step(1) },
+  { key: 'Enter', run: () => !id.value && !!list.value?.openRow() },
+  { key: '/', run: () => !inbox.declining && (list.value?.focusSearch(), true) },
+  { key: 'a', run: () => !!id.value && !inbox.declining && !!proposal.value?.accept() },
+  { key: 'd', run: () => !!id.value && !inbox.declining && !!proposal.value?.openDecline() },
+  { key: 's', run: () => !!id.value && !inbox.declining && !!proposal.value?.toggleAllFields() },
+  { key: 'e', run: () => !!id.value && !inbox.declining && !!proposal.value?.toggleFold() },
+  { key: '1', run: () => !!id.value && !inbox.declining && (proposal.value?.chooseTab('fields'), true) },
+  { key: '2', run: () => !!id.value && !inbox.declining && (proposal.value?.chooseTab('brief'), true) },
+  { key: '3', run: () => !!id.value && !inbox.declining && (proposal.value?.chooseTab('files'), true) },
+  { key: '4', run: () => !!id.value && !inbox.declining && (proposal.value?.chooseTab('talkback'), true) },
+  { key: 'r', run: () => !!id.value && !inbox.declining && !!proposal.value?.focusReply() },
+  { key: 'o', run: () => !!id.value && !inbox.declining && !!proposal.value?.openAlbum() },
+  { key: 'm', run: () => !inbox.declining && (void router.push('/inbox/memory'), true) },
+], { enabled: () => inbox.enabled === true })
 
 onMounted(async () => { window.addEventListener('beforeunload', onBeforeUnload); if (inbox.enabled === null) await inbox.detect(); if (inbox.enabled) void agents.loadConnections() })
 watch(() => route.query, (q) => { if (inbox.enabled !== false && (route.name === 'inbox' || route.name === 'proposal')) inbox.setFilters(filtersFromQuery(q)) }, { immediate: true })

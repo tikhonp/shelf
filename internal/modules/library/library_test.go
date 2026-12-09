@@ -546,6 +546,86 @@ func TestReleaseTypeFilter(t *testing.T) {
 	}
 }
 
+func TestLibraryGenres(t *testing.T) {
+	r := newRig(t)
+
+	var before genresJSON
+	r.getJSON("/api/library/genres", &before)
+	if before.Ready || len(before.Genres) != 0 {
+		t.Fatalf("before walk: %+v", before)
+	}
+
+	addGenre := func(rel, album string, gs ...string) string {
+		tags := tagged(map[string][]string{"ALBUM": {album}})
+		if gs != nil {
+			tags["GENRE"] = gs
+		}
+		return r.add(rel, "track.flac", tags)
+	}
+	addGenre("jazz/A/01.flac", "A", "Jazz-Rock")
+	addGenre("jazz/A/02.flac", "A", "Jazz-Rock", "Fusion")
+	addGenre("jazz/B/01.flac", "B", "Jazz-Rock; Post-Bop")
+	pC := addGenre("rock/C/01.flac", "C", "Art Rock")
+	addGenre("rock/D/01.flac", "D", "art rock")
+	addGenre("folk/E/01.flac", "E")
+	r.walk()
+
+	var got genresJSON
+	r.getJSON("/api/library/genres", &got)
+	if !got.Ready || !slices.Equal(got.Separators, []string{";", "/", ","}) {
+		t.Fatalf("expected ready and default separators after walk: %+v", got)
+	}
+	want := []countJSON{
+		{Name: "Jazz-Rock", Albums: 2},
+		{Name: "Art Rock", Albums: 1},
+		{Name: "art rock", Albums: 1},
+		{Name: "Fusion", Albums: 1},
+		{Name: "Post-Bop", Albums: 1},
+	}
+	if !slices.Equal(got.Genres, want) {
+		t.Fatalf("genres = %+v, want %+v", got.Genres, want)
+	}
+
+	// Updating only a genre invalidates the counts cache and updates /api/library/genres on re-walk.
+	if err := taglib.WriteTags(pC, map[string][]string{"GENRE": {"Jazz-Rock"}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(pC, future, future); err != nil {
+		t.Fatal(err)
+	}
+	r.walk()
+	r.getJSON("/api/library/genres", &got)
+	wantAfter := []countJSON{
+		{Name: "Jazz-Rock", Albums: 3},
+		{Name: "art rock", Albums: 1},
+		{Name: "Fusion", Albums: 1},
+		{Name: "Post-Bop", Albums: 1},
+	}
+	if !slices.Equal(got.Genres, wantAfter) {
+		t.Fatalf("after retag genres = %+v, want %+v", got.Genres, wantAfter)
+	}
+
+	// Upgrading from facts version < 4 keeps /api/library/genres unready until a walk finishes.
+	if _, err := r.m.store.db.W.Exec(`UPDATE library_files SET version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.store.db.W.Exec(`UPDATE library_albums SET genres = '[]'`); err != nil {
+		t.Fatal(err)
+	}
+	r.m = r.module(nil)
+	var upgrading genresJSON
+	r.getJSON("/api/library/genres", &upgrading)
+	if !r.m.ix.status().Ready || upgrading.Ready || len(upgrading.Genres) != 0 {
+		t.Fatalf("during upgrade before walk: indexReady=%v got=%+v", r.m.ix.status().Ready, upgrading)
+	}
+	r.walk()
+	r.getJSON("/api/library/genres", &upgrading)
+	if !upgrading.Ready || !slices.Equal(upgrading.Genres, wantAfter) {
+		t.Fatalf("after upgrade walk: %+v", upgrading)
+	}
+}
+
 func TestOpenedAlbumIsReadAgain(t *testing.T) {
 	r := newRig(t)
 	p := r.add("folk/Blue/01.flac", "track.flac", blue("1", nil))

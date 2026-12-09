@@ -13,7 +13,7 @@ import { count } from '../lib/format'
 import { opLabel, opName, previewCounts, trackLabel } from '../lib/inbox'
 
 export type StateFilter = 'pending' | 'reviewed' | 'withdrawn' | 'all'
-export interface Filters { state: StateFilter; album: number | null; kind: '' | 'tag' | 'cover'; connection: number | null }
+export interface Filters { state: StateFilter; album: number | null; kind: '' | 'tag' | 'cover'; connection: number | null; q?: string }
 export interface DraftTarget { type: Op['type']; field?: string; tag_key?: string; action?: CoverOp['action']; track_ids: number[] }
 export interface Draft { target?: DraftTarget; label?: string; tracks: Record<number, string[]>; dropped: number[]; every_track?: boolean }
 export interface DraftConflict { opId: string; originalLabel: string; currentLabel: string; reason: string; text: string }
@@ -25,13 +25,17 @@ const states: StateFilter[] = ['pending', 'reviewed', 'withdrawn', 'all']
 const one = (v: unknown) => (Array.isArray(v) ? v[0] : v)
 const posId = (v: unknown) => { const n = Number(one(v)); return Number.isInteger(n) && n > 0 ? n : null }
 export const filtersFromQuery = (q: LocationQuery): Filters => {
-  const s = String(one(q.state) ?? ''), k = String(one(q.kind) ?? '')
-  return { state: states.includes(s as StateFilter) ? (s as StateFilter) : 'pending', album: posId(q.album), kind: k === 'tag' || k === 'cover' ? k : '', connection: posId(q.agent) }
+  const s = String(one(q.state) ?? ''), k = String(one(q.kind) ?? ''), text = one(q.q)
+  return { state: states.includes(s as StateFilter) ? (s as StateFilter) : 'pending', album: posId(q.album), kind: k === 'tag' || k === 'cover' ? k : '', connection: posId(q.agent), q: typeof text === 'string' ? text : '' }
 }
-export const filtersToQuery = (f: Filters): Record<string, string> => ({
-  ...(f.state !== 'pending' ? { state: f.state } : {}), ...(f.album ? { album: String(f.album) } : {}),
-  ...(f.kind ? { kind: f.kind } : {}), ...(f.connection ? { agent: String(f.connection) } : {}),
-})
+export const filtersToQuery = (f: Filters): Record<string, string> => {
+  const text = (f.q ?? '').trim()
+  return {
+    ...(f.state !== 'pending' ? { state: f.state } : {}), ...(f.album ? { album: String(f.album) } : {}),
+    ...(f.kind ? { kind: f.kind } : {}), ...(f.connection ? { agent: String(f.connection) } : {}),
+    ...(text ? { q: text } : {}),
+  }
+}
 
 const sorted = (xs: string[]) => [...xs].sort(), typed = (vs: string[]) => vs.filter((v) => v.trim() !== '')
 const targetOf = (op: Op): DraftTarget => op.type === 'cover' ? { type: 'cover', action: op.action, track_ids: [] } : { type: 'tag', field: op.field, tag_key: op.tag_key, track_ids: op.tracks.map((t) => t.track_id).sort((a, b) => a - b) }
@@ -102,14 +106,16 @@ export const useInbox = defineStore('inbox', () => {
   })
   const detect = (refresh = false) => detectRunner.run(refresh ? 'coalesce' : 'dedupe')
 
-  const filters = reactive<Filters>({ state: 'pending', album: null, kind: '', connection: null })
+  const filters = reactive<Filters>({ state: 'pending', album: null, kind: '', connection: null, q: '' })
   const proposals = ref<ProposalSummary[]>([]), next = ref<number | null>(null), listLoading = ref(false), listError = ref('')
   let listSeq = 0, listLoaded = false, loadedPages = 0, failedListOp: 'load' | 'more' | 'refresh' | null = null
 
   function listPath(before?: number) {
     const p = new URLSearchParams({ state: filters.state, limit: '50' })
+    const text = (filters.q ?? '').trim()
     if (filters.album) p.set('album', String(filters.album)); if (filters.kind) p.set('kind', filters.kind)
-    if (filters.connection) p.set('connection', String(filters.connection)); if (before != null) p.set('before', String(before))
+    if (filters.connection) p.set('connection', String(filters.connection)); if (text) p.set('q', text)
+    if (before != null) p.set('before', String(before))
     return `/api/inbox/proposals?${p}`
   }
 
@@ -142,8 +148,9 @@ export const useInbox = defineStore('inbox', () => {
   const refreshList = (coalesce = false) => listLoaded ? refreshRunner.run(coalesce ? 'coalesce' : 'replace') : Promise.resolve()
   const retryList = () => (failedListOp === 'refresh' ? refreshList() : failedListOp === 'more' && next.value !== null ? moreList() : loadList())
   function setFilters(f: Filters) {
-    const same = f.state === filters.state && f.album === filters.album && f.kind === filters.kind && f.connection === filters.connection
-    Object.assign(filters, f)
+    const nextQ = (f.q ?? '').trim(), prevQ = (filters.q ?? '').trim()
+    const same = f.state === filters.state && f.album === filters.album && f.kind === filters.kind && f.connection === filters.connection && nextQ === prevQ
+    Object.assign(filters, { ...f, q: f.q ?? '' })
     if (!same) { proposals.value = []; next.value = null; listError.value = ''; listLoaded = false; loadedPages = 0; failedListOp = null }
     if (!same || !listLoaded) void loadList()
   }

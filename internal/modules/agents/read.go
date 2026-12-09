@@ -15,6 +15,8 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/db"
 )
 
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 type eventRow struct {
 	ID         int64   `db:"id"`
 	At         db.Time `db:"at"`
@@ -445,6 +447,23 @@ func (m *Module) listProposals(c *echo.Context) error {
 			q += ` AND ((p.withdrawn_at IS NULL AND EXISTS(SELECT 1 FROM agents_ops o WHERE o.proposal_id=p.id AND o.type=? AND o.decision!='superseded'))` +
 				` OR (p.withdrawn_at IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(r.ops) j WHERE json_extract(j.value, '$.type')=?)))`
 			args = append(args, kind, kind)
+		}
+	}
+	if search := strings.TrimSpace(c.QueryParam("q")); search != "" {
+		terms := strings.Fields(search)
+		if len(terms) > 20 {
+			terms = terms[:20]
+		}
+		for _, w := range terms {
+			pat := "%" + likeEscaper.Replace(w) + "%"
+			q += ` AND (p.title LIKE ? ESCAPE '\' OR p.artist LIKE ? ESCAPE '\' OR p.folder LIKE ? ESCAPE '\' OR r.title LIKE ? ESCAPE '\' OR c.name LIKE ? ESCAPE '\'` +
+				` OR EXISTS(SELECT 1 FROM json_each(r.ops) op WHERE json_extract(op.value, '$.field') LIKE ? ESCAPE '\'` +
+				` OR json_extract(op.value, '$.tag_key') LIKE ? ESCAPE '\'` +
+				` OR json_extract(op.value, '$.action') LIKE ? ESCAPE '\'` +
+				` OR (json_type(op.value, '$.tracks')='array' AND EXISTS(SELECT 1 FROM json_each(op.value, '$.tracks') tr` +
+				` WHERE json_type(tr.value, '$.values')='array' AND EXISTS(SELECT 1 FROM json_each(tr.value, '$.values') val` +
+				` WHERE val.type='text' AND val.value LIKE ? ESCAPE '\')))))`
+			args = append(args, pat, pat, pat, pat, pat, pat, pat, pat, pat)
 		}
 	}
 	if current(c).ID != 0 {

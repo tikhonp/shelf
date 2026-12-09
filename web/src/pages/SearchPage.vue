@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Item, Kind, Ref, SearchType } from '../api/types'
 import DetectError from '../components/DetectError.vue'
@@ -8,14 +8,15 @@ import ItemPanel from '../components/ItemPanel.vue'
 import NoticeSlot from '../components/NoticeSlot.vue'
 import QueueShelf from '../components/QueueShelf.vue'
 import SearchWindow from '../components/SearchWindow.vue'
-import { isTyping, moved, usePhone } from '../lib/async'
+import { itemKey, usePhone } from '../lib/async'
+import { blurActiveInput, stepList, useKeys } from '../lib/keys'
 import { useDownloads } from '../stores/downloads'
 import { useSearch } from '../stores/search'
 import { useStatus } from '../stores/status'
 
 const route = useRoute(), router = useRouter(), phone = usePhone()
 const search = useSearch(), downloads = useDownloads(), status = useStatus()
-const cursor = ref(0), win = ref<InstanceType<typeof SearchWindow>>()
+const cursor = ref(-1), lastOpen = ref(0), win = ref<InstanceType<typeof SearchWindow>>()
 
 const q = computed(() => (typeof route.query.q === 'string' ? route.query.q : ''))
 const type = computed(() => (typeof route.query.type === 'string' ? route.query.type : undefined))
@@ -26,7 +27,7 @@ async function retryDetect() { await downloads.detect(); if (downloads.enabled) 
 watch([() => downloads.enabled, q, type], ([on, text, t]) => {
   if (on !== true) return
   if (!text) { if (search.ran) void router.replace({ query: { ...route.query, q: search.ran, type: search.type } }); return }
-  cursor.value = 0
+  cursor.value = -1
   void search.fromRoute(text, t)
 }, { immediate: true })
 
@@ -34,24 +35,44 @@ const openRef = computed<Ref | null>(() => {
   const m = typeof route.query.open === 'string' ? route.query.open.match(/^([^:]+):([^:]+):(.+)$/) : null
   return m ? { source: m[1]!, kind: m[2] as Kind, id: m[3]! } : null
 })
+const openIndex = computed(() => {
+  const r = openRef.value
+  if (!r) return -1
+  const k = `${r.source}:${r.kind}:${r.id}`
+  return search.items.findIndex((it) => itemKey(it) === k)
+})
+watch(openIndex, (i) => { if (i >= 0) { cursor.value = i; lastOpen.value = i } }, { immediate: true })
+watch(() => search.items.length, (n) => { if (cursor.value >= n) cursor.value = n - 1 })
 
 function go(text: string) { const { q: _q, open: _o, ...rest } = route.query; void router.replace({ query: text ? { ...rest, q: text, type: search.type } : rest }) }
 const open = (it: Item) => void router.push({ query: { ...route.query, open: `${it.ref.source}:${it.ref.kind}:${it.ref.id}` } })
 function closePanel() { const { open: _o, ...rest } = route.query; void router.replace({ query: rest }) }
-function setType(t: SearchType) { search.setType(t); cursor.value = 0; if (q.value) void router.replace({ query: { ...route.query, type: t } }) }
+function setType(t: SearchType) { search.setType(t); cursor.value = -1; if (q.value) void router.replace({ query: { ...route.query, type: t } }) }
 const findArtist = (name: string) => void router.push({ path: '/search', query: { q: name, type: 'artist' } })
 
-function key(e: KeyboardEvent) {
-  if (e.defaultPrevented || downloads.enabled !== true) return
-  if (e.key === 'Escape' && openRef.value) return closePanel()
-  if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey) return
-  if (e.key === '/') { e.preventDefault(); win.value?.focus(); return }
-  const next = moved(e.key, cursor.value, search.items.length)
-  if (next !== null) { e.preventDefault(); cursor.value = next }
-  else if (e.key === 'Enter' && !['BUTTON', 'A'].includes((e.target as HTMLElement).tagName)) { const it = search.items[cursor.value]; if (it) open(it) }
+function step(delta: -1 | 1): boolean {
+  const res = stepList(search.items, delta, { openIndex: openIndex.value, cursor: cursor.value, lastOpenIndex: lastOpen.value, switchOpen: !!openRef.value })
+  if (!res) return false
+  win.value?.blurRows()
+  cursor.value = res.index
+  if (res.open) open(res.item)
+  return true
 }
-onMounted(() => { document.addEventListener('keydown', key); if (downloads.enabled === null) void downloads.detect() })
-onBeforeUnmount(() => document.removeEventListener('keydown', key))
+useKeys([
+  { key: 'Escape', inInput: true, run: () => {
+    if (blurActiveInput()) return true
+    if (openRef.value) { closePanel(); return true }
+    if (cursor.value >= 0) { cursor.value = -1; return true }
+    return false
+  } },
+  { key: '/', run: () => { win.value?.focus(); return true } },
+  { key: 'ArrowUp', run: () => step(-1) },
+  { key: 'ArrowDown', run: () => step(1) },
+  { key: 'k', run: () => step(-1) },
+  { key: 'j', run: () => step(1) },
+  { key: 'Enter', run: () => { const it = search.items[cursor.value]; if (!it || openIndex.value === cursor.value) return false; open(it); return true } },
+], { enabled: () => downloads.enabled === true })
+onMounted(() => { if (downloads.enabled === null) void downloads.detect() })
 </script>
 
 <template>
@@ -68,16 +89,21 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
         <NoticeSlot />
         <ItemPanel v-if="openRef" :item-ref="openRef" @close="closePanel" @open="open" />
         <template v-else>
-          <section v-if="downloads.running.length" class="win" aria-label="Current download">
+          <section v-if="downloads.running.length" class="win dl-now" aria-label="Current download">
             <div class="tb"><h2>Current download</h2><span class="stripes"></span></div>
-            <div class="col g12 pad"><DownloadDeck v-for="d in downloads.running" :key="d.id" :download="d" /></div>
+            <div class="vscroll col g12 pad"><DownloadDeck v-for="d in downloads.running" :key="d.id" :download="d" /></div>
           </section>
-          <section v-if="downloads.queued.length" class="win" aria-label="Queue">
+          <section v-if="downloads.queued.length" class="win fill-side" aria-label="Queue">
             <div class="tb"><h2>Queue · {{ downloads.queued.length }}</h2><span class="stripes"></span></div>
-            <div class="pad"><QueueShelf /></div>
+            <div class="vscroll pad"><QueueShelf /></div>
           </section>
         </template>
       </aside>
     </div>
   </template>
 </template>
+
+<style scoped>
+.rs .dl-now { flex: 0 0 auto; max-height: 55%; }
+@media (max-width: 1100px) { .rs .dl-now { max-height: 45dvh; } }
+</style>

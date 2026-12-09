@@ -14,6 +14,7 @@ import PartCard from '../components/PartCard.vue'
 import SignIn from '../components/SignIn.vue'
 import { sourceLamp, useMinute, usePhone } from '../lib/async'
 import { ago, count } from '../lib/format'
+import { blurActiveInput, useKeys } from '../lib/keys'
 import { useDownloads } from '../stores/downloads'
 import { useLibrary } from '../stores/library'
 import { useSources } from '../stores/sources'
@@ -26,6 +27,14 @@ onMounted(() => void status.check({ musicbrainz: true }))
 
 const signingIn = computed(() => !!downloads.enabled && route.query.signin === '1')
 const openSignIn = () => void router.push({ query: { signin: '1' } }), closeSignIn = () => void router.replace({ query: {} })
+useKeys([
+  { key: 'Escape', inInput: true, run: () => {
+    if (blurActiveInput()) return true
+    if (signingIn.value) { closeSignIn(); return true }
+    return false
+  } },
+  { key: 'r', run: () => { void status.check({ musicbrainz: true }); return true } },
+])
 const stateWords: Record<WrapperState, string> = { starting: 'WRAPPER STARTING', running: 'WRAPPER RUNNING', signed_out: 'WRAPPER SIGNED OUT', signing_in: 'WRAPPER SIGNING IN', awaiting_code: 'WAITING FOR THE CODE', error: 'WRAPPER ERROR' }
 
 const apple = computed(() => sources.byId('applemusic')), qobuz = computed(() => sources.byId('qobuz'))
@@ -58,9 +67,9 @@ const otherLines = (s: Source) => [s.enabled ? (s.health.ok ? 'WORKS' : (s.healt
 
 <template>
   <SignIn v-if="signingIn && phone" @close="closeSignIn" />
-  <div v-else :class="phone ? 'stack' : 'col g16 desk-col'">
-    <NoticeSlot v-if="!phone && downloads.enabled" />
-    <component :is="phone ? 'section' : 'div'" :class="phone ? 'win' : 'col g16'" :aria-label="phone ? 'Status' : undefined">
+  <div v-else :class="phone ? 'stack' : 'status-scroll col g16'">
+    <NoticeSlot v-if="!phone && downloads.enabled" class="desk-col" />
+    <component :is="phone ? 'section' : 'div'" :class="phone ? 'win' : 'col g16 desk-col'" :aria-label="phone ? 'Status' : undefined">
       <div v-if="phone" class="tb"><h1>Status</h1><span class="stripes"></span><button type="button" class="wbtn" aria-label="Check again" title="Check again" @click="status.check({ musicbrainz: true })"><Icon name="scan" /></button></div>
       <div :class="phone ? 'vscroll' : 'col g16'">
         <template v-if="downloads.enabled">
@@ -98,7 +107,8 @@ const otherLines = (s: Source) => [s.enabled ? (s.health.ok ? 'WORKS' : (s.healt
 </template>
 
 <style scoped>
-.rs .desk-col { flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; padding: 20px var(--gutter) 28px; }
+.rs .status-scroll { flex: 1; min-height: 0; margin: 0 14px; padding: 20px calc(var(--gutter) - 14px) 28px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.rs .desk-col { width: 100%; max-width: 1240px; margin: 0 auto; }
 .rs .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
 .rs .pair :deep(.plate) { min-height: 44px; } .rs .steps { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 20px; color: var(--text-2); }
 .rs code { color: var(--text); } .rs .replace { flex: 1 1 360px; border-color: var(--red); }

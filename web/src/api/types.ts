@@ -56,6 +56,7 @@ export interface LibraryAlbum {
 }
 export interface LibraryPage { albums: LibraryAlbum[]; total: number; limit: number; offset: number }
 export interface LibraryCount { name: string; albums: number }
+export interface LibraryGenres { genres: LibraryCount[]; separators?: string[]; ready: boolean }
 export interface LibraryFilters {
   albums: number; issues: number; no_mbid: number; kinds: LibraryCount[]; folders: LibraryCount[]
   sources: { id: string; name: string; albums: number }[]; no_source: number; types: LibraryCount[]

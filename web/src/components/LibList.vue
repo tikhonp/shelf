@@ -5,6 +5,7 @@ import type { LibraryAlbum } from '../api/types'
 import { usePhone, usePopup } from '../lib/async'
 import { albumCoverUrl } from '../lib/covers'
 import { count } from '../lib/format'
+import { blurInside, stepList } from '../lib/keys'
 import { libraryTape } from '../lib/quality'
 import { sourceWords } from '../lib/source'
 import { isGuide, issueName, releaseTypeName } from '../lib/tags'
@@ -22,7 +23,7 @@ interface FilterEntry { label: string; filter: string; folder?: string; source?:
 const props = defineProps<{ current?: number }>()
 const phone = usePhone(), library = useLibrary(), bulk = useBulk(), downloads = useDownloads(), route = useRoute(), router = useRouter()
 const showSource = computed(() => !!downloads.enabled || (library.filters?.sources.length ?? 0) > 0 || library.albums.some((a) => !!a.source.id))
-const menu = ref(false), pop = ref<HTMLElement>(), root = ref<HTMLElement>(), searchEl = ref<InstanceType<typeof SearchField>>(), row = ref(-1)
+const menu = ref(false), pop = ref<HTMLElement>(), root = ref<HTMLElement>(), searchEl = ref<InstanceType<typeof SearchField>>(), row = ref(-1), lastOpen = ref(0)
 const sorts: { id: LibrarySort; label: string }[] = [{ id: 'album', label: 'Album' }, { id: 'artist', label: 'Artist' }, { id: 'year', label: 'Year' }, { id: 'added', label: 'Added' }]
 
 const filterName = computed(() =>
@@ -48,13 +49,35 @@ const firstIndex = computed(() => library.index && !library.index.ready && !libr
 const none = computed(() => !library.loading && !library.error && !library.albums.length && !firstIndex.value)
 const noneWords = computed(() => { const q = library.query.trim(); return q ? (library.filtering ? `Nothing under ${filterName.value} matches "${q}".` : `Nothing matches "${q}".`) : library.filtering ? `Nothing under ${filterName.value}.` : 'The music folder holds no albums.' })
 
-watch(() => props.current, (id) => (row.value = library.albums.findIndex((a) => a.id === id)))
+watch([() => props.current, () => library.albums], () => {
+  if (props.current) {
+    const idx = library.albums.findIndex((a) => a.id === props.current)
+    if (idx >= 0) { row.value = idx; lastOpen.value = idx }
+  } else if (row.value >= library.albums.length) {
+    row.value = library.albums.length - 1
+  }
+}, { immediate: true })
 const open = (a: LibraryAlbum) => router.push({ name: 'album', params: { id: a.id } })
-const moveRow = (by: number) => { row.value = Math.max(0, Math.min(library.albums.length - 1, row.value + by)); void nextTick(() => document.querySelector('.lib-list .row.kc')?.scrollIntoView({ block: 'nearest' })) }
+function step(by: -1 | 1, switchOpen: boolean): boolean {
+  const openIndex = props.current ? library.albums.findIndex((a) => a.id === props.current) : -1
+  const res = stepList(library.albums, by, { openIndex, cursor: row.value, lastOpenIndex: lastOpen.value, switchOpen })
+  if (!res) return false
+  blurInside(root.value)
+  row.value = res.index
+  if (res.open) void open(res.item)
+  void nextTick(() => root.value?.querySelector<HTMLElement>('.lib-list .row.kc')?.scrollIntoView?.({ block: 'nearest' }))
+  return true
+}
+function clearRow(): boolean {
+  if (row.value < 0) return false
+  row.value = -1
+  return true
+}
 defineExpose({
-  focusSearch: () => searchEl.value?.focus(), toggleFilter: () => (menu.value = !menu.value), moveRow,
-  openRow: () => { const a = library.albums[row.value]; if (a) void open(a) },
-  pickRow: () => { const a = library.albums[row.value]; if (a) { bulk.selecting = true; bulk.toggle(a.id) } },
+  focusSearch: () => searchEl.value?.focus(), toggleFilter: () => (menu.value = !menu.value), step, clearRow,
+  rowAlbumId: () => library.albums[row.value]?.id ?? null,
+  openRow: () => { const a = library.albums[row.value]; if (!a) return false; void open(a); return true },
+  pickRow: () => { const a = library.albums[row.value]; if (!a) return false; bulk.selecting = true; bulk.toggle(a.id); return true },
 })
 const albumRows = computed(() => library.albums.map((a) => ({
   a,
@@ -138,7 +161,7 @@ onMounted(() => {
 .rs .top { position: relative; } .rs .top .srcbtn { max-width: 170px; }
 .rs .filter-pop { top: 66px; left: 14px; right: 14px; max-height: min(520px, calc(100dvh - 180px)); overflow-y: auto; scrollbar-width: thin; }
 .rs .top-h { border-top: 0; } .rs .pick-all { display: inline-flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; }
-.rs .row.kc:not(.cur) { outline: 2px solid var(--focus); outline-offset: -2px; } .rs.day .row.kc:not(.cur) { box-shadow: inset 0 0 0 4px var(--focus-edge); } .rs .name { max-width: 190px; }
+.rs .name { max-width: 190px; }
 .rs .state { flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px; border-top: 1px solid var(--ink); }
 .rs .list-phone { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
 .rs .lib-prow .two { gap: 3px; } .rs .lib-prow .q { display: flex; align-items: center; gap: 8px; margin-top: 4px; }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import LibBulk from '../components/LibBulk.vue'
@@ -15,7 +15,7 @@ import LibTracks from '../components/LibTracks.vue'
 import Modal from '../components/Modal.vue'
 import { keepNum, readNum, useFocusTrap, usePhone, vVars } from '../lib/async'
 import { keyWord, reversible, slotWords, undoSlot } from '../lib/history'
-import { keyGroups, libraryAction } from '../lib/libraryKeys'
+import { blurActiveInput, useKeys } from '../lib/keys'
 import { fieldView, isGuide, mainFields, offersFor } from '../lib/tags'
 import { useBulk } from '../stores/bulk'
 import { useEditor } from '../stores/editor'
@@ -45,7 +45,6 @@ watch(() => editor.gone, (gone) => { if (gone !== null) { editor.gone = null; if
 
 const askTitles: Record<string, string> = { split: 'Split this album?', merge: 'Merge these albums?', album_artist: 'Rename the album artist?', shared_cover: 'Change the shared cover?' }
 const askTitle = computed(() => { const w = editor.asks ?? []; return w.some((x) => x.kind === 'shared_folder') ? 'Delete these albums?' : w.some((x) => x.kind === 'delete') ? 'Delete this album?' : w.length === 1 ? (askTitles[w[0]!.kind] ?? 'Save anyway?') : 'Save anyway?' })
-const helpCols = [keyGroups.slice(0, 2), keyGroups.slice(2, 3), keyGroups.slice(3)]
 
 const stepTrack = (by: number) => { const ts = editor.readable, at = ts.findIndex((t) => t.id === editor.trackId); editor.trackId = ts[Math.max(0, Math.min(ts.length - 1, at === -1 ? (by > 0 ? 0 : ts.length - 1) : at + by))]?.id ?? null }
 function accept(n: number) {
@@ -53,31 +52,56 @@ function accept(n: number) {
   const s = offersFor(editor.suggestions, f.field, editor.trackId, !!f.perTrack && !editor.selected, fieldView(editor.scope, f.field, editor.stage), !!f.multi).shown[n]
   if (s) editor.take(s, !!f.multi)
 }
-function leave() {
-  editor.noteOn = null
-  if (help.sheet) help.sheet = null; else if (coverOpen.value) coverOpen.value = false
-  else if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'INPUT') document.activeElement.blur()
-  else if (bulk.panel) bulk.panel = false; else if (historyOpen.value) historyOpen.value = false
-  else if (albumHistory.value) void router.push({ query: {} }); else if (id.value) void router.push({ name: 'library' })
+function leave(): boolean {
+  if (editor.noteOn) { editor.noteOn = null; return true }
+  if (coverOpen.value) { coverOpen.value = false; return true }
+  if (blurActiveInput()) return true
+  if (bulk.panel) { bulk.panel = false; return true }
+  if (bulk.selecting) { bulk.toggleSelecting(); return true }
+  if (historyOpen.value) { historyOpen.value = false; return true }
+  if (albumHistory.value) { void router.push({ query: {} }); return true }
+  if (id.value) { void router.push({ name: 'library' }); return true }
+  return !!list.value?.clearRow()
 }
-const actions: Record<string, () => void> = {
-  search: () => list.value?.focusSearch(), filter: () => list.value?.toggleFilter(), history: () => (historyOpen.value = !historyOpen.value),
-  bulk: () => (bulk.panel = !bulk.panel && (bulk.count > 0 || !!bulk.run)), 'select-row': () => list.value?.pickRow(),
-  guide: () => (help.sheet = 'guide'), keys: () => (help.sheet = 'keys'), 'all-fields': () => editorPanel.value?.toggleAll(),
-  cover: () => (coverOpen.value = !!id.value), revert: () => editor.cursor && editor.drop(editor.cursor),
-  'add-value': () => { const c = editor.cursor; if (c && mainFields.find((m) => m.field === c)?.multi) editor.edit(c, [...fieldView(editor.scope, c, editor.stage).values, '']) },
-  note: () => (editor.noteOn = editor.noteOn ? null : editor.cursor), 'suggest-1': () => accept(0), 'suggest-2': () => accept(1), 'suggest-3': () => accept(2),
-  'track-prev': () => stepTrack(-1), 'track-next': () => stepTrack(1), 'track-all': () => (editor.trackId = null),
-  play: () => { const t = editor.selected ?? player.track ?? editor.readable[0]; if (t) player.toggle(t) },
-  back: () => tracksPanel.value?.skip(-10), forward: () => tracksPanel.value?.skip(10),
-  save: () => { if (editor.staged > 0 && !editor.saving) void editor.save() }, discard: () => editor.discard(),
-  fix: () => { const i = editor.album?.issues.find((x) => !isGuide(x.kind) && editor.fixable(x)); if (i) editor.applyFix(i) },
-  edit: () => (!id.value ? list.value?.openRow() : document.querySelector<HTMLElement>(`[data-target="${editor.cursor}"] input`)?.focus()),
-  leave, 'row-up': () => list.value?.moveRow(-1), 'row-down': () => list.value?.moveRow(1),
-}
-const onKey = (e: KeyboardEvent) => { if (!e.defaultPrevented && !phone.value && !editor.asks && !editor.deleting && !document.querySelector('[aria-modal="true"]')) { const a = libraryAction(e); if (a && (!(help.sheet || coverOpen.value) || a === 'leave')) { e.preventDefault(); actions[a]?.() } } }
-onMounted(() => document.addEventListener('keydown', onKey))
-onBeforeUnmount(() => { document.removeEventListener('keydown', onKey); help.sheet = null; help.note = null; editor.close() })
+const canSwitchAlbum = () => !!id.value && !bulk.selecting && !bulk.panel && !historyOpen.value
+useKeys([
+  { key: 'Escape', inInput: true, run: leave },
+  { key: 's', mod: true, inInput: true, run: () => { if (editor.staged > 0 && !editor.saving) void editor.save() } },
+  { key: 'd', mod: true, shift: true, inInput: true, run: () => editor.discard() },
+  { key: '/', run: () => list.value?.focusSearch() },
+  { key: 'f', run: () => list.value?.toggleFilter() },
+  { key: 'h', run: () => { historyOpen.value = !historyOpen.value } },
+  { key: 'b', run: () => { bulk.panel = !bulk.panel && (bulk.count > 0 || !!bulk.run) } },
+  { key: 'x', run: () => !!list.value?.pickRow() },
+  { key: 'a', run: () => editorPanel.value?.toggleAll() },
+  { key: 'c', run: () => { coverOpen.value = !!id.value } },
+  { key: 'r', run: () => { if (editor.cursor) editor.drop(editor.cursor) } },
+  { key: '+', run: () => { const c = editor.cursor; if (c && mainFields.find((m) => m.field === c)?.multi) editor.edit(c, [...fieldView(editor.scope, c, editor.stage).values, '']) } },
+  { key: 'n', run: () => { editor.noteOn = editor.noteOn ? null : editor.cursor } },
+  { key: '1', run: () => accept(0) },
+  { key: '2', run: () => accept(1) },
+  { key: '3', run: () => accept(2) },
+  { key: '[', run: () => stepTrack(-1) },
+  { key: ']', run: () => stepTrack(1) },
+  { key: '0', run: () => { editor.trackId = null } },
+  { key: ' ', run: () => { const t = editor.selected ?? player.track ?? editor.readable[0]; if (!t) return false; player.toggle(t); return true } },
+  { key: 'ArrowLeft', run: () => !!tracksPanel.value?.skip(-10) },
+  { key: 'ArrowRight', run: () => !!tracksPanel.value?.skip(10) },
+  { key: 'i', run: () => { const i = editor.album?.issues.find((x) => !isGuide(x.kind) && editor.fixable(x)); if (!i) return false; editor.applyFix(i); return true } },
+  { key: 'Enter', run: () => {
+    const rowId = list.value?.rowAlbumId()
+    if (!id.value || (rowId && rowId !== id.value)) return !!list.value?.openRow()
+    const input = document.querySelector<HTMLElement>(`[data-target="${editor.cursor}"] input`)
+    if (!input) return false
+    input.focus()
+    return true
+  } },
+  { key: 'ArrowUp', run: () => !!list.value?.step(-1, canSwitchAlbum()) },
+  { key: 'ArrowDown', run: () => !!list.value?.step(1, canSwitchAlbum()) },
+  { key: 'k', run: () => !!list.value?.step(-1, canSwitchAlbum()) },
+  { key: 'j', run: () => !!list.value?.step(1, canSwitchAlbum()) },
+], { enabled: () => !editor.asks && !editor.deleting })
+onBeforeUnmount(() => { help.note = null; editor.close() })
 
 const listW = ref(readNum('library.list', 372)), tracksW = ref(readNum('library.tracks', 322))
 const moveList = (d: number) => { listW.value = Math.min(720, Math.max(280, listW.value + d)); keepNum('library.list', listW.value) }
@@ -115,18 +139,9 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
     <Modal v-if="editor.asks" :title="askTitle" role="alertdialog" led="warn" :closable="false" max-width="480px" describedby="ask-d" @close="editor.cancelAsks()"><div id="ask-d" class="col g10 ask-body"><p v-for="w in editor.asks" :key="w.kind">{{ w.message }}</p></div><div class="ask-keys"><button type="button" class="key" @click="editor.cancelAsks()">Cancel</button><button type="button" class="key sun" @click="editor.confirmAsks()">{{ editor.askKey }}</button></div></Modal>
   </main>
   <LibCoverDialog v-if="coverOpen" @close="coverOpen = false" />
-  <Modal v-if="help.sheet" title="Help" title-id="dk-t" max-width="960px" @close="help.sheet = null">
-    <div class="help-seg"><div class="segk" role="radiogroup" aria-label="Help section"><button type="button" role="radio" :aria-checked="help.sheet === 'guide'" @click="help.sheet = 'guide'">Tagging guide</button><button type="button" role="radio" :aria-checked="help.sheet === 'keys'" @click="help.sheet = 'keys'">Keyboard</button></div></div>
-    <div class="help-body">
-      <LibGuide v-if="help.sheet === 'guide'" />
-      <div v-else class="help-keys"><div v-for="(col, n) in helpCols" :key="n" class="col"><template v-for="g in col" :key="g.name"><h3 class="px t3">{{ g.name }}</h3><div v-for="k in g.keys" :key="k.what" class="kc-row"><span>{{ k.what }}</span><span class="kc-keys"><kbd v-for="c in k.keys" :key="c" class="kc">{{ c }}</kbd></span></div></template></div></div>
-    </div>
-  </Modal>
 </template>
 
 <style scoped>
 .rs .inbox-cap { position: relative; gap: 6px; } .rs .inbox-cap .led { --c: var(--sun); width: 9px; height: 9px; }
 .rs .list { flex: 0 0 var(--list-w, 372px); } .rs .list.wide, .rs .editor { flex: 1 1 0; } .rs .tracks { flex: 0 0 var(--tracks-w, 322px); }
-.rs .help-seg { padding: 12px 18px 0; } .rs .help-body { max-height: calc(100dvh - 190px); overflow-y: auto; scrollbar-width: thin; }
-.rs .help-keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr)); gap: 8px 28px; padding: 6px 18px 20px; } .rs .help-keys h3 { padding: 10px 0 6px; font-size: 12px; }
 </style>

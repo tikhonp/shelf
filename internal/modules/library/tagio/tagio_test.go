@@ -440,7 +440,8 @@ func TestNavidromeRulesAndDisagreements(t *testing.T) {
 	}}, "x/y/z.flac")
 	if !slices.Equal(v2.Artists(), []string{"Earth, Wind & Fire", "Someone"}) || !slices.Equal(v2.Tags["genre"], []string{"Rock", "Pop"}) || v2.Tags["mood"] != nil ||
 		v2.AlbumID() != r.View(File{Format: FormatOf("a.flac")}, "x/y/other.flac").AlbumID() || r.ID() == DefaultRules().ID() ||
-		!DefaultRules().EmbeddedCovers() || !slices.Equal(DefaultRules().CoverNames(), []string{"cover.*", "folder.*", "front.*"}) {
+		!DefaultRules().EmbeddedCovers() || !slices.Equal(DefaultRules().CoverNames(), []string{"cover.*", "folder.*", "front.*"}) ||
+		!slices.Equal(DefaultRules().GenreSplit(), []string{";", "/", ","}) || !slices.Equal(r.GenreSplit(), []string{"|"}) {
 		t.Fatalf("custom rules failed: %+v", v2)
 	}
 

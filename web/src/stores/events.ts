@@ -22,7 +22,7 @@ export const useEvents = defineStore('events', () => {
     const lib = useLibrary(), ed = useEditor()
     return Promise.allSettled([
       dl, ed.saving || ed.deleting ? ed.recheck() : ed.reload(true), useBulk().check(),
-      lib.loadIndex(), lib.load(), lib.loadFilters(), useHistory().load(), useInbox().reload(),
+      lib.loadIndex(), lib.load(), lib.loadFilters(), lib.refreshGenres(), useHistory().load(), useInbox().reload(),
     ])
   }
 

@@ -5,6 +5,7 @@ import { fieldNote } from '../lib/notes'
 import { fieldView, isLong, mainFields, offersFor, wasText } from '../lib/tags'
 import { useEditor } from '../stores/editor'
 import { useHelp } from '../stores/help'
+import GenreInput from './GenreInput.vue'
 import Icon from './Icon.vue'
 import LibSugs from './LibSugs.vue'
 
@@ -15,6 +16,7 @@ const f = computed(() => mainFields.find((m) => m.field === props.field) ?? { fi
 const view = computed(() => fieldView(editor.scope, props.field, editor.stage))
 const rows = computed(() => (view.value.mixed ? [''] : view.value.values.length ? view.value.values : ['']))
 const multi = computed(() => 'multi' in f.value && !!f.value.multi)
+const isGenre = computed(() => props.field === 'genre')
 const readOnly = computed(() => view.value.readOnly)
 const offers = computed(() => offersFor(editor.suggestions, props.field, editor.trackId, false, view.value, multi.value))
 const notes = computed(() => (editor.suggestions?.notes ?? []).filter((n) => n.field === props.field && (!n.track || n.track === editor.trackId)))
@@ -23,11 +25,11 @@ const list = computed(() => (choices.value ? `pf-${props.field}-choices` : undef
 const scopeWords = computed(() => (editor.selected ? `TRACK ${String(editor.selected.track).padStart(2, '0')} ONLY` : `ALL ${editor.readable.length} TRACKS`))
 const was = computed(() => wasText(view.value.was))
 
-function type(i: number, e: Event) {
-  const v = (e.target as HTMLInputElement | HTMLTextAreaElement).value
+function setAt(i: number, v: string) {
   if (view.value.mixed || !multi.value) return editor.edit(props.field, v === '' ? [] : [v])
   const next = [...view.value.values]; next[i] = v; editor.edit(props.field, next)
 }
+const type = (i: number, e: Event) => setAt(i, (e.target as HTMLInputElement | HTMLTextAreaElement).value)
 const removeAt = (i: number) => editor.edit(props.field, view.value.values.filter((_, n) => n !== i))
 </script>
 
@@ -43,6 +45,16 @@ const removeAt = (i: number) => editor.edit(props.field, view.value.values.filte
       <div class="scope"><div class="lcd lib-scope"><span class="lcd-l ell">{{ scopeWords }}</span></div></div>
       <div class="col g8 pad">
         <label v-if="isLong(view.values)" class="lbl-f">{{ f.label }}<textarea class="lib-ta" :value="view.values[0] ?? ''" :readonly="readOnly" @input="type(0, $event)"></textarea></label>
+        <template v-else-if="isGenre">
+          <div v-for="(v, i) in rows" :key="i" class="col g4">
+            <label class="lbl-f" :for="`pf-genre-${i}`">{{ rows.length > 1 ? `${f.label} ${i + 1}` : f.label }}</label>
+            <GenreInput :id="`pf-genre-${i}`" :model-value="v" input-class="input" :placeholder="view.mixed ? 'Mixed' : 'Empty'" :readonly="readOnly" :exclude="rows.filter((_, n) => n !== i)" @update:model-value="setAt(i, $event)">
+              <template v-if="multi && !readOnly && rows.length > 1" #after>
+                <button type="button" class="key sm icon" :aria-label="`Remove ${f.label} value ${i + 1}`" @click="removeAt(i)"><Icon name="close" /></button>
+              </template>
+            </GenreInput>
+          </div>
+        </template>
         <div v-for="(v, i) in rows" v-else :key="i" class="line g8">
           <label class="lbl-f grow">{{ rows.length > 1 ? `${f.label} ${i + 1}` : f.label }}<input class="input" :value="v" :placeholder="view.mixed ? 'Mixed' : 'Empty'" :list="list" :readonly="readOnly" @input="type(i, $event)" /></label>
           <button v-if="multi && !readOnly && rows.length > 1" type="button" class="key sm icon rm" :aria-label="`Remove ${f.label} value ${i + 1}`" @click="removeAt(i)"><Icon name="close" /></button>

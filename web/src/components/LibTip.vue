@@ -19,7 +19,7 @@ const enter = (e: PointerEvent) => { if (active.value && e.pointerType === 'mous
 const leave = () => { clearTimeout(timer); hover.value = false }
 const focusIn = () => { if (active.value) { place(); focused.value = true } }
 const focusOut = () => { focused.value = false }
-const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && (focused.value || hover.value)) { clearTimeout(timer); focused.value = false; hover.value = false } }
+const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && (focused.value || hover.value)) { e.preventDefault(); e.stopPropagation(); clearTimeout(timer); focused.value = false; hover.value = false } }
 
 watch(() => props.open, (on) => { if (on && active.value) place() })
 watch(shown, (isShown) => {

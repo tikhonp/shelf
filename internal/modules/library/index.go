@@ -119,11 +119,18 @@ type index struct {
 		Warn(string, ...any)
 	}
 
-	mu    sync.Mutex
-	state Status
-	cur   *tagio.Rules
-	files map[string]*file
-	saved [32]byte
+	mu          sync.Mutex
+	state       Status
+	genresReady bool
+	cur         *tagio.Rules
+	files       map[string]*file
+	saved       [32]byte
+}
+
+func (ix *index) genresAreReady() bool {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return ix.genresReady
 }
 
 func (ix *index) current() *tagio.Rules {
@@ -167,8 +174,15 @@ func (ix *index) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	genresReady := len(files) > 0
+	for _, f := range files {
+		if f.Version < genresFactsVersion {
+			genresReady = false
+		}
+	}
 	ix.set(func(s *Status) {
 		s.Ready = len(files) > 0
+		ix.genresReady = genresReady
 		s.Albums, s.NavidromeAlbums, s.Tracks = albums.Albums, nd, 0
 		for _, f := range files {
 			if f.Error == "" {
@@ -232,7 +246,7 @@ func (ix *index) walk(ctx context.Context) error {
 		if err != nil && ctx.Err() == nil {
 			s.Error = err.Error()
 		} else if err == nil {
-			s.Ready, s.LastIndex = true, &now
+			s.Ready, ix.genresReady, s.LastIndex = true, true, &now
 		}
 	})
 	return err
@@ -363,7 +377,7 @@ func albumsSum(albums []*album) [32]byte {
 			ids[i] = f.ID
 		}
 		_ = enc.Encode([]any{a.Folder, a.AlbumID, a.Title, a.Artist, a.Year, a.Quality, a.LengthMS, a.Size,
-			a.Added, a.HasMBID, a.Issues, ids, a.Source, a.Types, a.CoverV})
+			a.Added, a.HasMBID, a.Issues, ids, a.Source, a.Types, a.Genres, a.CoverV})
 	}
 	var out [32]byte
 	h.Sum(out[:0])

@@ -169,7 +169,7 @@ const rows = computed(() => props.ops.map((op) => rowView(op.id).value))
                 <span class="lbl-f grow ib-wrap" :title="list.ids.map((id) => trackLabel(d, id)).join(', ')">{{ blockLabel(list.ids) }}</span>
                 <button v-if="r.pending && list.ids.length === 1 && r.tracks.length > 1" type="button" class="link sm" @click="leaveOut(r.op.id, list.ids[0]!, i)">Leave out</button>
               </div>
-              <InboxValues v-if="r.pending && !r.conflict" :values="list.values" :label="r.spread ? `${r.label}, ${blockLabel(list.ids)}` : r.label" :long="isLong(r.op)" @update="(v) => inbox.setValues(r.op.id, list.ids, v)" />
+              <InboxValues v-if="r.pending && !r.conflict" :values="list.values" :label="r.spread ? `${r.label}, ${blockLabel(list.ids)}` : r.label" :long="isLong(r.op)" :genre="r.tag.field === 'genre' || r.tag.tag_key?.toUpperCase() === 'GENRE'" @update="(v) => inbox.setValues(r.op.id, list.ids, v)" />
               <p v-else class="ib-value">{{ shown(list.values) }}</p>
               <span v-if="was(r.op.id, list.ids)" class="lf-was ib-wrap" :title="was(r.op.id, list.ids)">{{ was(r.op.id, list.ids) }}</span>
             </div>

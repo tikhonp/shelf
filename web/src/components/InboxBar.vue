@@ -48,15 +48,41 @@ const summary = computed(() => {
 })
 
 const snapshotDecline = (): DeclineSnapshot | null => (!d.value || !inbox.declineTargets.length ? null : { revision: d.value.head, ops: [...inbox.declineTargets], names: inbox.declineTargets.map((id) => opName(d.value!.current.ops, id)) })
-const openDecline = () => { const s = snapshotDecline(); if (s) { inbox.declineSnap = s; inbox.declining = true; void nextTick(() => declineInput.value?.focus()) } }
+const openDecline = () => {
+  if (inbox.busy || checking.value || inbox.dirty) return false
+  const s = snapshotDecline()
+  if (!s) return false
+  inbox.declineSnap = s; inbox.declining = true; void nextTick(() => declineInput.value?.focus())
+  return true
+}
 const refreshDecline = () => (inbox.declineSnap = snapshotDecline())
-const cancelDecline = (restore = false) => { inbox.declineReason = ''; inbox.declining = false; inbox.declineSnap = null; if (restore) void nextTick(() => declineTrigger.value?.focus()) }
+const cancelDecline = (restore = false) => {
+  const was = inbox.declining
+  inbox.declineReason = ''; inbox.declining = false; inbox.declineSnap = null
+  if (restore) void nextTick(() => declineTrigger.value?.focus())
+  return was
+}
 watch(() => d.value?.id, (next, prev) => { if (prev !== undefined && next !== prev) cancelDecline() })
 async function declineRest() {
   const snap = inbox.declineSnap; if (!snap || declineChanged.value || inbox.busy || checking.value) return
   if (await inbox.declineRest(inbox.declineReason, { revision: snap.revision, ops: snap.ops })) cancelDecline()
 }
-const accept = async () => { if (await inbox.accept()) emit('files', inbox.lastAccepted?.acceptance.id) }
+const accept = async () => {
+  if (!inbox.canAccept) return false
+  if (await inbox.accept()) emit('files', inbox.lastAccepted?.acceptance.id)
+  return true
+}
+const saveValues = () => {
+  if (!inbox.dirty || inbox.busy || behind.value || hasConflicts.value) return false
+  void inbox.saveValues()
+  return true
+}
+const discardValues = () => {
+  if (!inbox.dirty || inbox.busy) return false
+  inbox.discard()
+  return true
+}
+defineExpose({ accept, openDecline, cancelDecline, saveValues, discardValues })
 const droppedReason = (r: string) => (r === 'withdrawn' ? 'the proposal was withdrawn' : `the field was ${r}`)
 </script>
 

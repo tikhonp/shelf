@@ -241,21 +241,22 @@ test('on the phone the dock keeps four tabs and the Library title bar opens the 
   w.unmount()
 })
 
-test('on the desktop the Inbox fits the window like the Library, and Memory scrolls as one page', async () => {
+test('on the desktop the shell fits the window across Inbox and Memory so scrolling stays inside each panel', async () => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
   stubApi({
     '/api/downloads': list([]), '/api/sources': [source('qobuz', 'Qobuz')], '/api/library/scan': { enabled: false }, '/api/telegram': { enabled: false },
-    '/api/inbox/proposals': { proposals: [], next: null }, '/api/inbox/memory': { body: '', updated_at: null },
+    '/api/inbox/proposals': { proposals: [], next: null }, '/api/inbox/memory': { memory: [], next: null },
     '/api/inbox': { pending: 0, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false }, '/api/agents': { connections: [] },
   })
   const pinia = createPinia(); setActivePinia(pinia)
   const router = createAppRouter(createMemoryHistory()); await router.push('/inbox')
   const w = mount(App, { global: { plugins: [pinia, router] } })
   await flushPromises()
-  expect(w.find('.rs').classes()).toContain('shell-fit')
+  expect(w.find('.rs').classes()).toContain('shell-desk')
   await router.push('/inbox/memory')
   await flushPromises()
-  expect(w.find('.rs').classes()).not.toContain('shell-fit')
+  expect(w.find('.rs').classes()).toContain('shell-desk')
+  expect(w.find('.mem-win .vscroll').exists()).toBe(true)
   w.unmount()
 })
 
@@ -1741,5 +1742,167 @@ test('overlapping Memory corrections keep per-document drafts and saving A does 
   expect(cards()[0]!.text()).toContain('Updated A')
   expect(cards()[1]!.find('form').exists()).toBe(true)
   expect((cards()[1]!.find('textarea').element as HTMLTextAreaElement).value).toBe('Unsaved B')
+  w.unmount()
+})
+
+test('Inbox keyboard shortcuts navigate, open, switch, accept, decline, switch tabs, search, and close on Escape', async () => {
+  const noWarnPreview = { ...sameOnSix(), warnings: [] }
+  const d4 = detail()
+  d4.current.preview = noWarnPreview
+  const d5: ProposalDetail = {
+    ...detail(), id: 5, url: '/inbox/5', album: { id: 8, current_id: 8, title: 'Trans-Europe Express', artist: 'Kraftwerk', folder: 'qobuz/TEE' },
+    current: { ...detail().current, title: 'Genres', preview: noWarnPreview },
+  }
+  const acceptedCalls: string[] = []
+  const calls = stubApi({
+    '/api/inbox/proposals/4/preview': { preview: noWarnPreview, refusal: null, missing: [] },
+    '/api/inbox/proposals/5/preview': { preview: noWarnPreview, refusal: null, missing: [] },
+    '/api/inbox/proposals/4/accept': () => { acceptedCalls.push('4'); return { acceptance: { id: 9, proposal_id: 4, revision: 1, author: 'alice', change_id: 12, ops: ['originaldate', 'releasedate', 'albumartists'], created_at: '2026-11-09T10:00:00Z', outcome: { state: 'queued', tracks: 6 } } } },
+    '/api/inbox/proposals/4/comments': {},
+    '/api/inbox/proposals/4': d4,
+    '/api/inbox/proposals/5': d5,
+    '/api/inbox/proposals': { proposals: [summary({ id: 4 }), summary({ id: 5, album: { id: 8, current_id: 8, title: 'Trans-Europe Express', artist: 'Kraftwerk', folder: 'b' } })], next: null },
+    '/api/inbox/connections': [],
+    '/api/inbox': { pending: 2, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false },
+  })
+  const rs = document.createElement('div')
+  rs.className = 'rs'
+  document.body.appendChild(rs)
+  const router = createAppRouter(createMemoryHistory())
+  await router.push('/inbox')
+  const w = mountInboxPage(router, { attachTo: rs })
+  await flushPromises()
+
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+    await flushPromises()
+  }
+
+  // ArrowDown highlights first row, Escape clears cursor, ArrowDown + Enter opens proposal 4.
+  await press('ArrowDown')
+  expect(w.findAll('.ib-row')[0]!.classes()).toContain('kc')
+  await press('Escape')
+  expect(w.findAll('.ib-row')[0]!.classes()).not.toContain('kc')
+  await press('ArrowDown')
+  await press('Enter')
+  expect(router.currentRoute.value.path).toBe('/inbox/4')
+
+  // ArrowDown while open switches directly to proposal 5, ArrowUp switches back to 4.
+  await press('ArrowDown')
+  expect(router.currentRoute.value.path).toBe('/inbox/5')
+  await press('ArrowUp')
+  expect(router.currentRoute.value.path).toBe('/inbox/4')
+
+  // 1-4 switch tabs; R opens Talkback and focuses reply; Ctrl+Enter sends comment.
+  await press('2')
+  expect(w.get('#tab-brief').attributes('aria-selected')).toBe('true')
+  await press('3')
+  expect(w.get('#tab-files').attributes('aria-selected')).toBe('true')
+  await press('r')
+  expect(w.get('#tab-talkback').attributes('aria-selected')).toBe('true')
+  const reply = w.get('textarea.ib-text')
+  expect(document.activeElement).toBe(reply.element)
+  await reply.setValue('Looks right')
+  const compEnter = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true, isComposing: true })
+  reply.element.dispatchEvent(compEnter)
+  await flushPromises()
+  expect(compEnter.defaultPrevented).toBe(false)
+  expect(calls.some((c) => c.url.endsWith('/proposals/4/comments'))).toBe(false)
+  expect((reply.element as HTMLTextAreaElement).value).toBe('Looks right')
+
+  await reply.trigger('keydown', { key: 'Enter', ctrlKey: true })
+  await flushPromises()
+  expect(calls.some((c) => c.url.endsWith('/proposals/4/comments'))).toBe(true)
+
+  // Escape blurs the focused textarea first, keeping proposal 4 open.
+  await press('Escape')
+  expect(document.activeElement).not.toBe(reply.element)
+  expect(router.currentRoute.value.path).toBe('/inbox/4')
+
+  // S toggles all fields off/on; D opens Decline and Escape cancels Decline without closing proposal.
+  await press('1')
+  await press('s')
+  expect(useInbox().shown).toHaveLength(0)
+  await press('d')
+  expect(useInbox().declining).toBe(true)
+  await press('Escape')
+  expect(useInbox().declining).toBe(false)
+  expect(router.currentRoute.value.path).toBe('/inbox/4')
+
+  // Re-enable all fields and accept with 'a'.
+  await press('s')
+  expect(useInbox().canAccept).toBe(true)
+  await press('a')
+  expect(acceptedCalls).toEqual(['4'])
+
+  // '/' focuses the Inbox search field, submitting updates ?q= and queries the backend.
+  await press('/')
+  const searchIn = w.get('input[type="search"]')
+  expect(document.activeElement).toBe(searchIn.element)
+  await searchIn.setValue('Kraftwerk')
+  await searchIn.trigger('keydown', { key: 'Enter' })
+  await flushPromises()
+  expect(router.currentRoute.value.query.q).toBe('Kraftwerk')
+  expect(calls.some((c) => c.url.includes('/api/inbox/proposals?') && c.url.includes('q=Kraftwerk'))).toBe(true)
+
+  // Escape blurs search first, then second Escape closes the open proposal while keeping ?q=.
+  await press('Escape')
+  expect(document.activeElement).not.toBe(searchIn.element)
+  expect(router.currentRoute.value.path).toBe('/inbox/4')
+  await press('Escape')
+  expect(router.currentRoute.value.path).toBe('/inbox')
+  expect(router.currentRoute.value.query.q).toBe('Kraftwerk')
+
+  // Debounced search keeps a trailing space across URL sync instead of dropping it.
+  vi.useFakeTimers()
+  try {
+    await searchIn.setValue('jazz ')
+    vi.advanceTimersByTime(260)
+    await flushPromises()
+    expect((searchIn.element as HTMLInputElement).value).toBe('jazz ')
+    expect(router.currentRoute.value.query.q).toBe('jazz')
+  } finally {
+    vi.useRealTimers()
+  }
+
+  // Leaving focus on proposal 4's link, closing with Escape, stepping down, and pressing Enter opens proposal 5.
+  await router.push('/inbox/4')
+  await flushPromises()
+  const firstLink = w.get('a[data-proposal-id="4"]')
+  ;(firstLink.element as HTMLElement).focus()
+  await press('Escape')
+  expect(router.currentRoute.value.path).toBe('/inbox')
+  await press('ArrowDown')
+  expect(document.activeElement).not.toBe(firstLink.element)
+  await press('Enter')
+  expect(router.currentRoute.value.path).toBe('/inbox/5')
+
+  // E folds groups and M navigates to Memory.
+  await press('e')
+  expect(w.get('.ib-fold').attributes('aria-expanded')).toBe('false')
+  await press('m')
+  expect(router.currentRoute.value.path).toBe('/inbox/memory')
+
+  w.unmount()
+  rs.remove()
+})
+
+test('Inbox genre op edits use library genre autocomplete and mark typos with one-click fix', async () => {
+  const d = detail()
+  d.current.ops = [{ id: 'genre', type: 'tag', field: 'genre', tracks: [1, 2, 3, 4, 5, 6].map((t) => ({ track_id: t, values: ['jazz rock'] })) }]
+  d.ops = [{ id: 'genre', type: 'tag', decision: 'pending' }]
+  d.summary = { pending: 1, accepted: 0, declined: 0, superseded: 0 }
+  const w = await openDetail({
+    '/api/inbox/proposals/4': d,
+    '/api/library/genres': { ready: true, genres: [{ name: 'Jazz-Rock', albums: 14 }, { name: 'Rock', albums: 40 }] },
+  })
+  await w.get('[data-op="genre"] .ib-label').trigger('click')
+  await flushPromises()
+
+  expect(w.get('[data-op="genre"] .genre-hint').text()).toContain('Possible typo? Library has Jazz-Rock (14 albums)')
+  await w.get('[data-op="genre"] .genre-hint button.link').trigger('click')
+  await flushPromises()
+  expect((w.get('[data-op="genre"] input').element as HTMLInputElement).value).toBe('Jazz-Rock')
+  expect(w.find('[data-op="genre"] .genre-hint').exists()).toBe(false)
   w.unmount()
 })

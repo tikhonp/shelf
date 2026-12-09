@@ -25,6 +25,7 @@ func (m *Module) routes(api *echo.Group) {
 	api.POST("/library/index", m.postIndex)
 	api.GET("/library/musicbrainz", m.getMusicBrainz)
 	api.GET("/library/filters", m.filters)
+	api.GET("/library/genres", m.genres)
 	api.GET("/library/keys", m.keys)
 	api.GET("/library/albums", m.list)
 	api.GET("/library/albums/:id", m.get)
@@ -246,6 +247,37 @@ func (m *Module) filters(c *echo.Context) error {
 			return -1
 		}
 		return strings.Compare(a.Name, b.Name)
+	})
+	return c.JSON(http.StatusOK, out)
+}
+
+type genresJSON struct {
+	Genres     []countJSON `json:"genres"`
+	Separators []string    `json:"separators"`
+	Ready      bool        `json:"ready"`
+}
+
+func (m *Module) genres(c *echo.Context) error {
+	n, err := m.store.counts(c.Request().Context())
+	if err != nil {
+		return err
+	}
+	seps := m.currentRules().GenreSplit()
+	if seps == nil {
+		seps = []string{}
+	}
+	out := genresJSON{Genres: make([]countJSON, 0, len(n.Genres)), Separators: seps, Ready: m.ix.genresAreReady()}
+	for name, albums := range n.Genres {
+		if name != "" {
+			out.Genres = append(out.Genres, countJSON{Name: name, Albums: albums})
+		}
+	}
+	slices.SortFunc(out.Genres, func(a, b countJSON) int {
+		return cmp.Or(
+			cmp.Compare(b.Albums, a.Albums),
+			strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)),
+			strings.Compare(a.Name, b.Name),
+		)
 	})
 	return c.JSON(http.StatusOK, out)
 }

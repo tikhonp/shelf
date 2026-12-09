@@ -27,5 +27,5 @@ const id = useId()
 </template>
 
 <style scoped>
-.rs .page > .detect-err { flex: 1; max-width: 640px; }
+.rs .page > .detect-err { flex: 1; align-self: flex-start; max-width: 640px; }
 </style>

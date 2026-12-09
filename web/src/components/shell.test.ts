@@ -579,3 +579,101 @@ test('DownloadPanel and HistoryList show Incomplete clearly for upcoming albums 
   expect(text).toContain('Unavailable')
   expect(text).not.toContain('Done with errors')
 })
+
+test('Help button and ? key work across desktop pages and Downloads/Search navigate lists with arrows and Escape', async () => {
+  stubApi({
+    ...routes(libraryOnlyRoutes),
+    '/api/downloads?status=queued,running': list([]),
+    '/api/downloads?status=done,': list([download(10, { status: 'done', title: 'First' }), download(11, { status: 'done', title: 'Second' })]),
+    '/api/downloads?status=failed': list([]),
+    '/api/downloads/10': { ...download(10, { status: 'done', title: 'First' }), tracks: [], children: [], provenance_path: '' },
+    '/api/downloads/11': { ...download(11, { status: 'done', title: 'Second' }), tracks: [], children: [], provenance_path: '' },
+    '/api/search': {
+      items: [
+        { ref: { source: 'qobuz', kind: 'album', id: 'a1' }, title: 'Blue', artist: 'Joni', quality: {} },
+        { ref: { source: 'qobuz', kind: 'album', id: 'a2' }, title: 'Hejira', artist: 'Joni', quality: {} },
+      ],
+      total: 2,
+      limit: 20,
+      offset: 0,
+    },
+    '/api/items/qobuz/album/a1': { ref: { source: 'qobuz', kind: 'album', id: 'a1' }, title: 'Blue', artist: 'Joni', quality: {}, tracks: [] },
+    '/api/items/qobuz/album/a2': { ref: { source: 'qobuz', kind: 'album', id: 'a2' }, title: 'Hejira', artist: 'Joni', quality: {}, tracks: [] },
+    '/api/inbox': { pending: 0, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false },
+    '/api/inbox/memory': { entries: [], learning: { version: 0, events_cursor: 0, history_cursor: 0, updated_at: null } },
+    '/api/inbox/proposals': { proposals: [], next: null },
+    '/api/inbox/connections': [],
+  })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const router = createAppRouter(createMemoryHistory())
+  await router.push('/downloads')
+  const wrapper = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
+  await flushPromises()
+  expect(wrapper.find('button[aria-label="Help"]').exists()).toBe(true)
+
+  const press = async (key: string) => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    await flushPromises()
+  }
+
+  // Pressing ? opens the Help sheet on Keyboard with Downloads shortcuts, and Escape closes it.
+  await press('?')
+  expect(wrapper.find('[aria-labelledby="dk-t"]').text()).toContain('Move cursor or switch download')
+  await press('Escape')
+  expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+
+  // ArrowDown + Enter opens first download (newest ID first); ArrowDown switches to second; Escape closes detail.
+  await press('ArrowDown')
+  await press('Enter')
+  expect(router.currentRoute.value.path).toBe('/downloads/11')
+
+  await press('ArrowDown')
+  expect(router.currentRoute.value.path).toBe('/downloads/10')
+
+  await press('Escape')
+  expect(router.currentRoute.value.path).toBe('/downloads')
+
+  // Search page uses the same unified arrow/Enter/Escape/slash navigation, including after clicking a row.
+  await router.push('/search?q=joni')
+  await flushPromises()
+  const firstBtn = wrapper.get('.res-wrap .ttl-btn')
+  ;(firstBtn.element as HTMLElement).focus()
+  await firstBtn.trigger('click')
+  await flushPromises()
+  expect(router.currentRoute.value.query.open).toBe('qobuz:album:a1')
+  await press('Escape')
+  expect(router.currentRoute.value.query.open).toBeUndefined()
+  await press('ArrowDown')
+  expect(document.activeElement).not.toBe(firstBtn.element)
+  await press('Enter')
+  expect(router.currentRoute.value.query.open).toBe('qobuz:album:a2')
+  await press('k')
+  expect(router.currentRoute.value.query.open).toBe('qobuz:album:a1')
+  await press('Escape')
+  expect(router.currentRoute.value.query.open).toBeUndefined()
+
+  // G opens the Tagging guide from non-Library pages; R on Status checks status again.
+  await router.push('/status')
+  await flushPromises()
+  await press('g')
+  expect(wrapper.find('[aria-labelledby="dk-t"]').text()).toContain('Tagging guide')
+  await press('Escape')
+  expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+  await press('r')
+  expect(wrapper.text()).toContain('Status')
+
+  // Memory shortcuts switch layers, open and close New rule, and return to Inbox on Escape.
+  await router.push('/inbox/memory')
+  await flushPromises()
+  await press('2')
+  expect(wrapper.get('button[role="radio"][aria-checked="true"]').text()).toContain('Preferences')
+  await press('n')
+  expect(wrapper.find('form[aria-label="New rule"]').exists()).toBe(true)
+  await press('Escape')
+  expect(wrapper.find('form[aria-label="New rule"]').exists()).toBe(false)
+  await press('Escape')
+  await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/inbox'))
+  await flushPromises()
+  wrapper.unmount()
+})

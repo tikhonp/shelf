@@ -1239,3 +1239,83 @@ test('switching tracks closes an open lyrics dialog so track A text cannot be ap
   expect(useEditor().staged).toBe(0)
   w.unmount()
 })
+
+test('up and down arrows switch open albums, Escape closes layers, and genre input suggests and marks typos', async () => {
+  const { w, router } = await at('/library/7', {
+    '/api/library/albums': { albums: [row({ id: 7, title: 'Blue' }), row({ id: 8, title: 'Hejira' })], total: 2, limit: 100, offset: 0 },
+    '/api/library/albums/8': detail({ id: 8, title: 'Hejira' }),
+    '/api/library/albums/8/suggestions': suggestions,
+    '/api/library/genres': { ready: true, genres: [{ name: 'Jazz-Rock', albums: 14 }, { name: 'Folk', albums: 20 }] },
+  })
+
+  // ArrowDown / j switches directly to the next album when an album is open.
+  await key('ArrowDown')
+  expect(router.currentRoute.value.path).toBe('/library/8')
+  await key('k')
+  expect(router.currentRoute.value.path).toBe('/library/7')
+
+  // Typing a typo in Genre shows dropdown and marks possible typo below; clicking fixes and stages it.
+  const genreInput = w.get('#lf-genre')
+  await genreInput.trigger('focus')
+  await genreInput.setValue('jazz rock')
+  await flushPromises()
+  expect(w.get('[data-target="genre"] .genre-hint').text()).toContain('Jazz-Rock')
+  await w.get('[data-target="genre"] .genre-hint button.link').trigger('click')
+  await flushPromises()
+  expect((w.get('#lf-genre').element as HTMLInputElement).value).toBe('Jazz-Rock')
+  expect(w.find('[data-target="genre"] .genre-hint').exists()).toBe(false)
+
+  // Escape blurs input first, then closes the album on the next Escape.
+  ;(genreInput.element as HTMLElement).focus()
+  await key('Escape')
+  expect(document.activeElement).not.toBe(genreInput.element)
+  expect(router.currentRoute.value.path).toBe('/library/7')
+  await key('Escape')
+  expect(router.currentRoute.value.path).toBe('/library')
+
+  // Clicking row 0, pressing Escape, stepping with ArrowDown, and pressing Enter opens row 1 (not row 0).
+  const openBtns = w.findAll('.lib-list .row:not(.thead) .lib-open')
+  ;(openBtns[0]!.element as HTMLElement).focus()
+  await openBtns[0]!.trigger('click')
+  await flushPromises()
+  expect(router.currentRoute.value.path).toBe('/library/7')
+  await key('Escape')
+  expect(router.currentRoute.value.path).toBe('/library')
+
+  const scrolled: Element[] = []
+  const origScroll = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this) }
+  try {
+    await key('ArrowDown')
+    await flushPromises()
+    expect(document.activeElement).not.toBe(openBtns[0]!.element)
+    expect(scrolled.at(-1)?.classList.contains('kc')).toBe(true)
+    expect(scrolled.at(-1)?.textContent).toContain('Hejira')
+    await key('Enter')
+    expect(router.currentRoute.value.path).toBe('/library/8')
+  } finally {
+    HTMLElement.prototype.scrollIntoView = origScroll
+  }
+
+  // Pressing x selects the current row and opens Bulk run; Escape closes Bulk run, then exits Select and clears picks.
+  await key('Escape')
+  await key('x')
+  const { useBulk } = await import('../stores/bulk')
+  expect(useBulk().selecting).toBe(true)
+  expect(useBulk().panel).toBe(true)
+  expect(useBulk().count).toBe(1)
+  await key('Escape')
+  expect(useBulk().panel).toBe(false)
+  expect(useBulk().selecting).toBe(true)
+  await key('Escape')
+  expect(useBulk().selecting).toBe(false)
+  expect(useBulk().count).toBe(0)
+
+  // Desktop All fields uses GenreInput for genre keys.
+  await router.push('/library/7')
+  await flushPromises()
+  await key('a')
+  await flushPromises()
+  expect(w.find('[data-target="genre"] input[role="combobox"]').exists()).toBe(true)
+  w.unmount()
+})

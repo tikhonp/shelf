@@ -92,8 +92,7 @@ export const useMinute = sharedClock(30_000)
 const applyVars = (el: HTMLElement, b: { value: Record<string, string> }) => { for (const [k, v] of Object.entries(b.value)) el.style.setProperty(k, v) }
 export const vVars: Directive<HTMLElement, Record<string, string>> = { mounted: applyVars, updated: applyVars }
 
-export const isTyping = (e: KeyboardEvent) => { const el = e.target as HTMLElement | null; return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable) }
-export const moved = (key: string, cursor: number, rows: number) => !rows ? null : key === 'ArrowDown' ? Math.min(rows - 1, cursor + 1) : key === 'ArrowUp' ? Math.max(0, cursor - 1) : null
+export const isTyping = (e: KeyboardEvent) => { const el = e.target as HTMLElement | null; return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable) }
 
 export async function copyText(text: string, fallback?: HTMLElement | null): Promise<boolean> {
   try { await navigator.clipboard.writeText(text); return true }

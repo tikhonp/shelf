@@ -30,7 +30,7 @@ if (props.part !== 'tracks') {
   onBeforeUnmount(() => player.stop())
 }
 
-const skip = (by: number) => { if (audio.value) audio.value.currentTime = Math.max(0, audio.value.currentTime + by) }
+const skip = (by: number) => { if (!audio.value) return false; audio.value.currentTime = Math.max(0, audio.value.currentTime + by); return true }
 const seek = (e: Event) => { if (audio.value) audio.value.currentTime = Number((e.target as HTMLInputElement).value) }
 async function failed() {
   try { await useAuth().check(); if (useAuth().locked) return } catch { return }

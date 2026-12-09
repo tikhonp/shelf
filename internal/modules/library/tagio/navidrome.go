@@ -57,6 +57,7 @@ type Rules struct {
 	joiner     string
 	albumPID   string
 	coverNames []string
+	genreSplit []string
 	embedded   bool
 	id         string
 }
@@ -112,6 +113,13 @@ func NewRules(c NavidromeConfig) *Rules {
 		ru := &rule{aliases: tc.Aliases, typ: tc.Type, maxLen: cmp.Or(tc.MaxLength, defaultMaxLength)}
 		if tc.Type == "" || tc.Type == "string" {
 			ru.splitRx = splitRx(tc.Split)
+			if name == "genre" {
+				for _, s := range tc.Split {
+					if s != "" {
+						r.genreSplit = append(r.genreSplit, s)
+					}
+				}
+			}
 		}
 		r.fields[name] = ru
 	}
@@ -133,6 +141,7 @@ func NewRules(c NavidromeConfig) *Rules {
 func (r *Rules) ID() string           { return r.id }
 func (r *Rules) AlbumPID() string     { return r.albumPID }
 func (r *Rules) CoverNames() []string { return slices.Clone(r.coverNames) }
+func (r *Rules) GenreSplit() []string { return slices.Clone(r.genreSplit) }
 func (r *Rules) EmbeddedCovers() bool { return r.embedded }
 
 func splitRx(seps []string) *regexp.Regexp {

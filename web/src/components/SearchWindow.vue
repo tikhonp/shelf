@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import type { Item, SearchType, Source } from '../api/types'
 import { downloadable, itemKey, rowLine, sourceLamp, sourceState, stateText, useNow, usePhone } from '../lib/async'
 import { duration } from '../lib/format'
+import { blurInside } from '../lib/keys'
 import { tapes } from '../lib/quality'
 import { useDownloads } from '../stores/downloads'
 import { typeWords, useSearch, type SourceResults } from '../stores/search'
@@ -30,7 +31,7 @@ const clear = () => { clearTimeout(typing); search.clear(); emit('go', ''); void
 const paste = async () => { try { search.query = (await navigator.clipboard.readText()).trim(); enter() } catch { field.value?.focus() } }
 watch(() => [search.ran, search.type], () => clearTimeout(typing))
 onBeforeUnmount(() => clearTimeout(typing))
-defineExpose({ focus: () => field.value?.focus() })
+defineExpose({ focus: () => field.value?.focus(), blurRows: () => blurInside(resRoot.value) })
 
 const isOff = (s: Source) => search.off.includes(s.id)
 const srcWords = computed(() => !search.on.length ? 'No sources' : search.on.length === sources.enabled.length ? 'All sources' : search.on.length === 1 ? `${search.on[0]!.name} only` : `${search.on.length} sources`)
@@ -132,7 +133,7 @@ watch(() => props.cursor, () => void nextTick(() => resRoot.value?.querySelector
                 <span role="gridcell" class="w"><a v-if="it.url" class="key sm icon flat" :href="it.url" target="_blank" rel="noreferrer" :aria-label="`Open on ${sourceName}`"><Icon name="open" size="s" /></a></span>
               </div>
             </div>
-            <div class="line g12 between pad wrap"><span v-if="phone" class="t3 sm num">{{ shown }}</span><span v-else class="t3 sm">↑ ↓ move · Enter opens · Esc closes · / searches</span><ScrollMore v-if="search.hasMore" class="grow" :load="search.loadMore" :count="search.items.length" :busy="search.loading" /></div>
+            <div class="line g12 between pad wrap"><span v-if="phone" class="t3 sm num">{{ shown }}</span><span v-else class="t3 sm">↑ ↓ move · Enter opens · Esc closes · / searches · ? keys</span><ScrollMore v-if="search.hasMore" class="grow" :load="search.loadMore" :count="search.items.length" :busy="search.loading" /></div>
           </template>
           <div v-else-if="limited" class="col g12 pad">
             <div class="vu" role="img" :aria-label="`Wait: ${rateLeft} seconds left`"><div class="vu-face"><svg viewBox="0 0 200 120" aria-hidden="true"><path class="arc" d="M29.29 65.74 A110 110 0 0 1 170.71 65.74" /><path class="ticks" d="M27.36 63.44 A113 113 0 0 1 172.64 63.44" /><path class="ticks major" d="M25.76 61.52 A115.5 115.5 0 0 1 174.24 61.52" /><text class="vn" x="16.4" y="54.4">0</text><text class="vn" x="55.5" y="31.8">15</text><text class="vn" x="100" y="24">30</text><text class="vn" x="144.5" y="31.8">45</text><text class="vn" x="183.6" y="54.4">60</text><g :transform="`rotate(${(rateLeft / 60) * 80 - 40} 100 150)`"><line class="needle-sh" x1="101.5" y1="150" x2="101.5" y2="36" /><line class="needle" x1="100" y1="150" x2="100" y2="34" /></g><path class="hub" d="M78 120 A22 22 0 0 1 122 120 Z" /></svg></div></div>
@@ -152,7 +153,7 @@ watch(() => props.cursor, () => void nextTick(() => resRoot.value?.querySelector
 .rs .cover { width: 52px; height: 52px; } .rs .w80 { width: 80%; } .rs .w50 { width: 55%; } .rs .note { margin: 0 12px 12px; }
 .rs .srcbtn .lamps { display: inline-flex; gap: 6px; margin-left: 2px; } .rs .srcbtn .chev { width: 16px; height: 16px; transition: transform .2s ease; } .rs .srcbtn[aria-expanded="true"] .chev { transform: rotate(180deg); }
 .rs .rockers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 8px 10px; background: var(--win-2); border: 1px solid var(--ink); border-radius: 6px; box-shadow: inset 0 1px 3px rgba(0, 0, 0, .35); }
-.rs .about { margin-left: auto; max-width: 320px; } .rs .res-wrap { container-type: inline-size; overflow-x: auto; }
+.rs .about { margin-left: auto; max-width: 320px; } .rs .res-wrap { container-type: inline-size; }
 @container (max-width: 900px) { .rs .g-res { grid-template-columns: var(--cv) minmax(140px, 1fr) 130px 124px 140px; } .rs .g-res .w { display: none; } }
 .rs .g-res-n { grid-template-columns: var(--cv) minmax(140px, 1fr) 130px 124px 46px; }
 .rs .open { gap: 3px; color: inherit; } .rs .extra { flex-wrap: wrap; row-gap: 4px; margin-top: 4px; }
@@ -163,5 +164,4 @@ watch(() => props.cursor, () => void nextTick(() => resRoot.value?.querySelector
 .rs .vu svg { display: block; width: 100%; height: auto; } .rs .vu .arc { fill: none; stroke: var(--vu-ink); stroke-width: 1.4; }
 .rs .vu .ticks { fill: none; stroke: var(--vu-ink); stroke-width: 6; stroke-dasharray: 1.2 6.689; stroke-dashoffset: .6; } .rs .vu .ticks.major { stroke-width: 11; stroke-dasharray: 1.8 38.52; stroke-dashoffset: .9; }
 .rs .vu .vn { fill: var(--vu-ink); font: 700 12px var(--label); text-anchor: middle; } .rs .vu .needle { stroke: #1A1206; stroke-width: 1.6; stroke-linecap: round; } .rs .vu .needle-sh { stroke: rgba(0, 0, 0, .18); stroke-width: 2; stroke-linecap: round; } .rs .vu .hub { fill: #2A2416; }
-@media (min-width: 720px) { .rs .fill { overflow-y: visible; } }
 </style>

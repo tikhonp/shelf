@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { sourceLamp, useNow, usePhone } from '../lib/async'
 import { ago, clock } from '../lib/format'
+import { useKeys } from '../lib/keys'
 import { useBulk } from '../stores/bulk'
 import { useDownloads } from '../stores/downloads'
 import { useEvents } from '../stores/events'
@@ -12,6 +13,7 @@ import { useSettings } from '../stores/settings'
 import { useSources } from '../stores/sources'
 import { useStatus } from '../stores/status'
 import { useTheme } from '../stores/theme'
+import HelpModal from './HelpModal.vue'
 import Icon, { type IconName } from './Icon.vue'
 
 const route = useRoute(), phone = usePhone(), now = useNow(), sources = useSources(), downloads = useDownloads(), status = useStatus()
@@ -24,7 +26,6 @@ const tabs = computed<{ to: string; label: string; icon: IconName }[]>(() => [
   { to: '/status', label: 'Status', icon: 'status' },
 ])
 const isOn = (to: string) => route.path.startsWith(to) || (to === '/library' && phone.value && route.path.startsWith('/inbox'))
-const fits = computed(() => isOn('/library') || route.name === 'inbox' || route.name === 'proposal')
 function lampFor(to: string): string {
   if (to === '/downloads') return downloads.busy ? 'downloads in progress' : ''
   if (to === '/status') return status.attention.join(', ')
@@ -41,36 +42,43 @@ const lamps = computed(() => [
 ])
 const lampWords = computed(() => lamps.value.map((l) => l.title).join(', '))
 
+useKeys([
+  { key: '?', run: () => { help.sheet = 'keys' } },
+  { key: 'g', run: () => { help.sheet = 'guide' } },
+])
+
 onMounted(() => { events.connect(); void Promise.allSettled([status.check(), bulk.check(), inbox.detect()]) })
-onBeforeUnmount(() => events.disconnect())
+onBeforeUnmount(() => { events.disconnect(); help.sheet = null })
 </script>
 
 <template>
-  <div class="rs desk" :class="{ day: theme.day, console: !phone, compact: !phone && settings.density === 'compact', 'shell-phone': phone, 'shell-desk': !phone, 'shell-fit': !phone && fits }">
+  <div class="rs desk" :class="{ day: theme.day, console: !phone, compact: !phone && settings.density === 'compact', 'shell-phone': phone, 'shell-desk': !phone }">
     <header v-if="!phone" class="menubar">
-      <RouterLink class="brand" to="/"><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span>Music Shelf</RouterLink>
+      <RouterLink class="brand" to="/" aria-label="Music Shelf"><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span><span class="brand-name">Music Shelf</span></RouterLink>
       <nav class="tabs" aria-label="Main">
         <RouterLink v-for="t in tabs" :key="t.to" class="mb-item" :class="{ on: isOn(t.to) }" :to="t.to" :aria-current="isOn(t.to) ? 'page' : undefined">{{ t.label }}<template v-if="lampFor(t.to)"><span class="led" :title="lampFor(t.to)"></span><span class="sr">, {{ lampFor(t.to) }}</span></template></RouterLink>
       </nav>
       <div class="mb-right">
         <RouterLink v-if="section === '/search' && current" class="mb-item now" to="/downloads"><span class="led rec blink"></span><span class="num">{{ two(current.tracks_done) }}/{{ two(current.tracks_total) }}</span> <span class="ell">{{ current.title }}</span></RouterLink>
-        <template v-if="section === '/downloads' && lastScan"><span class="vfd small">{{ lastScan }}</span><button type="button" class="key sm" :disabled="status.scan?.scanning" @click="status.startScan()"><Icon name="scan" size="s" />Scan now</button></template>
-        <template v-if="section === '/status'"><span class="checked sm">{{ checked }}</span><button type="button" class="key sm" @click="status.check({ musicbrainz: true })">Check again</button></template>
+        <template v-if="section === '/downloads' && lastScan"><span class="vfd small mb-scan">{{ lastScan }}</span><button type="button" class="key sm" :disabled="status.scan?.scanning" :title="lastScan" @click="status.startScan()"><Icon name="scan" size="s" />Scan now</button></template>
+        <template v-if="section === '/status'"><span class="checked sm">{{ checked }}</span><button type="button" class="key sm" :title="checked || 'Check again'" @click="status.check({ musicbrainz: true })">Check again</button></template>
         <span v-if="lamps.length" class="leds" role="img" :aria-label="lampWords"><span v-for="l in lamps" :key="l.id" class="led" :class="l.cls" :title="l.title"></span></span>
-        <button v-if="section === '/library'" type="button" class="key sm icon" aria-label="Help" title="Help" @click="help.sheet = 'guide'">?</button>
+        <button type="button" class="key sm icon" aria-label="Help" title="Help" @click="help.sheet = section === '/library' ? 'guide' : 'keys'">?</button>
         <button type="button" class="key sm icon" :aria-label="theme.day ? 'Switch to Night' : 'Switch to Day'" :title="theme.day ? 'Switch to Night' : 'Switch to Day'" @click="theme.day = !theme.day"><Icon :name="theme.day ? 'moon' : 'sun'" /></button>
-        <span class="vfd num">{{ clock(now) }}</span>
+        <span class="vfd num mb-clock">{{ clock(now) }}</span>
       </div>
     </header>
     <slot />
     <nav v-if="phone" class="dock" aria-label="Main">
       <RouterLink v-for="t in tabs" :key="t.to" :class="{ on: isOn(t.to) }" :to="t.to" :aria-current="isOn(t.to) ? 'page' : undefined"><Icon :name="t.icon" />{{ t.label }}<template v-if="lampFor(t.to)"><span class="led" :title="lampFor(t.to)"></span><span class="sr">, {{ lampFor(t.to) }}</span></template></RouterLink>
     </nav>
+    <HelpModal v-if="!phone" />
   </div>
 </template>
 
 <style scoped>
-.rs .checked { color: #C9CCD2; white-space: nowrap; } .rs .now { max-width: 320px; font-size: 15px; }
-@media (max-width: 999px) { .rs .checked, .rs .now { display: none; } }
-.rs.shell-fit { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+.rs .checked { color: #C9CCD2; white-space: nowrap; } .rs .now { max-width: 240px; min-width: 0; overflow: hidden; font-size: 15px; }
+@media (max-width: 1360px) { .rs .mb-scan, .rs .checked { display: none; } .rs .now { max-width: 180px; } }
+@media (max-width: 1120px) { .rs .brand-name, .rs .now { display: none; } .rs .brand { margin-right: 4px; } .rs .mb-item { padding: 0 10px; } .rs .mb-right { gap: 6px; } .rs .leds { padding: 0 2px; } }
+@media (max-width: 900px) { .rs .leds, .rs .mb-clock { display: none; } .rs .tabs { gap: 4px; } .rs .mb-item { padding: 0 8px; font-size: 13px; letter-spacing: .05em; } }
 </style>

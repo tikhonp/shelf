@@ -174,3 +174,40 @@ test('a completed Library change event for the open proposal album refreshes the
   await flushPromises()
   expect(detailCalls).toBe(2)
 })
+
+test('in-flight genre request preserves walk invalidation and SSE reconnect refreshes unready genres', async () => {
+  let resolveFirst!: (v: unknown) => void
+  let genreCalls = 0
+  stubApi({
+    ...routes,
+    '/api/library/genres': () => {
+      genreCalls++
+      if (genreCalls === 1) return new Promise((r) => { resolveFirst = r })
+      if (genreCalls === 2) return { ready: false, genres: [], separators: [';', '/', ','] }
+      return { ready: true, genres: [{ name: 'Jazz-Rock', albums: 4 }], separators: [';', '/', ','] }
+    },
+  })
+
+  const lib = useLibrary()
+  const first = lib.ensureGenres()
+  expect(genreCalls).toBe(1)
+
+  // Indexing completes while the initial /api/library/genres request is still in flight.
+  lib.applyIndex({ indexing: false, ready: true, albums: 4, tracks: 4, read: 4, error: '' })
+  await flushPromises()
+  expect(genreCalls).toBe(2)
+
+  // Stale first response resolving later must not overwrite newer state or drop invalidation.
+  resolveFirst({ ready: false, genres: [] })
+  await first
+  await flushPromises()
+  expect(lib.genresReady).toBe(false)
+
+  // SSE reconnect reloads genres even when genresReady is still false.
+  useEvents().connect()
+  stream().onopen?.()
+  stream().onerror?.()
+  stream().onopen?.()
+  await vi.waitFor(() => expect(lib.genresReady).toBe(true))
+  expect(lib.genres).toEqual([{ name: 'Jazz-Rock', albums: 4 }])
+})

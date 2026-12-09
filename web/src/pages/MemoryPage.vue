@@ -7,6 +7,7 @@ import ScrollMore from '../components/ScrollMore.vue'
 import { toggleIn, useMinute, usePhone } from '../lib/async'
 import { ago } from '../lib/format'
 import { evidenceText } from '../lib/inbox'
+import { blurActiveInput, useKeys } from '../lib/keys'
 import { useInbox } from '../stores/inbox'
 import { useMemory, type StatusFilter } from '../stores/memory'
 
@@ -59,6 +60,24 @@ function saveDoc(d: MemoryDoc) {
 }
 const confirmDoc = (d: MemoryDoc) => runDoc(d.id, () => memory.confirm(d))
 const removeDoc = (d: MemoryDoc) => runDoc(d.id, () => memory.remove(d), () => { asking[d.id] = false })
+
+useKeys([
+  { key: 'Escape', inInput: true, run: () => {
+    if (blurActiveInput()) return true
+    const askIds = Object.keys(asking).filter((k) => asking[Number(k)])
+    if (askIds.length) { for (const k of askIds) asking[Number(k)] = false; return true }
+    if (resetting.value) { resetting.value = false; return true }
+    if (adding.value) { adding.value = false; return true }
+    const editIds = Object.keys(editing).filter((k) => editing[Number(k)])
+    if (editIds.length) { for (const k of editIds) cancelEdit(Number(k)); return true }
+    void router.push('/inbox')
+    return true
+  } },
+  { key: '1', run: () => { void memory.show('rule'); return true } },
+  { key: '2', run: () => { void memory.show('preference'); return true } },
+  { key: '3', run: () => { void memory.show('context'); return true } },
+  { key: 'n', run: () => { if (memory.layer !== 'rule') void memory.show('rule'); adding.value = true; return true } },
+], { enabled: () => inbox.enabled === true })
 </script>
 
 <template>
