@@ -26,7 +26,12 @@ let typing: ReturnType<typeof setTimeout> | undefined
 const types: { id: SearchType; label: string }[] = [{ id: 'album', label: 'Albums' }, { id: 'track', label: 'Tracks' }, { id: 'artist', label: 'Artists' }, { id: 'playlist', label: 'Playlists' }]
 
 const onInput = (v: string) => { search.query = v; clearTimeout(typing); typing = setTimeout(() => emit('go', search.query.trim()), 400) }
-const enter = () => { clearTimeout(typing); emit('go', search.query.trim()) }
+const enter = () => {
+  clearTimeout(typing)
+  const text = search.query.trim()
+  if (text && text === search.ran && (search.failed.length > 0 || search.link?.error)) { void search.submit(); return }
+  emit('go', text)
+}
 const clear = () => { clearTimeout(typing); search.clear(); emit('go', ''); void nextTick(() => field.value?.focus()) }
 const paste = async () => { try { search.query = (await navigator.clipboard.readText()).trim(); enter() } catch { field.value?.focus() } }
 watch(() => [search.ran, search.type], () => clearTimeout(typing))

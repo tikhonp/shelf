@@ -1,15 +1,13 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-Music Shelf, short name shelf, manages a Navidrome music library. Library tagging is always on. Downloads, enabled with `SHELF_DOWNLOADS_ENABLED=true`, add Qobuz, Apple Music, catalog search, the Telegram bot, and download history. External library agents are opt-in with `SHELF_AGENT_ENABLED=true`. One Go binary with one SQLite file and a Vue web UI. Docs, code, logs, and UI are in English.
+Music Shelf, short name shelf, manages a Navidrome music library. Library tagging is always on. Downloads, enabled with `SHELF_DOWNLOADS_ENABLED=true`, add Qobuz, Apple Music, catalog search, the Telegram bot, and download history. External library agents are opt-in with `SHELF_AGENT_ENABLED=true`. It is one Go binary with one SQLite file and a Vue web UI. Docs, code, logs, and UI are in English.
 
 ## Read first
 
 - `docs/README.md`, the map of the docs, and `docs/issues.md`.
-- `docs/architecture.md`, `docs/data-model.md`, and the doc of the part you touch.
+- `docs/architecture.md`, `docs/data-model.md`, and the doc for the part you touch.
 - `docs/decisions.md` before changing how something works.
-- For the UI: `docs/ui/design/README.md` and its screens.
+- `docs/ui/design/README.md` and its screens before changing the UI.
 
 ## Rules for all code
 
@@ -19,10 +17,10 @@ Music Shelf, short name shelf, manages a Navidrome music library. Library taggin
 - A source is a module that implements the interfaces in `internal/source`. Code outside that module never knows which source it talks to.
 - Nothing slow or remote happens inside a database transaction. Read, act, then write.
 - Schema changes go only into new goose migrations. Tables are STRICT. Stored times are UTC text.
-- The runtime container runs as UID `10001` with umask `022`. shelf never changes the owner or mode of a file it did not create, and deletes only its own temp files, a folder's `cover.*` when the user replaces or deletes a cover, and a release folder the user deletes when shelf's UID owns everything in it.
+- The runtime container runs as UID `10001` with umask `022`. shelf never changes the owner or mode of a file it did not create. It deletes only its own temp files, a folder's `cover.*` when the user replaces or deletes a cover, and a release folder the user deletes when shelf's UID owns everything in it.
 - Secrets never reach logs, job logs, `shelf.txt`, or API answers. That covers the Qobuz token, the Telegram token, the Navidrome password, the wrapper token, the AcoustID key, and Apple ID passwords and codes.
 - Comments say why, not what. Match the surrounding code.
-- There is no error reporting service. Errors are logged with slog.
+- Shelf uses no error reporting service and logs errors with slog.
 
 ## How to work
 
@@ -51,7 +49,7 @@ npm --prefix web run dev   # Vite on :5173, with /api sent to :8080
 
 `npm --prefix web run build` writes the UI into `internal/platform/ui/dist`, which the binary embeds. Without a build, shelf serves a placeholder page.
 
-Before committing: `make check`, `make lint`, `make web-check`, `docker build .`.
+Run `make check`, `make lint`, `make web-check`, and `docker build .` before committing.
 
 ## Layout
 
@@ -72,13 +70,13 @@ docs/                   all project information
 
 Use these words in code, UI, docs, and conversation.
 
-**Source.** A music service shelf searches and downloads from: Qobuz or Apple Music. _Avoid_: provider, service, backend.
+**Source.** A music service shelf searches and downloads from, such as Qobuz or Apple Music. _Avoid_: provider, service, backend.
 
 **Item.** A track, album, playlist, artist, or label in a source's catalog, named by a ref made of the source, the kind, and the ID. _Avoid_: entity, object.
 
 **Download.** One request to fetch an item, with its progress and result. A job is the background work behind a download. _Avoid_: task.
 
-**Release folder.** The folder a download writes into: an album folder, a playlist folder, or the folder a single track lands in.
+**Release folder.** The folder a download writes into, whether an album folder, a playlist folder, or the folder a single track lands in.
 
 **Provenance file.** `shelf.txt` in a release folder, which records where the files came from. _Avoid_: metadata file, info file.
 
@@ -112,7 +110,7 @@ Use these words in code, UI, docs, and conversation.
 
 **Anchor.** The one MusicBrainz release an album's release fields come from. _Avoid_: match, for the release.
 
-**Change.** One tag write and its record: a Save, or the undo or redo of one. _Avoid_: edit, for the record.
+**Change.** One tag write and its record, either a Save or the undo or redo of one. _Avoid_: edit, for the record.
 
 **Run.** Chosen fixes, or ReplayGain, applied to many albums as one undo step. _Avoid_: batch, job, for the run.
 

@@ -39,6 +39,7 @@ const matches = computed(() => {
 const hasSuggestions = computed(() => matches.value.length > 0 && !(matches.value.length === 1 && matches.value[0]!.name === activeSlice.value.part.text))
 const showList = computed(() => open.value && hasSuggestions.value)
 let suppressFocusOpen = false
+let pendingCaret: { value: string; caret: number } | null = null
 const valueCheck = computed(() => (editable.value && library.genresReady ? checkGenreValue(props.modelValue, library.genres, library.genreSeparators) : { multi: false, issues: [] }))
 const issues = computed(() => valueCheck.value.issues)
 const optId = (i: number) => `${listId}-o-${i}`
@@ -93,7 +94,15 @@ watch(showList, (shown) => {
     window.removeEventListener('resize', onScrollOrResize)
   }
 })
-watch(() => props.modelValue, (v) => { if (!open.value) caret.value = v.length })
+watch(() => props.modelValue, (v) => {
+  if (pendingCaret && pendingCaret.value === v) {
+    caret.value = pendingCaret.caret
+    pendingCaret = null
+    return
+  }
+  pendingCaret = null
+  if (!open.value) caret.value = v.length
+})
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', onScrollOrResize, true)
   window.removeEventListener('resize', onScrollOrResize)
@@ -105,15 +114,17 @@ function scrollActive() {
 function replacePart(part: GenrePart, name: string) {
   const next = props.modelValue.slice(0, part.start) + name + props.modelValue.slice(part.end)
   const nextCaret = part.start + name.length
+  pendingCaret = { value: next, caret: nextCaret }
   emit('update:modelValue', next)
   caret.value = nextCaret
   open.value = false
   active.value = -1
   void nextTick(() => {
+    if (pendingCaret?.value === next) pendingCaret = null
     suppressFocusOpen = true
     inputEl.value?.focus()
     suppressFocusOpen = false
-    inputEl.value?.setSelectionRange?.(nextCaret, nextCaret)
+    if (props.modelValue === next) inputEl.value?.setSelectionRange?.(nextCaret, nextCaret)
   })
 }
 function pick(name: string) {

@@ -6,6 +6,8 @@ import App from '../App.vue'
 import { createAppRouter } from '../router'
 import { download, FakeEventSource, list, Reply, source, stubApi } from '../testing/api'
 import { useDownloads } from '../stores/downloads'
+import { useInbox } from '../stores/inbox'
+import { useMemory } from '../stores/memory'
 import { useSources } from '../stores/sources'
 import { useStatus } from '../stores/status'
 import { useSettings } from '../stores/settings'
@@ -676,4 +678,382 @@ test('Help button and ? key work across desktop pages and Downloads/Search navig
   await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/inbox'))
   await flushPromises()
   wrapper.unmount()
+})
+
+test('Help modal switches between Keyboard and Tagging guide on G and ? and toggles closed on repeat', async () => {
+  stubApi({
+    ...routes(libraryOnlyRoutes),
+    '/api/inbox': { pending: 0, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false },
+    '/api/inbox/proposals': { proposals: [], next: null },
+    '/api/inbox/connections': [],
+  })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const router = createAppRouter(createMemoryHistory())
+  await router.push('/status')
+  const wrapper = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
+  await flushPromises()
+
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+    await flushPromises()
+  }
+  const activeTab = () => wrapper.get('[aria-labelledby="dk-t"] [role="radio"][aria-checked="true"]').text()
+
+  // ? opens Keyboard, G switches to Tagging guide while Help is open, ? switches back, ? closes.
+  // Held key repeats do not flicker Help open or closed.
+  await press('?')
+  expect(activeTab()).toBe('Keyboard')
+  await press('?', { repeat: true })
+  expect(activeTab()).toBe('Keyboard')
+  await press('g')
+  expect(activeTab()).toBe('Tagging guide')
+  await press('g', { repeat: true })
+  expect(activeTab()).toBe('Tagging guide')
+  await press('?')
+  expect(activeTab()).toBe('Keyboard')
+  await press('?')
+  expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+  await press('?', { repeat: true })
+  expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+
+  // G opens Tagging guide, and G again closes it.
+  await press('G', { shiftKey: true })
+  expect(activeTab()).toBe('Tagging guide')
+  await press('g')
+  expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+  await press('g', { repeat: true })
+  expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+
+  // Another open modal blocks G and ? from opening Help, and blocks toggling Help underneath it.
+  const other = document.createElement('div')
+  other.setAttribute('aria-modal', 'true')
+  let shellEl: HTMLElement | null = null
+  try {
+    document.body.appendChild(other)
+    await press('?')
+    await press('g')
+    expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+    other.remove()
+
+    await press('?')
+    expect(activeTab()).toBe('Keyboard')
+    document.body.appendChild(other)
+    await press('g')
+    await press('?')
+    expect(activeTab()).toBe('Keyboard')
+    other.remove()
+
+    // An inert ancestor also blocks Help switching underneath.
+    const helpDialog = wrapper.get('[aria-labelledby="dk-t"]').element
+    shellEl = helpDialog.closest('.rs') as HTMLElement
+    shellEl.setAttribute('inert', '')
+    await press('g')
+    await press('?')
+    expect(activeTab()).toBe('Keyboard')
+    shellEl.removeAttribute('inert')
+
+    await press('?')
+    expect(wrapper.find('[aria-labelledby="dk-t"]').exists()).toBe(false)
+  } finally {
+    other.remove()
+    shellEl?.removeAttribute('inert')
+    wrapper.unmount()
+  }
+})
+
+test('Shift+Arrow and P chords switch between enabled main pages without firing page shortcuts', async () => {
+  const proposal = {
+    id: 1,
+    state: 'pending',
+    head: 1,
+    group: '',
+    changes_requested: false,
+    updated_at: '2026-12-09T12:00:00Z',
+    album: { id: 1, current_id: 1, title: 'Blue', artist: 'Joni', folder: 'qobuz/Blue' },
+    connection: { id: 1, name: 'Bot' },
+    summary: { pending: 1, accepted: 0, declined: 0, superseded: 0 },
+    ops: [{ id: 'g1', type: 'tag', field: 'genre', decision: 'pending' }],
+  }
+  const proposalDetail = {
+    ...proposal,
+    run_id: 1,
+    follow_up_of: null,
+    revisions: [{ revision: 1, author_kind: 'agent', author: 'Bot', created_at: '2026-12-09T12:00:00Z' }],
+    current: {
+      title: 'Fix genre',
+      reason: 'Normalized',
+      confidence: 90,
+      uncertainties: '',
+      evidence: [],
+      base: [{ track_id: 1, path: 'qobuz/Blue/01.flac', revision: 'r1' }],
+      ops: [{ id: 'g1', type: 'tag', field: 'genre', tracks: [{ track_id: 1, values: ['Folk'] }] }],
+      preview: {
+        album: { id: 1, folder: 'qobuz/Blue', title: 'Blue', artist: 'Joni' },
+        files: [{ track_id: 1, path: 'qobuz/Blue/01.flac', keys: [{ key: 'GENRE', before: ['Rock'], after: ['Folk'] }], cover_before: '', cover_after: '' }],
+        folder: [],
+        warnings: [],
+        digest: 'd1',
+      },
+    },
+    acceptances: [],
+    events: [],
+  }
+  stubApi({
+    ...routes(libraryOnlyRoutes),
+    '/api/inbox': { pending: 1, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false },
+    '/api/inbox/proposals': { proposals: [proposal], next: null },
+    '/api/inbox/proposals/1': proposalDetail,
+    '/api/inbox/memory': { entries: [], learning: { version: 0, events_cursor: 0, history_cursor: 0, updated_at: null } },
+    '/api/inbox/connections': [],
+  })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const router = createAppRouter(createMemoryHistory())
+  await router.push('/library')
+  const wrapper = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
+  await flushPromises()
+
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+    await flushPromises()
+  }
+
+  // Shift+ArrowRight steps Library -> Inbox -> Search -> Downloads -> Status -> wraps to Library.
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/inbox')
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/search')
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/downloads')
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/status')
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/library')
+  await press('ArrowLeft', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/status')
+
+  // Plain ArrowRight does not switch pages.
+  await press('ArrowRight')
+  expect(router.currentRoute.value.path).toBe('/status')
+
+  // P chords jump directly by letter or tab position, including when P repeats while held.
+  await press('p')
+  await press('p', { repeat: true })
+  await press('i')
+  expect(router.currentRoute.value.path).toBe('/inbox')
+
+  await press('p')
+  await press('m')
+  expect(router.currentRoute.value.path).toBe('/inbox/memory')
+
+  // On Memory Preferences (layer 2), P 1 jumps to Library without firing Memory's 1 shortcut.
+  await press('2')
+  expect(useMemory().layer).toBe('preference')
+  expect(wrapper.get('button[role="radio"][aria-checked="true"]').text()).toContain('Preferences')
+  await press('p')
+  await press('1')
+  expect(router.currentRoute.value.path).toBe('/library')
+  expect(useMemory().layer).toBe('preference')
+
+  // On an open Inbox proposal, P D jumps to Downloads without opening Inbox's Decline form.
+  await router.push('/inbox/1')
+  await flushPromises()
+  await press('p')
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true, cancelable: true }))
+  expect(useInbox().declining).toBe(false)
+  await flushPromises()
+  expect(router.currentRoute.value.path).toBe('/downloads')
+
+  // Shift+Arrow on focused Rotary, Inbox proposal tab, and split handle switches pages without altering those controls.
+  await router.push('/search')
+  await flushPromises()
+  const rotaryRadio = wrapper.get('[role="radiogroup"] [role="radio"][aria-checked="true"]')
+  const rotaryBefore = rotaryRadio.attributes('data-opt')
+  ;(rotaryRadio.element as HTMLElement).focus()
+  await rotaryRadio.trigger('keydown', { key: 'ArrowRight', shiftKey: true })
+  await flushPromises()
+  expect(router.currentRoute.value.path).toBe('/downloads')
+  await router.push('/search')
+  await flushPromises()
+  expect(wrapper.get('[role="radiogroup"] [role="radio"][aria-checked="true"]').attributes('data-opt')).toBe(rotaryBefore)
+
+  await router.push('/inbox/1')
+  await flushPromises()
+  const fieldsTab = wrapper.get('#tab-fields')
+  ;(fieldsTab.element as HTMLElement).focus()
+  const tabEv = new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true, cancelable: true })
+  fieldsTab.element.dispatchEvent(tabEv)
+  expect(fieldsTab.attributes('aria-selected')).toBe('true')
+  await flushPromises()
+  expect(router.currentRoute.value.path).toBe('/search')
+
+  await router.push('/inbox/1')
+  await flushPromises()
+  const split = wrapper.get('.lib-split')
+  ;(split.element as HTMLElement).focus()
+  await split.trigger('keydown', { key: 'ArrowLeft', shiftKey: true })
+  await flushPromises()
+  expect(router.currentRoute.value.path).toBe('/library')
+  expect(localStorage.getItem('inbox.list')).toBeNull()
+
+  await press('p')
+  await press('s')
+  expect(router.currentRoute.value.path).toBe('/search')
+
+  await press('p')
+  await press('t')
+  expect(router.currentRoute.value.path).toBe('/status')
+
+  await press('p')
+  await press('4')
+  expect(router.currentRoute.value.path).toBe('/downloads')
+
+  // P then Escape cancels the chord cleanly.
+  await press('p')
+  await press('Escape')
+  await press('l')
+  expect(router.currentRoute.value.path).toBe('/downloads')
+
+  // Typing p inside an input does not arm the chord.
+  await router.push('/search')
+  await flushPromises()
+  const searchInput = wrapper.get('input[type="search"]').element as HTMLInputElement
+  searchInput.focus()
+  searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true }))
+  searchInput.blur()
+  await press('t')
+  expect(router.currentRoute.value.path).toBe('/search')
+
+  wrapper.unmount()
+})
+
+test('page switching skips disabled modules when Inbox and Downloads are off', async () => {
+  stubApi(libraryOnlyRoutes)
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const router = createAppRouter(createMemoryHistory())
+  await router.push('/library')
+  const wrapper = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
+  await flushPromises()
+
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+    await flushPromises()
+  }
+
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/status')
+  await press('ArrowRight', { shiftKey: true })
+  expect(router.currentRoute.value.path).toBe('/library')
+
+  // P + disabled module key consumes the key without navigating.
+  await press('p')
+  const ev = new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true })
+  document.body.dispatchEvent(ev)
+  await flushPromises()
+  expect(ev.defaultPrevented).toBe(true)
+  expect(router.currentRoute.value.path).toBe('/library')
+
+  wrapper.unmount()
+})
+
+test('Search clears on empty input and Clear, keeps open panel on trailing space, and retries failures on Enter', async () => {
+  vi.useFakeTimers()
+  let wrapper: ReturnType<typeof mount> | null = null
+  try {
+    let failQobuz = false
+    let failResolve = false
+    const albumItem = { ref: { source: 'qobuz', kind: 'album', id: 'a1' }, title: 'Blue', artist: 'Joni', quality: {} }
+    const calls = stubApi(routes({
+      '/api/search': () => (failQobuz
+        ? new Reply(503, { error: 'Qobuz: temporary failure' })
+        : { items: [albumItem], total: 1, limit: 20, offset: 0 }),
+      '/api/items/qobuz/album/a1': { ...albumItem, tracks: [] },
+      '/api/resolve': () => (failResolve
+        ? new Reply(503, { error: 'Qobuz: link lookup failed' })
+        : albumItem),
+    }))
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createAppRouter(createMemoryHistory())
+    await router.push('/search?q=blue&open=qobuz:album:a1')
+    wrapper = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
+    await flushPromises()
+
+    const searchCalls = () => calls.filter((c) => c.url.startsWith('/api/search?'))
+    const resolveCalls = () => calls.filter((c) => c.url === '/api/resolve')
+    const searchIn = wrapper.get('input[type="search"]')
+    expect(wrapper.text()).toContain('Blue')
+    expect(router.currentRoute.value.query.q).toBe('blue')
+    expect(router.currentRoute.value.query.open).toBe('qobuz:album:a1')
+
+    // Adding a trailing space keeps the open item panel intact and does not drop the space.
+    await searchIn.setValue('blue ')
+    await vi.advanceTimersByTimeAsync(410)
+    await flushPromises()
+    expect(router.currentRoute.value.query.open).toBe('qobuz:album:a1')
+    expect((searchIn.element as HTMLInputElement).value).toBe('blue ')
+
+    // Clearing the field via Backspace + debounce clears results and ?q= instead of restoring the old query.
+    await searchIn.setValue('')
+    await vi.advanceTimersByTimeAsync(410)
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    expect(router.currentRoute.value.query.open).toBeUndefined()
+    expect(wrapper.text()).not.toContain('1 of 1 album')
+
+    // Typing a query with a trailing space preserves the trailing space across URL sync.
+    await searchIn.setValue('jazz ')
+    await vi.advanceTimersByTimeAsync(410)
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('jazz')
+    expect((searchIn.element as HTMLInputElement).value).toBe('jazz ')
+
+    // Clicking Clear resets ?q= immediately and keeps focus in the search input.
+    await wrapper.get('button[aria-label="Clear"]').trigger('click')
+    await flushPromises()
+    expect((searchIn.element as HTMLInputElement).value).toBe('')
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    expect(document.activeElement).toBe(searchIn.element)
+
+    // Clearing via Enter on empty clears immediately without waiting for debounce.
+    await searchIn.setValue('blue')
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('blue')
+    await searchIn.setValue('')
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+
+    // Pressing Enter retries when the current search failed.
+    failQobuz = true
+    await searchIn.setValue('miles')
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    const failedCount = searchCalls().length
+    expect(wrapper.text()).toContain("can't search right now")
+    failQobuz = false
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(searchCalls().length).toBe(failedCount + 1)
+    expect(wrapper.text()).toContain('Blue')
+
+    // Pressing Enter also retries a failed link resolve.
+    failResolve = true
+    await searchIn.setValue('https://open.qobuz.com/album/a1')
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    const failedResolveCount = resolveCalls().length
+    expect(wrapper.text()).toContain('UNKNOWN LINK')
+    failResolve = false
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(resolveCalls().length).toBe(failedResolveCount + 1)
+    expect(wrapper.text()).not.toContain('UNKNOWN LINK')
+  } finally {
+    wrapper?.unmount()
+    vi.useRealTimers()
+  }
 })

@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { fieldNote } from '../lib/notes'
 import { fieldView, isLong, mainFields, offersFor, wasText } from '../lib/tags'
 import { useEditor } from '../stores/editor'
 import { useHelp } from '../stores/help'
+import { libraryQuery, useLibrary } from '../stores/library'
 import GenreInput from './GenreInput.vue'
 import Icon from './Icon.vue'
 import LibSugs from './LibSugs.vue'
 
 const props = defineProps<{ field: string }>()
-const editor = useEditor(), help = useHelp(), router = useRouter()
+const editor = useEditor(), help = useHelp(), library = useLibrary(), route = useRoute(), router = useRouter()
 const note = computed(() => fieldNote(props.field))
 const f = computed(() => mainFields.find((m) => m.field === props.field) ?? { field: props.field, label: props.field })
 const view = computed(() => fieldView(editor.scope, props.field, editor.stage))
@@ -36,7 +37,7 @@ const removeAt = (i: number) => editor.edit(props.field, view.value.values.filte
 <template>
   <section class="win" aria-labelledby="lf-t">
     <div class="tb">
-      <button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: {} })"><Icon name="back" /></button>
+      <button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: libraryQuery(route.query, library.appliedQuery) })"><Icon name="back" /></button>
       <h1 id="lf-t">{{ f.label }}</h1>
       <span class="stripes"></span>
       <button v-if="note" type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="help.note = help.note ? null : { title: f.label, text: note }">?</button>

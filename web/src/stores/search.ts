@@ -61,7 +61,7 @@ export const useSearch = defineStore('search', () => {
   async function fromRoute(q: string, t?: string) {
     const sources = useSources(); if (!sources.loaded) await sources.load().catch(() => {})
     if (t && t in typeWords) type.value = t as SearchType
-    if (q !== ran.value || type.value !== ranType.value) { query.value = q; await submit() }
+    if (q !== ran.value || type.value !== ranType.value) { if (query.value.trim() !== q) query.value = q; await submit() }
   }
   const setType = (t: SearchType) => { if (type.value !== t) { type.value = t; if (ran.value && !link.value) void submit() } }
   const toggle = (id: string) => { off.value = toggleIn(off.value, id); if (ran.value && !link.value) void submit() }

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -468,6 +470,7 @@ func TestListFiltersSortsAndSearches(t *testing.T) {
 			t.Errorf("%s: %q, want %q", q, got, want)
 		}
 	}
+
 	for _, q := range []string{"?filter=nope", "?sort=size", "?order=up", "?limit=0", "?limit=501", "?offset=-1"} {
 		if rec := r.do(http.MethodGet, "/api/library/albums"+q); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d", q, rec.Code)
@@ -478,6 +481,38 @@ func TestListFiltersSortsAndSearches(t *testing.T) {
 	if f.Albums != 3 || f.Issues != 2 || f.NoMBID != 2 || len(f.Kinds) != len(Kinds) ||
 		!slices.Equal(f.Folders, []countJSON{{"jazz", 1}, {"qobuz", 1}, {"qobuz-old", 1}}) {
 		t.Errorf("filters %+v", f)
+	}
+
+	// Search folds Unicode case (Greek final sigma, German sharp s, Cyrillic, accents) and typographic punctuation,
+	// including pre-upgrade library_albums.search rows that were stored with strings.ToLower.
+	r.add("world/Logos/01.flac", "track.flac", tagged(map[string][]string{
+		"ALBUM": {"Кино — Λόγος Straße"}, "ARTIST": {"Guns N’ Roses"}, "ALBUMARTIST": {"Guns N’ Roses"}, "ALBUMARTISTS": nil, "DATE": {"1988"},
+	}))
+	r.walk()
+	for _, q := range []string{
+		"кино - λόγος",
+		"ΛΌΓΟΣ",
+		"STRASSE",
+		"guns n' roses",
+	} {
+		if got := titles(r.albums("?q=" + url.QueryEscape(q))); !slices.Equal(got, []string{"Кино — Λόγος Straße"}) {
+			t.Errorf("unicode %q: %q", q, got)
+		}
+	}
+	if _, err := r.m.store.db.W.Exec(`UPDATE library_albums SET search = 'λόγος straße' WHERE folder = 'world/Logos'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"ΛΌΓΟΣ", "STRASSE"} {
+		if got := titles(r.albums("?q=" + url.QueryEscape(q))); !slices.Equal(got, []string{"Кино — Λόγος Straße"}) {
+			t.Errorf("legacy row %q: %q", q, got)
+		}
+	}
+	if got := titles(r.albums("?q=%25_")); len(got) != 0 {
+		t.Errorf("wildcard %%_: %q", got)
+	}
+	many := strings.Repeat("strasse ", 20) + "unmatched"
+	if got := titles(r.albums("?q=" + url.QueryEscape(many))); !slices.Equal(got, []string{"Кино — Λόγος Straße"}) {
+		t.Errorf("20-term cap: %q", got)
 	}
 }
 

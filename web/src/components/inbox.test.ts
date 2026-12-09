@@ -1861,6 +1861,26 @@ test('Inbox keyboard shortcuts navigate, open, switch, accept, decline, switch t
     await flushPromises()
     expect((searchIn.element as HTMLInputElement).value).toBe('jazz ')
     expect(router.currentRoute.value.query.q).toBe('jazz')
+
+    // Pressing Enter on the same query reloads immediately without waiting for debounce.
+    const listCalls = () => calls.filter((c) => c.url.startsWith('/api/inbox/proposals?'))
+    const beforeEnter = listCalls().length
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(listCalls().length).toBe(beforeEnter + 1)
+
+    // Clicking Clear drops ?q=, reloads immediately, and keeps focus in the search input.
+    const beforeClear = listCalls().length
+    await w.get('button[aria-label="Clear"]').trigger('click')
+    await flushPromises()
+    expect((searchIn.element as HTMLInputElement).value).toBe('')
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    expect(listCalls().length).toBe(beforeClear + 1)
+    expect(listCalls().at(-1)?.url).not.toContain('q=')
+    expect(document.activeElement).toBe(searchIn.element)
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+    expect(listCalls().length).toBe(beforeClear + 1)
   } finally {
     vi.useRealTimers()
   }
@@ -1905,4 +1925,98 @@ test('Inbox genre op edits use library genre autocomplete and mark typos with on
   expect((w.get('[data-op="genre"] input').element as HTMLInputElement).value).toBe('Jazz-Rock')
   expect(w.find('[data-op="genre"] .genre-hint').exists()).toBe(false)
   w.unmount()
+})
+
+test('accepting via A switches to Files without focusing the tab, while review-bar Accept preserves focus unless moved in flight', async () => {
+  const accepted = detail()
+  accepted.state = 'reviewed'
+  accepted.summary = { pending: 0, accepted: 3, declined: 0, superseded: 0 }
+  accepted.ops = accepted.ops.map((o) => ({ ...o, decision: 'accepted', acceptance: 9 }))
+  accepted.acceptances = [{
+    id: 9, revision: 1, ops: ['originaldate', 'releasedate', 'albumartists'], change_id: 42,
+    author: 'alice', created_at: '2026-11-09T10:05:00Z',
+    preview: accepted.current.preview,
+    outcome: { state: 'queued', files: 6, written: 0 },
+  }]
+  const reply = { acceptance: accepted.acceptances[0], change: { id: 42, state: 'queued', files: 6, written: 0 } }
+
+  const mountInbox = async (acceptHandler: (markAccepted: () => void) => unknown) => {
+    const d = detail()
+    d.current.preview = { ...d.current.preview, warnings: [] }
+    let current = d
+    const rs = document.createElement('div')
+    rs.className = 'rs'
+    document.body.appendChild(rs)
+    stubApi({
+      '/api/inbox': { pending: 1, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false },
+      '/api/inbox/connections': [{ id: 1, name: 'Claude at home', operations: ['library.read'], last_run_at: null, created_at: '', revoked_at: null, proposals: 1, rules: 0 }],
+      '/api/inbox/proposals': { proposals: [summary()], next: null },
+      '/api/inbox/proposals/4': () => current,
+      '/api/inbox/proposals/4/preview': { preview: d.current.preview, refusal: null, missing: [] },
+      '/api/inbox/proposals/4/accept': () => acceptHandler(() => { current = accepted }),
+    })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createAppRouter(createMemoryHistory())
+    await router.push('/inbox/4')
+    const w = mount(RouterView, { global: { plugins: [pinia, router] }, attachTo: rs })
+    await flushPromises()
+    return { w, rs }
+  }
+
+  // 1. Pressing A with focus outside the review bar (on a proposal row link) opens Files without focusing #tab-files.
+  const first = await mountInbox((mark) => { mark(); return reply })
+  try {
+    const rowLink = first.w.get('a[data-proposal-id="4"]').element as HTMLElement
+    rowLink.focus()
+    expect(document.activeElement).toBe(rowLink)
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(first.w.find('.ib-review-actions .sun').exists()).toBe(false)
+    expect(first.w.get('#tab-files').attributes('aria-selected')).toBe('true')
+    expect(document.activeElement).not.toBe(first.w.get('#tab-files').element)
+  } finally {
+    first.w.unmount()
+    first.rs.remove()
+  }
+
+  // 2. Activating Accept while focus is inside the review bar moves focus to #tab-files as Accept unmounts.
+  const second = await mountInbox((mark) => { mark(); return reply })
+  try {
+    const acceptBtn = second.w.get('.ib-review-actions .sun')
+    ;(acceptBtn.element as HTMLElement).focus()
+    expect(document.activeElement).toBe(acceptBtn.element)
+    await acceptBtn.trigger('click')
+    await flushPromises()
+    expect(second.w.find('.ib-review-actions .sun').exists()).toBe(false)
+    expect(second.w.get('#tab-files').attributes('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(second.w.get('#tab-files').element)
+  } finally {
+    second.w.unmount()
+    second.rs.remove()
+  }
+
+  // 3. Focusing another control while Accept is in flight does not steal focus to #tab-files.
+  let resolveAccept!: (v: unknown) => void
+  let markAccepted!: () => void
+  const third = await mountInbox((mark) => {
+    markAccepted = mark
+    return new Promise((r) => { resolveAccept = r })
+  })
+  try {
+    const acceptBtn = third.w.get('.ib-review-actions .sun')
+    ;(acceptBtn.element as HTMLElement).focus()
+    await acceptBtn.trigger('click')
+    const searchIn = third.w.get('input[type="search"]').element as HTMLInputElement
+    searchIn.focus()
+    markAccepted()
+    resolveAccept(reply)
+    await flushPromises()
+    expect(third.w.find('.ib-review-actions .sun').exists()).toBe(false)
+    expect(third.w.get('#tab-files').attributes('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(searchIn)
+  } finally {
+    third.w.unmount()
+    third.rs.remove()
+  }
 })

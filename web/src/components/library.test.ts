@@ -144,8 +144,12 @@ test('an album moved out of its recorded folder says where the record has it, an
 test('no match says what was searched, and Clear brings the list back', async () => {
   let empty = true
   const { w } = await at('/library', { '/api/library/albums': () => (empty ? { albums: [], total: 0, limit: 100, offset: 0 } : { albums: [row()], total: 1, limit: 100, offset: 0 }) })
+  // Typing during debounce does not flash an unsearched query in the empty state before the search runs.
   useLibrary().query = 'northren'
   await nextTick()
+  expect(w.text()).toContain('The music folder holds no albums.')
+  await useLibrary().load()
+  await flushPromises()
   expect(w.text()).toContain('NO ALBUMS')
   expect(w.text()).toContain('Nothing matches "northren".')
   empty = false
@@ -160,11 +164,106 @@ test('an address with ?q= fills the search and asks for it', async () => {
   expect((w.find('input[type=search]').element as HTMLInputElement).value).toBe('blue joni')
   expect(calls.some((c) => c.url.includes('/api/library/albums?') && c.url.includes('q=blue+joni'))).toBe(true)
   await router.push('/library?q=hejira')
-  await new Promise((r) => setTimeout(r, 300))
   await flushPromises()
   expect(useLibrary().query).toBe('hejira')
   expect(calls.some((c) => c.url.includes('q=hejira'))).toBe(true)
   w.unmount()
+})
+
+test('Library search submits and clears immediately, syncs ?q= across album views, and cancels debounce on unmount', async () => {
+  vi.useFakeTimers()
+  let w: Awaited<ReturnType<typeof at>>['w'] | null = null
+  try {
+    const mounted = await at('/library', { '/api/library/history': { changes: [], next: null } })
+    w = mounted.w
+    const { router, calls } = mounted
+    const albumCalls = () => calls.filter((c) => c.url.startsWith('/api/library/albums?'))
+    const searchIn = w.get('input[type="search"]')
+    const startCount = albumCalls().length
+
+    // IME Enter (keyCode 229) does not submit early.
+    await searchIn.setValue('Miles')
+    await searchIn.trigger('keydown', { key: 'Enter', keyCode: 229 })
+    await flushPromises()
+    expect(albumCalls().length).toBe(startCount)
+
+    // Pressing Enter submits immediately without waiting for the 250ms debounce.
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(albumCalls().length).toBe(startCount + 1)
+    expect(albumCalls().at(-1)?.url).toContain('q=Miles')
+    expect(router.currentRoute.value.query.q).toBe('Miles')
+
+    // Advancing past the debounce window does not send a duplicate request.
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(albumCalls().length).toBe(startCount + 1)
+
+    // Opening an album, switching to Album History, and returning keeps ?q= in the address.
+    await w.get('.lib-open').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/library/7')
+    expect(router.currentRoute.value.query.q).toBe('Miles')
+    await w.get('[aria-labelledby=ld-e] .tb').findAll('button').find((b) => b.text() === 'History')!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?view=history&q=Miles')
+    await key('Escape')
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
+    await w.get('[aria-labelledby=ld-e] .tb').findAll('button').find((b) => b.text() === 'History')!.trigger('click')
+    await flushPromises()
+    await w.get('[aria-labelledby=ld-ah] .tb').findAll('button').find((b) => b.text() === 'History')!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
+    await key('Escape')
+    expect(router.currentRoute.value.fullPath).toBe('/library?q=Miles')
+
+    // Adding a trailing space keeps the space in the input and skips a redundant reload.
+    await searchIn.setValue('Miles ')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect((searchIn.element as HTMLInputElement).value).toBe('Miles ')
+    expect(albumCalls().length).toBe(startCount + 1)
+
+    // Clearing via Backspace + debounce drops ?q= and reloads the unfiltered list.
+    const beforeEmpty = albumCalls().length
+    await searchIn.setValue('')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    expect(albumCalls().length).toBe(beforeEmpty + 1)
+    expect(albumCalls().at(-1)?.url).not.toContain('q=')
+
+    // Clicking Clear resets ?q=, reloads immediately, and keeps focus in the search input.
+    await searchIn.setValue('Hejira')
+    await searchIn.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('Hejira')
+    const beforeClear = albumCalls().length
+    await w.get('button[aria-label="Clear"]').trigger('click')
+    await flushPromises()
+    expect((searchIn.element as HTMLInputElement).value).toBe('')
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    expect(albumCalls().length).toBe(beforeClear + 1)
+    expect(albumCalls().at(-1)?.url).not.toContain('q=')
+    expect(document.activeElement).toBe(searchIn.element)
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(albumCalls().length).toBe(beforeClear + 1)
+
+    // Switching pages before the 250ms debounce fires cancels the pending search.
+    const beforeLeave = albumCalls().length
+    await searchIn.setValue('Coltrane')
+    await router.push('/status')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(albumCalls().length).toBe(beforeLeave)
+    expect(useLibrary().query).toBe('')
+    expect(useLibrary().appliedQuery).toBe('')
+  } finally {
+    w?.unmount()
+    vi.useRealTimers()
+  }
 })
 
 test('the first index shows its progress in place of the list', async () => {
@@ -883,6 +982,54 @@ test('on the phone the History cap sits before Delete and opens the album\'s His
   expect(router.currentRoute.value.fullPath).toBe('/library/7')
   expect(w.find('[aria-labelledby=la-t]').exists()).toBe(true)
   w.unmount()
+})
+
+test('on the phone opening /library/7?q= directly preserves ?q= through History, Issues, Field, Guide, and Back to list', async () => {
+  const { w, router, calls } = await phoneAt('/library/7?q=Miles', phoneRoutes())
+  try {
+    // History and back.
+    await w.find('[aria-labelledby=la-t] .tb').findAll('button').find((b) => b.text() === 'History')!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?view=history&q=Miles')
+    await w.find('[aria-labelledby=lh-t] button[aria-label="Back to the album"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
+
+    // Issues and back.
+    await w.get('button.lib-irow').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?view=issues&q=Miles')
+    await w.find('[aria-labelledby=li-t] button[aria-label="Back to the album"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
+
+    // Field page and back.
+    await w.findAll('button.pf-open').find((b) => b.text().includes('Album'))!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.q).toBe('Miles')
+    await w.find('[aria-labelledby=lf-t] button[aria-label="Back to the album"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
+
+    // Tagging guide via ? note and back.
+    await w.find('[aria-labelledby=la-t] button[aria-label="Note on this page"]').trigger('click')
+    await flushPromises()
+    await button(w, 'Tagging guide').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?view=guide&q=Miles')
+    await w.find('[aria-labelledby=lg-t] button[aria-label="Back to the album"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
+
+    // Back to list keeps ?q=Miles and queries the backend with q=Miles.
+    await w.find('[aria-labelledby=la-t] button[aria-label="Back to the list"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/library?q=Miles')
+    expect((w.get('input[type="search"]').element as HTMLInputElement).value).toBe('Miles')
+    expect(calls.some((c) => c.url.startsWith('/api/library/albums?') && c.url.includes('q=Miles'))).toBe(true)
+  } finally {
+    w.unmount()
+  }
 })
 
 test('on the phone History rows name the change, its author and time, its pill and its tags, and carry no keys', async () => {

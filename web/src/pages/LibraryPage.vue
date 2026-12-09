@@ -22,9 +22,12 @@ import { useEditor } from '../stores/editor'
 import { useHelp } from '../stores/help'
 import { useHistory } from '../stores/history'
 import { useInbox } from '../stores/inbox'
+import { libraryQuery, useLibrary } from '../stores/library'
 import { usePlayer } from '../stores/player'
 
-const route = useRoute(), router = useRouter(), inbox = useInbox(), phone = usePhone(), editor = useEditor(), player = usePlayer(), help = useHelp(), bulk = useBulk(), history = useHistory()
+const route = useRoute(), router = useRouter(), inbox = useInbox(), library = useLibrary(), phone = usePhone(), editor = useEditor(), player = usePlayer(), help = useHelp(), bulk = useBulk(), history = useHistory()
+const albumQuery = (extra: Record<string, string> = {}) => libraryQuery(route.query, library.appliedQuery, extra)
+const listLoc = () => ({ name: 'library', query: albumQuery() })
 const list = ref<InstanceType<typeof LibList>>(), editorPanel = ref<InstanceType<typeof LibEditor>>(), tracksPanel = ref<InstanceType<typeof LibTracks>>(), phoneAskEl = ref<HTMLElement>()
 useFocusTrap(phoneAskEl, () => editor.cancelAsks(), { initialSelector: '.ask-keys .key:not(.sun)' })
 
@@ -41,7 +44,7 @@ watch(() => route.query.history, (h) => { if (h === '1') historyOpen.value = tru
 watch(id, (next) => { player.stop(); if (next) { bulk.panel = false; void editor.open(next) } else editor.close() }, { immediate: true })
 watch(() => bulk.working, (w) => { if (w && bulk.run?.kind === 'save' && !id.value) bulk.panel = true }, { immediate: true })
 watch(() => editor.album?.id, (now) => { if (now && id.value && now !== id.value) void router.replace({ name: 'album', params: { id: now }, query: route.query }) })
-watch(() => editor.gone, (gone) => { if (gone !== null) { editor.gone = null; if (gone === id.value) void router.push({ name: 'library' }) } })
+watch(() => editor.gone, (gone) => { if (gone !== null) { editor.gone = null; if (gone === id.value) void router.push(listLoc()) } })
 
 const askTitles: Record<string, string> = { split: 'Split this album?', merge: 'Merge these albums?', album_artist: 'Rename the album artist?', shared_cover: 'Change the shared cover?' }
 const askTitle = computed(() => { const w = editor.asks ?? []; return w.some((x) => x.kind === 'shared_folder') ? 'Delete these albums?' : w.some((x) => x.kind === 'delete') ? 'Delete this album?' : w.length === 1 ? (askTitles[w[0]!.kind] ?? 'Save anyway?') : 'Save anyway?' })
@@ -59,8 +62,8 @@ function leave(): boolean {
   if (bulk.panel) { bulk.panel = false; return true }
   if (bulk.selecting) { bulk.toggleSelecting(); return true }
   if (historyOpen.value) { historyOpen.value = false; return true }
-  if (albumHistory.value) { void router.push({ query: {} }); return true }
-  if (id.value) { void router.push({ name: 'library' }); return true }
+  if (albumHistory.value) { void router.push({ query: albumQuery() }); return true }
+  if (id.value) { void router.push(listLoc()); return true }
   return !!list.value?.clearRow()
 }
 const canSwitchAlbum = () => !!id.value && !bulk.selecting && !bulk.panel && !historyOpen.value
@@ -113,12 +116,12 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
 <template>
   <div v-if="phone" class="stack">
     <LibList v-if="!id"><template v-if="inbox.enabled" #caps><RouterLink class="wbtn txt inbox-cap" to="/inbox">Inbox<template v-if="inbox.info?.pending"><span class="led" :title="`${inbox.info.pending} to review`"></span><span class="sr">, {{ inbox.info.pending }} to review</span></template></RouterLink></template></LibList>
-    <section v-else-if="guide" class="win" aria-labelledby="lg-t"><div class="tb"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: {} })"><Icon name="back" /></button><h1 id="lg-t">Tagging guide</h1><span class="stripes"></span></div><div class="vscroll"><LibGuide /></div></section>
+    <section v-else-if="guide" class="win" aria-labelledby="lg-t"><div class="tb"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: albumQuery() })"><Icon name="back" /></button><h1 id="lg-t">Tagging guide</h1><span class="stripes"></span></div><div class="vscroll"><LibGuide /></div></section>
     <LibHistory v-else-if="id && albumHistory" v-model:open="historyOpenId" :album-id="id" :change-id="historyChangeId" />
     <LibPhoneField v-else-if="field" :field="field" />
     <LibEditor v-else :view="issues ? 'issues' : 'album'" @cover="coverOpen = true" />
     <div v-if="id && player.track" class="win slot" role="group" aria-label="Player"><LibTracks part="player" /></div>
-    <div v-if="help.note" class="win slot tall" role="note"><div class="lib-note"><span class="line g8"><span class="grow bold">{{ help.note.title }}</span><button type="button" class="wbtn" aria-label="Close the note" @click="help.note = null"><Icon name="close" /></button></span><p class="t2">{{ help.note.text }}</p><button v-if="!albumHistory" type="button" class="link start" @click="router.push({ query: { view: 'guide' } }); help.note = null">Tagging guide</button></div></div>
+    <div v-if="help.note" class="win slot tall" role="note"><div class="lib-note"><span class="line g8"><span class="grow bold">{{ help.note.title }}</span><button type="button" class="wbtn" aria-label="Close the note" @click="help.note = null"><Icon name="close" /></button></span><p class="t2">{{ help.note.text }}</p><button v-if="!albumHistory" type="button" class="link start" @click="router.push({ query: albumQuery({ view: 'guide' }) }); help.note = null">Tagging guide</button></div></div>
     <section v-if="editor.asks" ref="phoneAskEl" class="win slot tall" role="alertdialog" aria-modal="true" aria-labelledby="ask-t" aria-describedby="ask-d">
       <div class="tb"><span class="led warn"></span><h2 id="ask-t">{{ askTitle }}</h2><span class="stripes"></span></div>
       <div id="ask-d" class="col g10 ask-body"><p v-for="w in editor.asks" :key="w.kind">{{ w.message }}</p></div>
@@ -134,8 +137,8 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
     <LibList ref="list" class="list" :class="{ wide: !id && !historyOpen && !bulk.panel }" :current="id"><template #caps><button type="button" class="wbtn txt" :aria-pressed="bulk.selecting" @click="bulk.toggleSelecting()">Select</button><button type="button" class="wbtn txt" :aria-pressed="historyOpen" @click="historyOpen = !historyOpen">History</button></template></LibList>
     <template v-if="bulk.panel"><LibSplit label="album list" @move="moveList" /><LibBulk class="editor" /></template>
     <template v-else-if="historyOpen"><LibSplit label="album list" @move="moveList" /><LibHistory class="editor" :change-id="historyChangeId" @close="historyOpen = false" /></template>
-    <template v-else-if="id && albumHistory"><LibSplit label="album list" @move="moveList" /><LibHistory class="editor" :album-id="id" :change-id="historyChangeId" @close="router.push({ name: 'library' })" @editor="router.push({ query: {} })" /></template>
-    <template v-else-if="id"><LibSplit label="album list" @move="moveList" /><LibEditor ref="editorPanel" class="editor" @close="router.push({ name: 'library' })" @cover="coverOpen = true" @history="router.push({ query: { view: 'history' } })" /><LibSplit label="track list" @move="moveTracks" /><section class="win tracks" aria-labelledby="ld-t"><div class="tb"><h2 id="ld-t">Tracks</h2><span class="stripes"></span></div><LibTracks ref="tracksPanel" part="both" /></section></template>
+    <template v-else-if="id && albumHistory"><LibSplit label="album list" @move="moveList" /><LibHistory class="editor" :album-id="id" :change-id="historyChangeId" @close="router.push(listLoc())" @editor="router.push({ query: albumQuery() })" /></template>
+    <template v-else-if="id"><LibSplit label="album list" @move="moveList" /><LibEditor ref="editorPanel" class="editor" @close="router.push(listLoc())" @cover="coverOpen = true" @history="router.push({ query: albumQuery({ view: 'history' }) })" /><LibSplit label="track list" @move="moveTracks" /><section class="win tracks" aria-labelledby="ld-t"><div class="tb"><h2 id="ld-t">Tracks</h2><span class="stripes"></span></div><LibTracks ref="tracksPanel" part="both" /></section></template>
     <Modal v-if="editor.asks" :title="askTitle" role="alertdialog" led="warn" :closable="false" max-width="480px" describedby="ask-d" @close="editor.cancelAsks()"><div id="ask-d" class="col g10 ask-body"><p v-for="w in editor.asks" :key="w.kind">{{ w.message }}</p></div><div class="ask-keys"><button type="button" class="key" @click="editor.cancelAsks()">Cancel</button><button type="button" class="key sun" @click="editor.confirmAsks()">{{ editor.askKey }}</button></div></Modal>
   </main>
   <LibCoverDialog v-if="coverOpen" @close="coverOpen = false" />

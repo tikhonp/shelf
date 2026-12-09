@@ -246,3 +246,48 @@ func TestVacuumInto(t *testing.T) {
 		t.Fatalf("copy has %q, %v", v, err)
 	}
 }
+
+func TestFold(t *testing.T) {
+	d := dbtest.Open(t, things)
+	cases := [][2]string{
+		{"Björk", "björk"},
+		{"BJÖRK", "björk"},
+		{"Кино — Группа крови", "кино - группа крови"},
+		{"Λόγος", "λόγοσ"},
+		{"ΛΌΓΟΣ", "λόγοσ"},
+		{"Straße", "strasse"},
+		{"Guns N’ Roses", "guns n' roses"},
+		{"“Live”", `"live"`},
+	}
+	for _, tc := range cases {
+		if got := db.Fold(tc[0]); got != tc[1] {
+			t.Errorf("Fold(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+		var sqlGot string
+		if err := d.R.Get(&sqlGot, `SELECT shelf_fold(?)`, tc[0]); err != nil || sqlGot != tc[1] {
+			t.Errorf("shelf_fold(%q) = %q (%v), want %q", tc[0], sqlGot, err, tc[1])
+		}
+	}
+	var nullOut *string
+	if err := d.R.Get(&nullOut, `SELECT shelf_fold(NULL)`); err != nil || nullOut != nil {
+		t.Fatalf("shelf_fold(NULL) = %v (%v), want nil", nullOut, err)
+	}
+	if err := d.R.Get(&nullOut, `SELECT shelf_fold(42)`); err != nil || nullOut != nil {
+		t.Fatalf("shelf_fold(42) = %v (%v), want nil", nullOut, err)
+	}
+	if got := db.Fold("already folded 123"); got != "already folded 123" {
+		t.Fatalf("Fold ascii lowercase = %q", got)
+	}
+	if got := db.Fold("Miles Davis 1959"); got != "miles davis 1959" {
+		t.Fatalf("Fold ascii uppercase = %q", got)
+	}
+	if got := db.SearchTerms("  ΛΌΓΟΣ   Guns N’ Roses  λόγος "); len(got) != 4 || got[0] != "λόγοσ" || got[1] != "guns" || got[2] != "n'" || got[3] != "roses" {
+		t.Fatalf("SearchTerms = %q", got)
+	}
+	if got := db.SearchTerms(strings.Repeat("a ", 20) + "extra"); len(got) != 1 || got[0] != "a" {
+		t.Fatalf("SearchTerms cap+dedupe = %q, want [a]", got)
+	}
+	if got := db.SearchTerms("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22"); len(got) != 20 {
+		t.Fatalf("SearchTerms cap = %d, want 20", len(got))
+	}
+}

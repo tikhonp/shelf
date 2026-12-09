@@ -46,6 +46,7 @@ export function matchKey(e: KeyboardEvent, spec: Pick<KeySpec, 'key' | 'mod' | '
     if (!hasMod || e.altKey || !!spec.shift !== e.shiftKey) return false
   } else {
     if (hasMod || e.altKey) return false
+    if (spec.key.length > 1 && !!spec.shift !== e.shiftKey) return false
     if (!spec.inInput && isTyping(e)) return false
     if (!spec.inButton && (e.key === 'Enter' || e.key === ' ')) {
       const tag = (e.target as HTMLElement | null)?.tagName
@@ -55,10 +56,13 @@ export function matchKey(e: KeyboardEvent, spec: Pick<KeySpec, 'key' | 'mod' | '
   return spec.key.length === 1 ? e.key.toLowerCase() === spec.key.toLowerCase() : e.key === spec.key
 }
 
-export function useKeys(bindings: KeySpec[] | (() => KeySpec[]), options?: { enabled?: () => boolean; allowPhone?: boolean }) {
+export function useKeys(
+  bindings: KeySpec[] | (() => KeySpec[]),
+  options?: { enabled?: () => boolean; allowPhone?: boolean; allowModal?: boolean },
+) {
   const phone = usePhone()
   const onKey = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || (!options?.allowPhone && phone.value) || hasOpenModal()) return
+    if (e.defaultPrevented || (!options?.allowPhone && phone.value) || (!options?.allowModal && hasOpenModal())) return
     if (options?.enabled && !options.enabled()) return
     const list = typeof bindings === 'function' ? bindings() : bindings
     for (const spec of list) {
@@ -71,6 +75,60 @@ export function useKeys(bindings: KeySpec[] | (() => KeySpec[]), options?: { ena
   }
   onMounted(() => document.addEventListener('keydown', onKey))
   onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
+}
+
+export function useChord(
+  prefix: string,
+  resolve: (key: string, e: KeyboardEvent) => boolean | void,
+  options?: { enabled?: () => boolean; allowPhone?: boolean; timeoutMs?: number },
+) {
+  const phone = usePhone()
+  let armed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const disarm = () => {
+    armed = false
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+  const onKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || (!options?.allowPhone && phone.value) || hasOpenModal() || (options?.enabled && !options.enabled()) || e.isComposing || e.keyCode === 229) {
+      disarm()
+      return
+    }
+    if (armed) {
+      if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return
+      if (e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e) && e.key.toLowerCase() === prefix.toLowerCase()) {
+        e.preventDefault()
+        return
+      }
+      disarm()
+      if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e)) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        return
+      }
+      if (resolve(e.key.toLowerCase(), e) !== false) e.preventDefault()
+      return
+    }
+    if (e.repeat || !matchKey(e, { key: prefix })) return
+    armed = true
+    timer = setTimeout(disarm, options?.timeoutMs ?? 1200)
+    e.preventDefault()
+  }
+  onMounted(() => {
+    document.addEventListener('keydown', onKey, true)
+    window.addEventListener('pointerdown', disarm, true)
+    window.addEventListener('blur', disarm)
+  })
+  onBeforeUnmount(() => {
+    disarm()
+    document.removeEventListener('keydown', onKey, true)
+    window.removeEventListener('pointerdown', disarm, true)
+    window.removeEventListener('blur', disarm)
+  })
 }
 
 export interface ListStep<T> {
@@ -192,8 +250,31 @@ export function keyPageForRoute(name: unknown): KeyPage {
   return 'library'
 }
 
-export function keyColumns(page: KeyPage): KeyGroup[][] {
+export function pagesGroup(opts: { inbox?: boolean; downloads?: boolean } = {}): KeyGroup {
+  const showInbox = opts.inbox ?? true
+  const showDownloads = opts.downloads ?? true
+  const tabCount = 2 + (showInbox ? 1 : 0) + (showDownloads ? 2 : 0)
+  const rows: [string, ...(string | string[])[]][] = [
+    ['Previous or next page', ['Shift', '←'], ['Shift', '→']],
+    ['Library', ['P', 'L']],
+  ]
+  if (showInbox) {
+    rows.push(['Inbox', ['P', 'I']])
+    rows.push(['Memory', ['P', 'M']])
+  }
+  if (showDownloads) {
+    rows.push(['Search', ['P', 'S']])
+    rows.push(['Downloads', ['P', 'D']])
+  }
+  rows.push(['Status', ['P', 'T']])
+  rows.push(['Tab by position', ['P', `1 to ${tabCount}`]])
+  return g('Pages', ...rows)
+}
+
+export function keyColumns(page: KeyPage, opts?: { inbox?: boolean; downloads?: boolean }): KeyGroup[][] {
   const groups = keyGroupsByPage[page]
-  if (page === 'library') return [groups.slice(0, 2), groups.slice(2, 3), groups.slice(3)]
-  return groups.map((item) => [item])
+  const pages = pagesGroup(opts)
+  if (page === 'library') return [groups.slice(0, 2), [groups[2]!, groups[3]!], [groups[4]!, groups[5]!, pages]]
+  if (page === 'inbox') return [[groups[0]!, pages], [groups[1]!], [groups[2]!]]
+  return [[groups[0]!, groups[1]!], [pages]]
 }

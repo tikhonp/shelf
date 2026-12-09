@@ -1,14 +1,21 @@
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
+import type { LocationQuery } from 'vue-router'
 import { errorText, get } from '../api/client'
 import type { LibraryAlbum, LibraryCount, LibraryFilters, LibraryGenres, LibraryIndex, LibraryPage } from '../api/types'
 import type { KnownField } from '../lib/tags'
 
 export type LibrarySort = 'album' | 'artist' | 'year' | 'added'
 
+export function libraryQuery(routeQuery: LocationQuery, fallback = '', extra: Record<string, string> = {}): Record<string, string> {
+  const raw = Array.isArray(routeQuery.q) ? routeQuery.q[0] : routeQuery.q
+  const s = (typeof raw === 'string' ? raw.trim() : '') || fallback.trim()
+  return s ? { ...extra, q: s } : extra
+}
+
 export const useLibrary = defineStore('library', () => {
   const albums = shallowRef<LibraryAlbum[]>([]), total = ref(0), loading = ref(false), error = ref('')
-  const query = ref(''), filter = ref('all'), folder = ref(''), source = ref(''), type = ref(''), sort = ref<LibrarySort>('album')
+  const query = ref(''), appliedQuery = ref(''), filter = ref('all'), folder = ref(''), source = ref(''), type = ref(''), sort = ref<LibrarySort>('album')
   const filters = ref<LibraryFilters | null>(null), index = ref<LibraryIndex | null>(null), knownKeys = shallowRef<KnownField[] | null>([])
   const genres = shallowRef<LibraryCount[]>([]), genreSeparators = shallowRef<string[]>([';', '/', ',']), genresReady = ref(false)
   let controller: AbortController | null = null, timer: ReturnType<typeof setTimeout> | undefined, keysLoaded = false, keysInFlight: Promise<void> | null = null
@@ -29,7 +36,7 @@ export const useLibrary = defineStore('library', () => {
   async function fetchPage(offset: number) {
     const reqKey = currentKey()
     if (offset > 0 && reqKey !== listKey) return
-    if (offset === 0) clearTimeout(timer)
+    if (offset === 0) { clearTimeout(timer); timer = undefined; appliedQuery.value = query.value.trim() }
     controller?.abort(); const mine = (controller = new AbortController()), gen = walkGen
     loading.value = true; error.value = ''; let reloadAfter = false
     try {
@@ -45,7 +52,17 @@ export const useLibrary = defineStore('library', () => {
   const load = () => fetchPage(0), more = () => fetchPage(albums.value.length)
   const hasMore = computed(() => albums.value.length < total.value)
   const filtering = computed(() => filter.value !== 'all' || folder.value !== '' || source.value !== '' || type.value !== '')
-  const search = (text: string) => { query.value = text; clearTimeout(timer); timer = setTimeout(() => void load(), 250) }
+  const search = (text: string) => {
+    query.value = text
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      if (loaded && !loading.value && !error.value && currentKey() === listKey) return
+      void load()
+    }, 250)
+  }
+  const clearSearch = () => { query.value = ''; return load() }
+  const cancelSearch = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; query.value = appliedQuery.value } }
   const setSort = (s: LibrarySort) => { sort.value = s; void load() }
   const setFilter = (f: string, inFolder = '', fromSource = '', ofType = '') => { filter.value = f; folder.value = inFolder; source.value = fromSource; type.value = ofType; void load() }
   const clear = () => { query.value = ''; setFilter('all') }
@@ -101,5 +118,5 @@ export const useLibrary = defineStore('library', () => {
     return ended
   }
 
-  return { albums, total, loading, error, query, filter, folder, source, type, sort, filters, genres, genreSeparators, genresReady, index, knownKeys, hasMore, filtering, load, more, search, setSort, setFilter, clear, loadFilters, loadGenres, ensureGenres, refreshGenres, loadIndex, loadKeys, ensureLoaded, applyIndex }
+  return { albums, total, loading, error, query, appliedQuery, filter, folder, source, type, sort, filters, genres, genreSeparators, genresReady, index, knownKeys, hasMore, filtering, load, more, search, clearSearch, cancelSearch, setSort, setFilter, clear, loadFilters, loadGenres, ensureGenres, refreshGenres, loadIndex, loadKeys, ensureLoaded, applyIndex }
 })

@@ -8,8 +8,8 @@ import InboxAcceptance from './InboxAcceptance.vue'
 import LibTip from './LibTip.vue'
 
 defineProps<{ phone?: boolean }>()
-const emit = defineEmits<{ files: [acceptanceId?: number] }>()
-const inbox = useInbox(), d = computed(() => inbox.detail), declineTrigger = ref<HTMLButtonElement>(), declineInput = ref<HTMLInputElement>()
+const emit = defineEmits<{ files: [acceptanceId?: number, focus?: boolean] }>()
+const inbox = useInbox(), d = computed(() => inbox.detail), barEl = ref<HTMLElement>(), declineTrigger = ref<HTMLButtonElement>(), declineInput = ref<HTMLInputElement>()
 
 const canReview = computed(() => !!d.value && d.value.ops.some((op) => selectable(d.value!, op.id) && !held(d.value!, op.id)))
 const behind = computed(() => !!d.value && inbox.dirty && inbox.headSeen !== 0 && inbox.headSeen !== d.value.head)
@@ -69,7 +69,13 @@ async function declineRest() {
 }
 const accept = async () => {
   if (!inbox.canAccept) return false
-  if (await inbox.accept()) emit('files', inbox.lastAccepted?.acceptance.id)
+  const before = document.activeElement
+  const hadFocus = !!(barEl.value && before instanceof Node && barEl.value.contains(before))
+  if (await inbox.accept()) {
+    const after = document.activeElement
+    const keepInBar = !after || after === document.body || !!(barEl.value && after instanceof Node && barEl.value.contains(after))
+    emit('files', inbox.lastAccepted?.acceptance.id, hadFocus && keepInBar)
+  }
   return true
 }
 const saveValues = () => {
@@ -87,7 +93,7 @@ const droppedReason = (r: string) => (r === 'withdrawn' ? 'the proposal was with
 </script>
 
 <template>
-  <component :is="phone ? 'section' : 'div'" v-if="mode" :class="phone ? 'win slot ib-slot' : 'ib-bar'" role="region" :aria-label="mode === 'dirty' ? 'Unsaved values' : mode === 'result' ? 'Result' : 'Review'">
+  <component :is="phone ? 'section' : 'div'" v-if="mode" ref="barEl" :class="phone ? 'win slot ib-slot' : 'ib-bar'" role="region" :aria-label="mode === 'dirty' ? 'Unsaved values' : mode === 'result' ? 'Result' : 'Review'">
     <div v-if="hasStatus" class="ib-status col g8">
       <template v-if="mode === 'review'">
         <p v-if="retries.length" class="t2 sm"><strong>{{ count(retries.length, 'field') }} can be retried.</strong> {{ retrySummary }}</p>

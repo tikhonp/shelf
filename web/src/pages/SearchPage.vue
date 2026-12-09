@@ -44,7 +44,12 @@ const openIndex = computed(() => {
 watch(openIndex, (i) => { if (i >= 0) { cursor.value = i; lastOpen.value = i } }, { immediate: true })
 watch(() => search.items.length, (n) => { if (cursor.value >= n) cursor.value = n - 1 })
 
-function go(text: string) { const { q: _q, open: _o, ...rest } = route.query; void router.replace({ query: text ? { ...rest, q: text, type: search.type } : rest }) }
+function go(text: string) {
+  if (!text) { if (search.ran || search.link) search.clear(); cursor.value = -1 }
+  else if (text === q.value && search.ran === text && (!type.value || type.value === search.type)) return
+  const { q: _q, open: _o, ...rest } = route.query
+  void router.replace({ query: text ? { ...rest, q: text, type: search.type } : rest })
+}
 const open = (it: Item) => void router.push({ query: { ...route.query, open: `${it.ref.source}:${it.ref.kind}:${it.ref.id}` } })
 function closePanel() { const { open: _o, ...rest } = route.query; void router.replace({ query: rest }) }
 function setType(t: SearchType) { search.setType(t); cursor.value = -1; if (q.value) void router.replace({ query: { ...route.query, type: t } }) }

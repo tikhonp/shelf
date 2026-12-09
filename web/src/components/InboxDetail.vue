@@ -44,10 +44,11 @@ function chooseTab(next: Tab, focus = false) {
   })
 }
 function tabKey(e: KeyboardEvent, i: number) {
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
   const n = tabs.length, next = { ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key]
   if (next !== undefined) { e.preventDefault(); chooseTab(tabs[next]!.id, true) }
 }
-const openFiles = (acceptanceId?: number) => { fileChoice.value = acceptanceId ?? 'planned'; chooseTab('files', true) }
+const openFiles = (acceptanceId?: number, focus = true) => { fileChoice.value = acceptanceId ?? 'planned'; chooseTab('files', focus) }
 const focusHeading = (scroll = false) => { if (scroll) heading.value?.closest('.ib-detail')?.scrollIntoView?.({ block: 'start' }); heading.value?.focus({ preventScroll: scroll }) }
 const toggleAllFields = () => { if (!eligible.value.length) return false; inbox.selectAll(inbox.shown.length < eligible.value.length); return true }
 const toggleFold = () => { if (tab.value !== 'fields' || !groups.value.length) return false; foldAll(); return true }

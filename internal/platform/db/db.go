@@ -11,12 +11,84 @@ import (
 	"log/slog"
 	"net/url"
 	"runtime"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/pressly/goose/v3"
-	_ "modernc.org/sqlite"
+	"golang.org/x/text/cases"
+	"modernc.org/sqlite"
 )
+
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("shelf_fold", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		switch v := args[0].(type) {
+		case string:
+			return Fold(v), nil
+		case []byte:
+			return Fold(string(v)), nil
+		default:
+			return nil, nil
+		}
+	})
+}
+
+var (
+	caseFold   = cases.Fold()
+	clearASCII = func() func(string) string {
+		// Keep this punctuation map in sync with internal/modules/library/tagio/navidrome.go (clearASCII).
+		var pairs []string
+		for ascii, from := range map[string]string{"'": "‘’‛′", `"`: "＂〃ˮײ᳓″‶˶ʺ“”˝‟", "-": "‐–—−―"} {
+			for _, r := range from {
+				pairs = append(pairs, string(r), ascii)
+			}
+		}
+		return strings.NewReplacer(pairs...).Replace
+	}()
+)
+
+// Fold applies Unicode case folding and normalizes typographic quotes and dashes to ASCII.
+func Fold(s string) string {
+	upper := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return clearASCII(caseFold.String(s))
+		}
+		if c >= 'A' && c <= 'Z' {
+			upper = true
+		}
+	}
+	if !upper {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// SearchTerms folds a search query and splits it into at most 20 unique terms.
+func SearchTerms(q string) []string {
+	terms := strings.Fields(Fold(q))
+	if len(terms) > 20 {
+		terms = terms[:20]
+	}
+	out := terms[:0]
+	for _, t := range terms {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 const (
 	ReadPoolSize = 4

@@ -39,7 +39,11 @@ const onSearch = (v: string) => {
   clearTimeout(searchTimer)
   searchTimer = setTimeout(() => { searchTimer = undefined; set({ q: v }, true) }, 250)
 }
-const submitSearch = () => { clearTimeout(searchTimer); searchTimer = undefined; set({ q: searchText.value }, true) }
+const submitSearch = () => {
+  clearTimeout(searchTimer); searchTimer = undefined
+  if (searchText.value.trim() === activeQuery.value) { void inbox.loadList(); return }
+  set({ q: searchText.value }, true)
+}
 const clearSearch = () => { clearTimeout(searchTimer); searchTimer = undefined; searchText.value = ''; set({ q: '' }, true) }
 onBeforeUnmount(() => { clearTimeout(searchTimer); searchTimer = undefined })
 const albumName = computed(() => { const a = inbox.proposals.find((p) => p.album.id === inbox.filters.album || p.album.current_id === inbox.filters.album)?.album; return a ? `${a.title} · ${a.artist}` : `Album ${inbox.filters.album}` })

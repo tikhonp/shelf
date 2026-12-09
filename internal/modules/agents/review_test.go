@@ -555,7 +555,7 @@ func TestListFiltersAndSupersededOps(t *testing.T) {
 		t.Fatalf("type=%q cover=%v tag=%v", storedType, listIDs("kind=cover"), listIDs("kind=tag"))
 	}
 
-	// Text search matches album, revision title, decoded op fields and values, and escapes LIKE wildcards.
+	// Text search matches album, revision title, decoded op fields and values, and treats % and _ literally.
 	rnbID := proposeOps(t, r, "Genre update", base, []Op{
 		{ID: "g-rnb", Type: "tag", Field: "genre", Tracks: []OpTrack{{TrackID: 1, Values: []string{"R&B", "Drum & Bass"}}}},
 	})
@@ -582,6 +582,25 @@ func TestListFiltersAndSupersededOps(t *testing.T) {
 	}
 	if ids := listIDs("q=%25_"); len(ids) != 0 {
 		t.Fatalf("q=%%_ should not act as wildcard: %v", ids)
+	}
+
+	// Text search folds Unicode case (including Greek final sigma) and typographic quotes and dashes across titles and op values.
+	unicodeID := proposeOps(t, r, "Кино — Группа крови", base, []Op{
+		{ID: "g-uni", Type: "tag", Field: "artist", Tracks: []OpTrack{{TrackID: 1, Values: []string{"Björk", "Guns N’ Roses", "Λόγος"}}}},
+	})
+	for _, tc := range []struct{ name, query string }{
+		{"lowercase cyrillic", "q=%D0%BA%D0%B8%D0%BD%D0%BE"},
+		{"uppercase cyrillic", "q=%D0%9A%D0%A0%D0%9E%D0%92%D0%98"},
+		{"ascii dash vs em dash", "q=%D0%BA%D0%B8%D0%BD%D0%BE+-+%D0%B3%D1%80%D1%83%D0%BF%D0%BF%D0%B0"},
+		{"lowercase accented", "q=bj%C3%B6rk"},
+		{"uppercase accented", "q=BJ%C3%96RK"},
+		{"ascii apostrophe", "q=guns+n%27+roses"},
+		{"uppercase greek final sigma", "q=%CE%9B%CE%8C%CE%93%CE%9F%CE%A3"},
+		{"lowercase greek final sigma", "q=%CE%BB%CF%8C%CE%B3%CE%BF%CF%82"},
+	} {
+		if ids := listIDs(tc.query); !slices.Equal(ids, []int64{unicodeID}) {
+			t.Fatalf("%s (%s): %v, want [%d]", tc.name, tc.query, ids, unicodeID)
+		}
 	}
 }
 

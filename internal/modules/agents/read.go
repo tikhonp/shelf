@@ -15,8 +15,6 @@ import (
 	"github.com/tikhonp/shelf/internal/platform/db"
 )
 
-var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
 type eventRow struct {
 	ID         int64   `db:"id"`
 	At         db.Time `db:"at"`
@@ -449,22 +447,14 @@ func (m *Module) listProposals(c *echo.Context) error {
 			args = append(args, kind, kind)
 		}
 	}
-	if search := strings.TrimSpace(c.QueryParam("q")); search != "" {
-		terms := strings.Fields(search)
-		if len(terms) > 20 {
-			terms = terms[:20]
-		}
-		for _, w := range terms {
-			pat := "%" + likeEscaper.Replace(w) + "%"
-			q += ` AND (p.title LIKE ? ESCAPE '\' OR p.artist LIKE ? ESCAPE '\' OR p.folder LIKE ? ESCAPE '\' OR r.title LIKE ? ESCAPE '\' OR c.name LIKE ? ESCAPE '\'` +
-				` OR EXISTS(SELECT 1 FROM json_each(r.ops) op WHERE json_extract(op.value, '$.field') LIKE ? ESCAPE '\'` +
-				` OR json_extract(op.value, '$.tag_key') LIKE ? ESCAPE '\'` +
-				` OR json_extract(op.value, '$.action') LIKE ? ESCAPE '\'` +
-				` OR (json_type(op.value, '$.tracks')='array' AND EXISTS(SELECT 1 FROM json_each(op.value, '$.tracks') tr` +
-				` WHERE json_type(tr.value, '$.values')='array' AND EXISTS(SELECT 1 FROM json_each(tr.value, '$.values') val` +
-				` WHERE val.type='text' AND val.value LIKE ? ESCAPE '\')))))`
-			args = append(args, pat, pat, pat, pat, pat, pat, pat, pat, pat)
-		}
+	for _, w := range db.SearchTerms(c.QueryParam("q")) {
+		// Terms from db.SearchTerms never contain whitespace, so char(10) prevents cross-field matches.
+		q += ` AND (instr(shelf_fold(p.title || char(10) || p.artist || char(10) || p.folder || char(10) || r.title || char(10) || c.name), ?)>0` +
+			` OR EXISTS(SELECT 1 FROM json_each(r.ops) op WHERE instr(shelf_fold(coalesce(json_extract(op.value, '$.field'), '') || char(10) || coalesce(json_extract(op.value, '$.tag_key'), '') || char(10) || coalesce(json_extract(op.value, '$.action'), '')), ?)>0` +
+			` OR (json_type(op.value, '$.tracks')='array' AND EXISTS(SELECT 1 FROM json_each(op.value, '$.tracks') tr` +
+			` WHERE json_type(tr.value, '$.values')='array' AND EXISTS(SELECT 1 FROM json_each(tr.value, '$.values') val` +
+			` WHERE val.type='text' AND instr(shelf_fold(val.value), ?)>0)))))`
+		args = append(args, w, w, w)
 	}
 	if current(c).ID != 0 {
 		if after > 0 {

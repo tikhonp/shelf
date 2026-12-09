@@ -96,7 +96,7 @@ onBeforeUnmount(() => { window.removeEventListener('beforeunload', onBeforeUnloa
   <div v-else-if="phone" class="stack">
     <InboxDetail v-if="id" :key="id" ref="proposal" phone @close="close" />
     <div v-if="id && help.note" class="win slot tall" role="note"><div class="lib-note"><span class="tip-head"><span class="grow bold">{{ help.note.title }}</span><button type="button" class="wbtn" aria-label="Close the note" @click="help.note = null"><Icon name="close" /></button></span><p class="t2">{{ help.note.text }}</p></div></div>
-    <InboxBar v-if="id" :key="id" phone @files="proposal?.openFiles($event)" />
+    <InboxBar v-if="id" :key="id" phone @files="(aid, focus) => proposal?.openFiles(aid, focus)" />
     <InboxList v-else ref="list" />
   </div>
   <main v-else v-vars="widths" class="lib-main ib-page">

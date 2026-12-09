@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { LibraryAlbum } from '../api/types'
 import { usePhone, usePopup } from '../lib/async'
@@ -47,7 +47,7 @@ usePopup(menu, (t) => !!pop.value?.contains(t) || !!(t as HTMLElement | null)?.c
 
 const firstIndex = computed(() => library.index && !library.index.ready && !library.albums.length)
 const none = computed(() => !library.loading && !library.error && !library.albums.length && !firstIndex.value)
-const noneWords = computed(() => { const q = library.query.trim(); return q ? (library.filtering ? `Nothing under ${filterName.value} matches "${q}".` : `Nothing matches "${q}".`) : library.filtering ? `Nothing under ${filterName.value}.` : 'The music folder holds no albums.' })
+const noneWords = computed(() => { const q = library.appliedQuery; return q ? (library.filtering ? `Nothing under ${filterName.value} matches "${q}".` : `Nothing matches "${q}".`) : library.filtering ? `Nothing under ${filterName.value}.` : 'The music folder holds no albums.' })
 
 watch([() => props.current, () => library.albums], () => {
   if (props.current) {
@@ -57,7 +57,7 @@ watch([() => props.current, () => library.albums], () => {
     row.value = library.albums.length - 1
   }
 }, { immediate: true })
-const open = (a: LibraryAlbum) => router.push({ name: 'album', params: { id: a.id } })
+const open = (a: LibraryAlbum) => router.push({ name: 'album', params: { id: a.id }, query: library.appliedQuery ? { q: library.appliedQuery } : undefined })
 function step(by: -1 | 1, switchOpen: boolean): boolean {
   const openIndex = props.current ? library.albums.findIndex((a) => a.id === props.current) : -1
   const res = stepList(library.albums, by, { openIndex, cursor: row.value, lastOpenIndex: lastOpen.value, switchOpen })
@@ -86,13 +86,35 @@ const albumRows = computed(() => library.albums.map((a) => ({
   line: [a.artist, a.year || ''].filter(Boolean).join(' · '),
   lit: a.lamp && a.issues.some((i) => !isGuide(i.kind)),
 })))
+const syncRouteQuery = (text: string) => {
+  if (route.name !== 'library' && route.name !== 'album') return
+  const next = text.trim(), cur = typeof route.query.q === 'string' ? route.query.q : undefined
+  if ((next || undefined) === cur) return
+  const { q: _q, ...rest } = route.query
+  void router.replace({ query: next ? { ...rest, q: next } : rest })
+}
+const submitSearch = () => { syncRouteQuery(library.query); void library.load() }
+const clearSearch = () => { syncRouteQuery(''); void library.clearSearch() }
 const asked = () => (typeof route.query.q === 'string' ? route.query.q : undefined)
-watch(asked, (q) => { if (q !== undefined) library.search(q) })
+const queryDiffers = (q: string) => q.trim() !== library.query.trim() || q.trim() !== library.appliedQuery
+watch(() => library.appliedQuery, syncRouteQuery)
+watch(asked, (q) => {
+  if (q === undefined) { if ((route.name === 'library' || route.name === 'album') && library.appliedQuery) syncRouteQuery(library.appliedQuery); return }
+  if (!queryDiffers(q)) return
+  library.query = q
+  void library.load()
+})
 onMounted(() => {
   const q = asked()
-  if (q !== undefined && q !== library.query) { library.query = q; void Promise.allSettled([library.load(), library.loadFilters(), library.loadIndex()]); return }
+  if (q !== undefined && queryDiffers(q)) {
+    library.query = q
+    void Promise.allSettled([library.load(), library.loadFilters(), library.loadIndex()])
+    return
+  }
+  if (q === undefined && library.appliedQuery) syncRouteQuery(library.appliedQuery)
   void library.ensureLoaded()
 })
+onBeforeUnmount(() => library.cancelSearch())
 </script>
 
 <template>
@@ -104,7 +126,7 @@ onMounted(() => {
       <slot name="caps" />
     </div>
     <div class="top pad">
-      <SearchField ref="searchEl" :model-value="library.query" label="Search the library" :placeholder="phone ? 'Album or artist' : 'Search'" @update:model-value="library.search($event)">
+      <SearchField ref="searchEl" :model-value="library.query" label="Search the library" :placeholder="phone ? 'Album or artist' : 'Search'" @update:model-value="library.search($event)" @submit="submitSearch" @clear="clearSearch">
         <template #after>
           <button v-if="!phone" type="button" class="key srcbtn tall" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell">{{ filterName }}</span><Icon name="chevron" /></button>
         </template>
@@ -122,7 +144,7 @@ onMounted(() => {
 
     <div v-if="firstIndex" class="state"><div class="lcd tight"><div class="line g10"><span class="lcd-big num">{{ library.index?.read ?? 0 }}</span><span class="lcd-l">FILES READ</span></div></div><p class="t2 center">Shelf is reading the music folder for the first time. Albums appear here when it ends.</p></div>
     <div v-else-if="library.error" class="state"><p class="bad-text">{{ library.error }}</p><button type="button" class="key block" @click="library.load()">Try again</button></div>
-    <div v-else-if="none" class="state"><div class="lcd lcd-state"><div class="lcd-big">NO ALBUMS</div><div v-if="library.filtering" class="lcd-l">FILTER: {{ filterName.toUpperCase() }}</div></div><p class="t2 center">{{ noneWords }}</p><button v-if="library.filtering || library.query" type="button" class="key block" @click="library.clear()">Clear filter and search</button></div>
+    <div v-else-if="none" class="state"><div class="lcd lcd-state"><div class="lcd-big">NO ALBUMS</div><div v-if="library.filtering" class="lcd-l">FILTER: {{ filterName.toUpperCase() }}</div></div><p class="t2 center">{{ noneWords }}</p><button v-if="library.filtering || library.appliedQuery" type="button" class="key block" @click="library.clear()">Clear filter and search</button></div>
 
     <div v-else-if="phone" class="rows list-phone" role="list" aria-label="Albums">
       <div v-for="{ a, tape, cover, line, lit } in albumRows" :key="a.id" class="row lib-prow" role="listitem">

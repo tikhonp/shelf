@@ -159,6 +159,28 @@ test('validates combined genre tags per segment and replaces only the flagged se
   w.unmount()
 })
 
+test('keeps caret on a replaced non-final segment so ArrowDown targets it immediately', async () => {
+  const { w, val } = mountGenre('jazz; po')
+  await flushPromises()
+  const input = w.get('input')
+
+  // Clicking the hint fix for the first segment keeps the caret at the end of "Jazz", not at the end of "po".
+  await w.get('.genre-hint button.link').trigger('click')
+  await flushPromises()
+  expect(val.value).toBe('Jazz; po')
+  expect(w.find('[role="listbox"]').exists()).toBe(false)
+  expect(input.element.selectionStart).toBe(4)
+
+  // Pressing ArrowDown right away opens suggestions for "Jazz", not "po".
+  await input.trigger('keydown', { key: 'ArrowDown' })
+  expect(w.findAll('[role="option"]').map((o) => o.text())).toEqual(['Jazz30', 'Jazz-Rock14'])
+  await input.trigger('keydown', { key: 'ArrowDown' })
+  await input.trigger('keydown', { key: 'Enter' })
+  expect(val.value).toBe('Jazz-Rock; po')
+  expect(input.element.selectionStart).toBe(9)
+  w.unmount()
+})
+
 test('teleports dropdown into .rs, preserves focus on listbox mousedown, and keeps ARIA clean', async () => {
   const { w } = mountGenre('jazz rock')
   await flushPromises()

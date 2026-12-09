@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { errorText, get } from '../api/client'
 import type { LibraryIssue, Suggestion } from '../api/types'
 import { usePhone } from '../lib/async'
@@ -12,7 +12,7 @@ import { currentValues, fieldView, isGuide, issueDetail, issueName, keyTarget, k
 import { useDownloads } from '../stores/downloads'
 import { useEditor } from '../stores/editor'
 import { useHelp } from '../stores/help'
-import { useLibrary } from '../stores/library'
+import { libraryQuery, useLibrary } from '../stores/library'
 import AlbumProposals from './AlbumProposals.vue'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
@@ -25,7 +25,8 @@ import Modal from './Modal.vue'
 
 defineProps<{ view?: 'album' | 'issues' }>()
 defineEmits<{ close: []; cover: []; history: [] }>()
-const phone = usePhone(), editor = useEditor(), downloads = useDownloads(), help = useHelp(), library = useLibrary(), router = useRouter()
+const phone = usePhone(), editor = useEditor(), downloads = useDownloads(), help = useHelp(), library = useLibrary(), route = useRoute(), router = useRouter()
+const albumQuery = (extra: Record<string, string> = {}) => libraryQuery(route.query, library.appliedQuery, extra)
 const all = ref(false), long = ref<TagRow | null>(null), longText = ref(''), longOffers = ref<Suggestion[]>([]), longErr = ref('')
 const known = computed(() => library.knownKeys), adding = ref(false), newKey = ref(''), newValue = ref('')
 const resetAdd = () => { adding.value = false; newKey.value = ''; newValue.value = '' }
@@ -75,7 +76,7 @@ defineExpose({ toggleAll: () => (all.value = !all.value) })
 
 <template>
   <section v-if="phone && view === 'issues'" class="win" aria-labelledby="li-t">
-    <div class="tb"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: {} })"><Icon name="back" /></button><h1 id="li-t">Issues</h1><span class="stripes"></span></div>
+    <div class="tb"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: albumQuery() })"><Icon name="back" /></button><h1 id="li-t">Issues</h1><span class="stripes"></span></div>
     <div v-if="editor.album" class="vscroll">
       <div class="iss-head"><Cover :url="editor.coverUrl" :size="46" /><div class="two"><span class="ttl"><span class="ell">{{ editor.album.title }}</span></span><span class="sub ell">{{ editor.album.artist }}</span></div></div>
       <section v-for="i in issues" :key="i.kind" class="smod">
@@ -88,7 +89,7 @@ defineExpose({ toggleAll: () => (all.value = !all.value) })
 
   <section v-else class="win" :aria-labelledby="phone ? 'la-t' : 'ld-e'">
     <div class="tb">
-      <template v-if="phone"><button type="button" class="wbtn" aria-label="Back to the list" @click="router.push({ name: 'library' })"><Icon name="back" /></button><h1 id="la-t">Album</h1><span class="stripes"></span><button v-if="editor.album" type="button" class="wbtn txt" @click="router.push({ query: { view: 'history' } })">History</button><button v-if="editor.album" type="button" class="wbtn txt" :disabled="!!editor.saving || !!editor.deleting" @click="editor.remove()">Delete</button><button type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="help.note = help.note ? null : { title: 'Album', text: scopeNote }">?</button></template>
+      <template v-if="phone"><button type="button" class="wbtn" aria-label="Back to the list" @click="router.push({ name: 'library', query: albumQuery() })"><Icon name="back" /></button><h1 id="la-t">Album</h1><span class="stripes"></span><button v-if="editor.album" type="button" class="wbtn txt" @click="router.push({ query: albumQuery({ view: 'history' }) })">History</button><button v-if="editor.album" type="button" class="wbtn txt" :disabled="!!editor.saving || !!editor.deleting" @click="editor.remove()">Delete</button><button type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="help.note = help.note ? null : { title: 'Album', text: scopeNote }">?</button></template>
       <template v-else><h2 id="ld-e">Editor</h2><span class="stripes"></span><button type="button" class="rocker mini" role="switch" :aria-checked="all" @click="all = !all"><span class="rk" aria-hidden="true"><span class="rk-case"><span class="rk-paddle"></span></span></span><span class="rk-name">All fields</span></button><button type="button" class="wbtn txt" aria-pressed="false" @click="$emit('history')">History</button><button v-if="editor.album" type="button" class="wbtn txt" :disabled="!!editor.saving || !!editor.deleting" @click="editor.remove()">Delete</button><button type="button" class="wbtn" aria-label="Close the editor" @click="$emit('close')"><Icon name="close" /></button></template>
     </div>
 
@@ -116,7 +117,7 @@ defineExpose({ toggleAll: () => (all.value = !all.value) })
               <p v-if="editor.album.source.id || downloads.enabled" class="sub lib-from"><span>{{ sourceWords(editor.album.source) }}</span><span v-if="editor.album.source.recorded" class="ell" :title="editor.album.source.recorded">Recorded in {{ editor.album.source.recorded }}</span><RouterLink v-if="downloads.enabled && editor.album.source.by === 'download' && editor.album.source.download_id" :to="`/downloads/${editor.album.source.download_id}`">Download {{ editor.album.source.download_id }}</RouterLink><a v-if="editor.album.source.link" :href="editor.album.source.link" target="_blank" rel="noreferrer">Open on {{ editor.album.source.name }}</a></p>
             </div>
           </div>
-          <button v-if="issues.length" type="button" class="lib-irow gap" @click="router.push({ query: { view: 'issues' } })"><span class="led iss"></span><span>{{ count(issues.length, 'issue') }}</span><Icon name="next" /></button>
+          <button v-if="issues.length" type="button" class="lib-irow gap" @click="router.push({ query: albumQuery({ view: 'issues' }) })"><span class="led iss"></span><span>{{ count(issues.length, 'issue') }}</span><Icon name="next" /></button>
         </template>
         <AlbumProposals :album-id="editor.album.id" />
         <div v-for="u in editor.suggestions?.unavailable ?? []" :key="u.source" class="note note-gap"><span class="led warn"></span><span class="bold grow">{{ u.message || `${u.source} doesn't answer` }}</span></div>
@@ -128,7 +129,7 @@ defineExpose({ toggleAll: () => (all.value = !all.value) })
           <div v-for="f in mainFields" :key="f.field" class="pf">
             <button v-if="f.flag" type="button" class="pf-flag rocker" :class="{ mixed: fView(f).mixed }" role="switch" :aria-checked="flagOn(f)" :aria-label="f.label" @click="editor.edit(f.field, flagOn(f) ? [] : ['1'])"><span class="two"><span class="pf-l"><span v-if="fView(f).staged" class="led stg" role="img" aria-label="Staged"></span>{{ f.label }}</span><span class="pf-v" :class="{ none: fView(f).mixed }">{{ fView(f).mixed ? 'Mixed' : flagOn(f) ? 'On' : 'Off' }}</span></span><span class="rk" aria-hidden="true">ON<span class="rk-case"><span class="rk-paddle"></span></span>OFF</span></button>
             <div v-else-if="locked(f)" class="pf-open still"><span class="two"><span class="pf-l">{{ f.label }}</span><span class="pf-v none">{{ shown(f) }}</span></span><Icon name="lock" /></div>
-            <button v-else type="button" class="pf-open" :aria-label="`Edit ${f.label}, now ${shown(f)}`" @click="router.push({ query: { field: f.field } })"><span class="two"><span class="pf-l"><span v-if="fView(f).staged" class="led stg" role="img" aria-label="Staged"></span>{{ f.label }}</span><span class="pf-v" :class="{ none: fView(f).mixed || !fView(f).values.length }">{{ shown(f) }}</span></span><Icon name="next" /></button>
+            <button v-else type="button" class="pf-open" :aria-label="`Edit ${f.label}, now ${shown(f)}`" @click="router.push({ query: albumQuery({ field: f.field }) })"><span class="two"><span class="pf-l"><span v-if="fView(f).staged" class="led stg" role="img" aria-label="Staged"></span>{{ f.label }}</span><span class="pf-v" :class="{ none: fView(f).mixed || !fView(f).values.length }">{{ shown(f) }}</span></span><Icon name="next" /></button>
             <p v-if="editor.refusedOn(f.field)" class="lf-note refused" role="alert"><span class="led bad" aria-hidden="true"></span><span>Not saved: {{ editor.refusedOn(f.field) }}</span></p>
             <div v-if="best(f)" class="sugs"><LibSug :s="best(f)!" @use="editor.take(best(f)!, !!f.multi)" /></div>
           </div>

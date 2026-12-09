@@ -10,7 +10,7 @@ let composing = false
 
 const onInput = (e: Event) => { if (!composing && !(e as InputEvent).isComposing) emit('update:modelValue', (e.target as HTMLInputElement).value) }
 const onCompEnd = (e: CompositionEvent) => { composing = false; emit('update:modelValue', (e.target as HTMLInputElement).value) }
-const onEnter = (e: KeyboardEvent) => { if (!composing && !e.isComposing) { e.preventDefault(); emit('submit') } }
+const onEnter = (e: KeyboardEvent) => { if (!composing && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); emit('submit') } }
 const clear = () => { emit('update:modelValue', ''); emit('clear'); inputEl.value?.focus() }
 defineExpose({ focus: () => inputEl.value?.focus() })
 </script>

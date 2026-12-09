@@ -17,6 +17,7 @@ function drag(e: PointerEvent) {
 }
 const up = () => (from = null)
 function key(e: KeyboardEvent) {
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
   if (e.key === 'ArrowLeft') emit('move', -20)
   if (e.key === 'ArrowRight') emit('move', 20)
 }

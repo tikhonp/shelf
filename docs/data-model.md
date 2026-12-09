@@ -156,7 +156,7 @@ Rules:
 - A file is read again when its size or mtime changes, or when `rules` or `version` differ from the running ones. A file that can't be read keeps its `error` and no `album_id`.
 - `first_seen` is the file's mtime when the index first saw it. A later read keeps it, so "date added" doesn't move with a retag.
 - An album is one `(folder, nd_id)` pair. Each walk writes every album it found and deletes the rest, and an unchanged pair keeps its row ID. A walk that finds the same albums as the last one writes nothing.
-- `kinds` lists the issue kinds between commas, so the filter matches `,kind,`. `search` is the title, artist and folder, lowercased with typographic quotes and dashes made plain.
+- `kinds` lists the issue kinds between commas, so the filter matches `,kind,`. `search` is the title, artist, and folder, Unicode case-folded with typographic quotes and dashes made plain. Queries fold stored values through `shelf_fold` and match up to 20 whitespace-separated terms literally.
 - `library_state` holds one row, `navidrome_config`, with the tag settings last read from Navidrome as JSON.
 
 `00002_changes.sql`, with columns from `00003_covers.sql` and `00005_cover_descriptions.sql`, holds every tag write and every delete. Unlike the index, the files can't rebuild it. `00006_runs.sql` below adds `parent` to `library_changes`, and `00007_deletes.sql` builds the table again to add the kind `delete`, with foreign keys off so the old table's drop deletes nothing, and the ID sequence kept.

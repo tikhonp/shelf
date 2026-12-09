@@ -1,13 +1,34 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { keyColumns, keyPageForRoute } from '../lib/keys'
+import { keyColumns, keyPageForRoute, useKeys } from '../lib/keys'
+import { useDownloads } from '../stores/downloads'
 import { useHelp } from '../stores/help'
+import { useInbox } from '../stores/inbox'
 import LibGuide from './LibGuide.vue'
 import Modal from './Modal.vue'
 
-const help = useHelp(), route = useRoute()
-const cols = computed(() => keyColumns(keyPageForRoute(route.name)))
+const help = useHelp(), route = useRoute(), inbox = useInbox(), downloads = useDownloads()
+const bodyEl = ref<HTMLElement>()
+const cols = computed(() => keyColumns(keyPageForRoute(route.name), { inbox: !!inbox.enabled, downloads: !!downloads.enabled }))
+
+const onlyHelpModal = () => {
+  if (!help.sheet) return false
+  const modals = document.querySelectorAll('[aria-modal="true"], dialog[open]')
+  return modals.length === 1 && modals[0]?.getAttribute('aria-labelledby') === 'dk-t' && !modals[0].closest('[inert]')
+}
+
+useKeys(
+  [
+    { key: '?', run: (e) => { if (!e.repeat) help.sheet = help.sheet === 'keys' ? null : 'keys' } },
+    { key: 'g', run: (e) => { if (!e.repeat) help.sheet = help.sheet === 'guide' ? null : 'guide' } },
+  ],
+  { allowModal: true, enabled: onlyHelpModal },
+)
+
+watch(() => help.sheet, () => {
+  if (bodyEl.value) bodyEl.value.scrollTop = 0
+})
 </script>
 
 <template>
@@ -18,7 +39,7 @@ const cols = computed(() => keyColumns(keyPageForRoute(route.name)))
         <button type="button" role="radio" :aria-checked="help.sheet === 'keys'" @click="help.sheet = 'keys'">Keyboard</button>
       </div>
     </div>
-    <div class="help-body">
+    <div ref="bodyEl" class="help-body">
       <LibGuide v-if="help.sheet === 'guide'" />
       <div v-else class="help-keys">
         <div v-for="(col, n) in cols" :key="n" class="col">

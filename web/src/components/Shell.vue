@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { sourceLamp, useNow, usePhone } from '../lib/async'
 import { ago, clock } from '../lib/format'
-import { useKeys } from '../lib/keys'
+import { useChord, useKeys } from '../lib/keys'
 import { useBulk } from '../stores/bulk'
 import { useDownloads } from '../stores/downloads'
 import { useEvents } from '../stores/events'
@@ -16,7 +16,7 @@ import { useTheme } from '../stores/theme'
 import HelpModal from './HelpModal.vue'
 import Icon, { type IconName } from './Icon.vue'
 
-const route = useRoute(), phone = usePhone(), now = useNow(), sources = useSources(), downloads = useDownloads(), status = useStatus()
+const route = useRoute(), router = useRouter(), phone = usePhone(), now = useNow(), sources = useSources(), downloads = useDownloads(), status = useStatus()
 const events = useEvents(), theme = useTheme(), settings = useSettings(), help = useHelp(), bulk = useBulk(), inbox = useInbox()
 
 const tabs = computed<{ to: string; label: string; icon: IconName }[]>(() => [
@@ -42,10 +42,42 @@ const lamps = computed(() => [
 ])
 const lampWords = computed(() => lamps.value.map((l) => l.title).join(', '))
 
+function stepPage(delta: -1 | 1): boolean {
+  const list = tabs.value
+  if (list.length < 2) return false
+  const cur = list.findIndex((t) => isOn(t.to))
+  const next = list[((cur < 0 ? 0 : cur) + delta + list.length) % list.length]!
+  if (route.path !== next.to) void router.push(next.to)
+  return true
+}
+
+function pageTarget(k: string): string | null {
+  if (k >= '1' && k <= '9') {
+    const idx = Number(k) - 1
+    return idx < tabs.value.length ? tabs.value[idx]!.to : ''
+  }
+  if (k === 'l') return '/library'
+  if (k === 'i') return inbox.enabled ? '/inbox' : ''
+  if (k === 'm') return inbox.enabled ? '/inbox/memory' : ''
+  if (k === 's') return downloads.enabled ? '/search' : ''
+  if (k === 'd') return downloads.enabled ? '/downloads' : ''
+  if (k === 't') return '/status'
+  return null
+}
+
 useKeys([
-  { key: '?', run: () => { help.sheet = 'keys' } },
-  { key: 'g', run: () => { help.sheet = 'guide' } },
+  { key: '?', run: (e) => { if (!e.repeat) help.sheet = 'keys' } },
+  { key: 'g', run: (e) => { if (!e.repeat) help.sheet = 'guide' } },
+  { key: 'ArrowLeft', shift: true, run: () => stepPage(-1) },
+  { key: 'ArrowRight', shift: true, run: () => stepPage(1) },
 ])
+
+useChord('p', (k) => {
+  const target = pageTarget(k)
+  if (target === null) return false
+  if (target && route.path !== target) void router.push(target)
+  return true
+})
 
 onMounted(() => { events.connect(); void Promise.allSettled([status.check(), bulk.check(), inbox.detect()]) })
 onBeforeUnmount(() => { events.disconnect(); help.sheet = null })

@@ -134,3 +134,51 @@ test('in-flight pagination does not append stale results after a new query is ty
     vi.useRealTimers()
   }
 })
+
+test('load and clearSearch run immediately and trailing whitespace skips redundant reloads', async () => {
+  vi.useFakeTimers()
+  try {
+    const urls: string[] = []
+    const album = (id: number): LibraryPage['albums'][number] => ({ id, folder: `f/${id}`, title: `Album ${id}`, artist: 'A', year: 2020, tracks: 1, duration: 100, size: 1000, added_at: '2026-01-01T00:00:00Z', quality: 'FLAC 16/44.1', navidrome_id: '', has_mbid: false, source: { id: '', name: '' }, cover_v: '', lamp: false, issues: [] })
+    stubApi({
+      '/api/library/albums': (url: string): LibraryPage => {
+        urls.push(url)
+        return { albums: [album(1)], total: 1, limit: 100, offset: 0 }
+      },
+    })
+
+    const store = useLibrary()
+    await store.load()
+    urls.length = 0
+
+    store.search('two')
+    await store.load()
+    expect(urls).toHaveLength(1)
+    expect(urls[0]).toContain('q=two')
+    expect(store.appliedQuery).toBe('two')
+
+    await vi.advanceTimersByTimeAsync(300)
+    expect(urls).toHaveLength(1)
+
+    store.search('two ')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(urls).toHaveLength(1)
+    expect(store.query).toBe('two ')
+
+    store.search('three')
+    store.cancelSearch()
+    expect(store.query).toBe('two')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(urls).toHaveLength(1)
+
+    store.search('')
+    await store.clearSearch()
+    expect(urls).toHaveLength(2)
+    expect(urls[1]).not.toContain('q=')
+    expect(store.appliedQuery).toBe('')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(urls).toHaveLength(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})

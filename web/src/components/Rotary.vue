@@ -20,6 +20,7 @@ const activeIdx = computed(() => Math.max(0, at.value))
 const turn = () => emit('update:modelValue', props.options[(activeIdx.value + 1) % props.options.length]!.id)
 
 function onKey(e: KeyboardEvent, i: number) {
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
   const n = props.options.length
   const next = { ArrowRight: (i + 1) % n, ArrowDown: (i + 1) % n, ArrowLeft: (i + n - 1) % n, ArrowUp: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key]
   if (next === undefined) return

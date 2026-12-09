@@ -122,7 +122,7 @@ The canvas boards are copied into [boards/album-history](boards/album-history). 
 
 ## Direction
 
-The look is a recording studio built around a British mixing console: blue-grey modules, ivory push buttons, red and blue knobs, lamps, small displays and a little wood. The look is only visual. UI text uses the glossary words in `CLAUDE.md` and never names the studio, so there is no "tape machine", "rack", "lathe" or "master" on screen.
+The look is a recording studio built around a British mixing console: blue-grey modules, ivory push buttons, red and blue knobs, lamps, small displays and a little wood. The look is only visual. UI text uses the glossary words in `AGENTS.md` and never names the studio, so there is no "tape machine", "rack", "lathe" or "master" on screen.
 
 - The phone comes first for search and download. The desktop uses the same parts with more room.
 - Night is the default theme. Day is a switch, and the app keeps the choice in `localStorage`.
@@ -221,7 +221,7 @@ Quality labels look like masking tape. The words always name the quality, and th
 
 ## Lists
 
-- Desktop lists share one keyboard module (`web/src/lib/keys.ts`). Up and Down arrows, or `K` and `J`, move the row cursor when no panel is open and switch to the previous or next item when a detail panel is open. `Enter` opens the highlighted row, `/` focuses search on Search, Library, and Inbox, and `Esc` closes popups or forms, blurs an active input, closes the open panel, or clears the row cursor in turn. Clicking a title also opens the panel.
+- Desktop lists share one keyboard module (`web/src/lib/keys.ts`). Up and Down arrows, or `K` and `J`, move the row cursor when no panel is open and switch to the previous or next item when a detail panel is open. `Enter` opens the highlighted row, `/` focuses search on Search, Library, and Inbox, and `Esc` closes popups or forms, blurs an active input, closes the open panel, or clears the row cursor in turn. `Shift` with Left or Right arrow cycles across enabled main pages, and `P` followed by `L`, `I`, `M`, `S`, `D`, `T`, or a tab position from `1` to `5` jumps directly to that page. Clicking a title also opens the panel.
 - The columns follow the type. Albums show cover, album, tracks, length, quality, status, download and link. Track rows leave out the count. Artists show a round picture and the number of releases, and an open button takes the place of download. Playlists show tracks, length and quality. While a panel is open, the grid drops tracks, length and link (`.g-res-n`).
 - Download on a row uses the default format, and the caret next to it picks another one. Both follow the item's quality, as on the album.
 - A phone row has the cover, two or three lines and one 46px button. The button queues the item in the default format and then shows its state.
@@ -246,7 +246,7 @@ The canvas boards are `project/Lib-*.dc.html`, styled by `project/retro.css` and
 - The Save bar sits at the foot of the Editor on the desktop. On the phone it takes a slot above the tab bar, and so does the player. The desktop player sits at the foot of the track list. Both players appear only while a track plays.
 - Select and History are caps in the Library title bar, and the bulk run and History open beside the album list. The phone has neither. An album's own History opens on both, from a History cap in the Editor's title bar on the desktop and in the album's title bar on the phone. On the phone the Inbox links an accepted change to its album's History. When the index no longer has the album, the Inbox names the change without a link, as "Change 84 is in History on a desktop".
 - Dividers (`.lib-split`) resize the panels by dragging or with the left and right arrows. Below 1100px the panels stack and the dividers go.
-- The desktop Inbox uses the same row of panels (`.lib-main`) and the same `SearchField` above the state rotary as Library and Search, so each panel fits the window and scrolls by itself.
+- The desktop Inbox uses the same row of panels (`.lib-main`) and the same `SearchField` above the state rotary as Library and Search, so each panel fits the window and scrolls by itself. On Library, Inbox, and Search, `SearchField` submits on Enter, resets and keeps focus on Clear, clears when emptied, keeps trailing spaces while typing, and keeps `?q=` in sync with the address. On Library and Inbox, Enter reloads immediately and Clear reloads the unfiltered list; on Search, Enter retries failed searches and Clear returns to the idle state.
 - The filter menu shows how many albums each entry holds. Its groups are Show, Issues, Guide, Sources, Release type and Folders, each shown when it has entries.
 - A phone confirm, such as the split warning, is a slot. A desktop confirm is a dialog.
 
@@ -256,7 +256,7 @@ Help never shows on a screen at rest, and the design adds no helper text beside 
 
 - On the desktop, a note (`.tipbox`) opens 350ms after the pointer reaches a name, and closes when it leaves. Names with a note gain a dotted underline under the pointer. That covers field and tag names, the display that says which tracks an edit reaches, issue names, Standard and Extended, filter entries, suggestions, the Save bar's count, Undo and Redo, and the fixes of a bulk run. A field with nothing worth explaining has no note.
 - The `N` key shows the same note for the field the cursor is on. In the app, the note is also the field's `aria-describedby`.
-- The menubar's `?` button sits on every desktop page. It opens the Tagging guide on Library and Keyboard shortcuts on other pages. Pressing `?` on any desktop page opens the Help sheet at Keyboard for that page, and `G` opens the Tagging guide.
+- The menubar's `?` button sits on every desktop page. It opens the Tagging guide on Library and Keyboard shortcuts on other pages. Pressing `?` on any desktop page opens the Help sheet at Keyboard for that page, and `G` opens the Tagging guide. While the Help sheet is open, `G` and `?` switch between Tagging guide and Keyboard, and pressing the active section's key again closes the sheet.
 - The Tagging guide's Several artists part says how to tag a single with guests. While the Inbox is enabled, an Agents part says that an agent can research tags and propose them.
 - The phone has no hover. A small `?` cap (`.wbtn.q`) sits in the title bar of the album, field and History pages and on each issue. It opens the note in a slot above the tab bar, and the slot links to the Tagging guide page, except on History. The album list stays as it is.
 - On a phone 400px wide or less, the album's title bar drops its stripes and uses 6px gaps, so History, Delete and `?` fit. At 340px or less it hides the word Album too, and screen readers still read it.

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { proposalOrigin } from '../api/agents'
 import { errorText, get } from '../api/client'
 import type { Download, DownloadList, LibraryChange } from '../api/types'
@@ -14,6 +14,7 @@ import { useEditor } from '../stores/editor'
 import { useHelp } from '../stores/help'
 import { useHistory } from '../stores/history'
 import { useInbox } from '../stores/inbox'
+import { libraryQuery, useLibrary } from '../stores/library'
 import { useSources } from '../stores/sources'
 import Icon from './Icon.vue'
 import LibTip from './LibTip.vue'
@@ -22,7 +23,7 @@ import ScrollMore from './ScrollMore.vue'
 const props = defineProps<{ albumId?: number; changeId?: number | null }>()
 defineEmits<{ close: []; editor: [] }>()
 const open = defineModel<number | null>('open', { default: null })
-const phone = usePhone(), history = useHistory(), editor = useEditor(), downloadsStore = useDownloads(), help = useHelp(), inbox = useInbox(), sources = useSources(), router = useRouter(), now = useMinute()
+const phone = usePhone(), history = useHistory(), editor = useEditor(), downloadsStore = useDownloads(), help = useHelp(), inbox = useInbox(), library = useLibrary(), sources = useSources(), route = useRoute(), router = useRouter(), now = useMinute()
 const scroller = ref<HTMLElement>(), asking = ref(false), missingChange = ref<number | null>(null), downloads = ref<Download[]>([])
 const isAlbum = computed(() => props.albumId !== undefined)
 
@@ -64,7 +65,7 @@ onBeforeUnmount(() => { if (help.note?.title === 'History') help.note = null })
 <template>
   <section class="win" :aria-labelledby="phone ? 'lh-t' : isAlbum ? 'ld-ah' : 'ld-h'">
     <div class="tb">
-      <template v-if="phone"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: {} })"><Icon name="back" /></button><h1 id="lh-t">History</h1><span class="stripes"></span><button type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="toggleNote">?</button></template>
+      <template v-if="phone"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: libraryQuery(route.query, library.appliedQuery) })"><Icon name="back" /></button><h1 id="lh-t">History</h1><span class="stripes"></span><button type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="toggleNote">?</button></template>
       <template v-else-if="isAlbum"><h2 id="ld-ah">History</h2><span class="stripes"></span><span v-if="editor.album" class="on-tb ell">{{ editor.album.title }}</span><button type="button" class="wbtn txt" aria-pressed="true" @click="$emit('editor')">History</button><button type="button" class="wbtn" aria-label="Close the album" @click="$emit('close')"><Icon name="close" /></button></template>
       <template v-else><h2 id="ld-h">History</h2><span class="stripes"></span><button v-if="history.changes.length" type="button" class="wbtn txt" @click="asking = true">Clear history</button><button type="button" class="wbtn" aria-label="Close history" @click="$emit('close')"><Icon name="close" /></button></template>
     </div>

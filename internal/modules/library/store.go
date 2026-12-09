@@ -253,9 +253,7 @@ func cut(s string, n int) string {
 
 // searchText is what a search matches, folded, so a search for "guns n' roses"
 // finds a typographic apostrophe too.
-func searchText(parts ...string) string { return fold(strings.Join(parts, "\n")) }
-
-func fold(s string) string { return tagio.Fold(s) }
+func searchText(parts ...string) string { return db.Fold(strings.Join(parts, "\n")) }
 
 func (s store) stateGet(ctx context.Context, q sqlx.QueryerContext, key string) (string, bool, error) {
 	var v string
@@ -338,8 +336,8 @@ func (s store) albums(ctx context.Context, q listQuery) ([]albumRow, int, error)
 		where = append(where, cond)
 		args = append(args, a...)
 	}
-	for _, w := range strings.Fields(fold(q.Search)) {
-		add(`search LIKE ? ESCAPE '\'`, "%"+like(w)+"%")
+	for _, w := range db.SearchTerms(q.Search) {
+		add(`instr(shelf_fold(search), ?) > 0`, w)
 	}
 	switch q.Filter {
 	case "":
