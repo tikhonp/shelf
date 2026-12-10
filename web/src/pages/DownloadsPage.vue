@@ -144,11 +144,14 @@ onMounted(() => { if (downloads.enabled === null) void downloads.detect() })
 
 <style scoped>
 .rs .dl-load-err { margin: 12px 14px 0; align-items: center; } .rs .ph-sec, .rs .ph-list { margin: 0 -12px; }
-.rs .sec { font-size: 17px; } .rs .more { margin-top: 12px; } .rs .dl-main { gap: 20px; overflow: hidden; } .rs .dl-decks { flex: 0 0 auto; max-height: 42%; overflow-y: auto; scrollbar-width: thin; } .rs .hist-win { flex: 1 1 auto; min-height: 0; } .rs .hist-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; } .rs .idle { flex: none; } .rs .idle :is(h1, h2) { font-size: 15px; font-weight: 500; }
+.rs .sec { font-size: 17px; } .rs .more { margin-top: 12px; } .rs .dl-main { gap: 20px; overflow: hidden; } .rs .dl-decks { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: thin; } .rs .dl-decks > :deep(*) { flex: none; } .rs .hist-win { flex: 1 1 auto; min-height: 0; } .rs .dl-decks + .hist-win { flex: 1 1 0; min-height: min(160px, 30dvh); } .rs .hist-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; } .rs .idle { flex: none; } .rs .idle :is(h1, h2) { font-size: 15px; font-weight: 500; }
 .rs .counters { flex: none; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; } .rs .cell { padding: 8px 10px; } .rs .big { font-size: 24px; line-height: 1; }
 .rs .dl-lcd { align-items: baseline; padding: 8px 14px; } .rs .dl-lcd .lcd-big { font-size: 30px; } .rs .click { cursor: pointer; } .rs .sm-ttl { font-size: 14px; }
 .rs .ph-row { grid-template-columns: 44px minmax(0, 1fr) auto; align-items: start; padding: 10px 12px; } .rs .extra { margin-top: 3px; } .rs .acts { justify-content: flex-end; }
 .rs .child { display: flex; justify-content: space-between; gap: 12px; min-height: 44px; padding-left: 84px; }
-@media (max-width: 1100px) { .rs .dl-decks { max-height: 36dvh; } }
+@media (max-width: 1100px) {
+  .rs .page > .dl-main:has(> .dl-decks) { max-height: none; overflow: visible; }
+  .rs .dl-decks, .rs .dl-decks + .hist-win { flex: 0 0 auto; min-height: 0; max-height: calc(100dvh - 110px); }
+}
 @media (max-width: 719px) { .rs .counters { gap: 8px; } }
 </style>

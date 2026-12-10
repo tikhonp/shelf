@@ -98,7 +98,7 @@ onMounted(() => { if (downloads.enabled === null) void downloads.detect() })
             <div class="tb"><h2>Current download</h2><span class="stripes"></span></div>
             <div class="vscroll col g12 pad"><DownloadDeck v-for="d in downloads.running" :key="d.id" :download="d" /></div>
           </section>
-          <section v-if="downloads.queued.length" class="win fill-side" aria-label="Queue">
+          <section v-if="downloads.queued.length" class="win dl-queue" aria-label="Queue">
             <div class="tb"><h2>Queue · {{ downloads.queued.length }}</h2><span class="stripes"></span></div>
             <div class="vscroll pad"><QueueShelf /></div>
           </section>
@@ -109,6 +109,11 @@ onMounted(() => { if (downloads.enabled === null) void downloads.detect() })
 </template>
 
 <style scoped>
-.rs .dl-now { flex: 0 0 auto; max-height: 55%; }
-@media (max-width: 1100px) { .rs .dl-now { max-height: 45dvh; } }
+.rs .dl-now { flex: 0 1 auto; }
+.rs .dl-queue { flex: 1 1 auto; }
+.rs .dl-now + .dl-queue { flex: 1 1 0; min-height: min(140px, 35dvh); }
+@media (max-width: 1100px) {
+  .rs .page > .page-side:has(> .dl-now) { max-height: none; overflow: visible; }
+  .rs .dl-now, .rs .dl-now + .dl-queue { flex: 0 0 auto; min-height: 0; max-height: calc(100dvh - 110px); }
+}
 </style>

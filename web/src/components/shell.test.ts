@@ -1057,3 +1057,75 @@ test('Search clears on empty input and Clear, keeps open panel on trailing space
     vi.useRealTimers()
   }
 })
+
+test('concurrent running downloads lay out Search and Downloads panels across active, queued, and idle states', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const { compileStyle, parse } = await import('vue/compiler-sfc')
+  const twoRunning = [
+    download(1, { source: 'qobuz', title: "Live at Red Rocks '22", artist: 'bootleg gizzard', status: 'running', tracks_done: 32, tracks_total: 86 }),
+    download(2, { source: 'applemusic', title: 'Still Life (Talking)', artist: 'Pat Metheny Group', status: 'running', tracks_done: 0, tracks_total: 7 }),
+  ]
+  const queued = download(3, { source: 'qobuz', title: 'Queued Album', artist: 'Someone', status: 'queued', tracks_done: 0, tracks_total: 10 })
+  const sources = [source('qobuz', 'Qobuz'), source('applemusic', 'Apple Music')]
+
+  // Search with two running downloads and no queue.
+  stubApi(routes({ '/api/sources': sources, '/api/downloads': list(twoRunning) }))
+  const searchOnly = await mountAt('/search')
+  expect(searchOnly.wrapper.findAll('.dl-now .deck')).toHaveLength(2)
+  expect(searchOnly.wrapper.find('.dl-queue').exists()).toBe(false)
+
+  // Adding a queued album and a desktop notice keeps .dl-now and .dl-queue adjacent.
+  const dlStore = useDownloads()
+  dlStore.items[queued.id] = queued
+  dlStore.notice = { title: 'Finished', text: 'Blue', sub: 'Qobuz', cover: '', round: false, lamp: 'ok', to: null }
+  await flushPromises()
+  expect(searchOnly.wrapper.find('.page-side > .win.slot').exists()).toBe(true)
+  expect(searchOnly.wrapper.find('.dl-now + .dl-queue').exists()).toBe(true)
+  searchOnly.wrapper.unmount()
+
+  // Search with queued downloads only renders .dl-queue without .dl-now.
+  stubApi(routes({ '/api/sources': sources, '/api/downloads': list([queued]) }))
+  const searchQueued = await mountAt('/search')
+  expect(searchQueued.wrapper.find('.dl-now').exists()).toBe(false)
+  expect(searchQueued.wrapper.find('.dl-queue').exists()).toBe(true)
+  searchQueued.wrapper.unmount()
+
+  // Downloads with two running downloads places .hist-win directly after .dl-decks with no idle card.
+  stubApi(routes({ '/api/sources': sources, '/api/downloads': list([...twoRunning, queued]) }))
+  const dlRunning = await mountAt('/downloads')
+  expect(dlRunning.wrapper.findAll('.dl-decks > section.win')).toHaveLength(2)
+  expect(dlRunning.wrapper.find('.dl-decks + .hist-win').exists()).toBe(true)
+  expect(dlRunning.wrapper.find('.idle').exists()).toBe(false)
+  dlRunning.wrapper.unmount()
+
+  // Downloads when idle renders .idle and .hist-win without .dl-decks.
+  stubApi(routes({ '/api/sources': sources, '/api/downloads': list([]) }))
+  const dlIdle = await mountAt('/downloads')
+  expect(dlIdle.wrapper.find('.dl-decks').exists()).toBe(false)
+  expect(dlIdle.wrapper.find('.idle').exists()).toBe(true)
+  expect(dlIdle.wrapper.find('.hist-win').exists()).toBe(true)
+  dlIdle.wrapper.unmount()
+
+  // Compiled scoped styles avoid fixed percentage/dvh height caps and keep full deck cards non-shrinking.
+  const compileScoped = (rel: string) => {
+    const file = resolve(__dirname, rel)
+    const { descriptor } = parse(readFileSync(file, 'utf8'), { filename: file })
+    return descriptor.styles.map((s, i) => {
+      const res = compileStyle({ source: s.content, filename: file, id: `data-v-test${i}`, scoped: !!s.scoped })
+      expect(res.errors).toEqual([])
+      return res.code
+    }).join('\n')
+  }
+  const searchCss = compileScoped('../pages/SearchPage.vue')
+  expect(searchCss).toMatch(/\.dl-now\[data-v-test0\]\s*\{[^}]*flex:\s*0 1 auto/)
+  expect(searchCss).toMatch(/\.page\s*>\s*\.page-side\[data-v-test0\]:has\(\s*>\s*\.dl-now\s*\)/)
+  expect(searchCss).not.toMatch(/max-height:\s*(?:55%|45dvh)/)
+
+  const dlCss = compileScoped('../pages/DownloadsPage.vue')
+  expect(dlCss).toMatch(/\.dl-decks\[data-v-test0\]\s*\{[^}]*flex:\s*0 1 auto/)
+  expect(dlCss).toMatch(/\.dl-decks\[data-v-test0\]\s*>\s*\*\s*\{[^}]*flex:\s*none/)
+  expect(dlCss).toMatch(/\.dl-decks\s*\+\s*\.hist-win\[data-v-test0\]\s*\{[^}]*flex:\s*1 1 0/)
+  expect(dlCss).toMatch(/\.page\s*>\s*\.dl-main\[data-v-test0\]:has\(\s*>\s*\.dl-decks\s*\)/)
+  expect(dlCss).not.toMatch(/max-height:\s*(?:42%|36dvh)/)
+})
