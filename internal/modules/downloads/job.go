@@ -38,9 +38,15 @@ const ProgressEvery = time.Second
 const ProvenanceFile = "shelf.txt"
 
 type payload struct {
-	DownloadID int64       `json:"download_id"`
-	Item       *itemFacts  `json:"item,omitempty"`
-	Result     *resultInfo `json:"result,omitempty"`
+	DownloadID int64            `json:"download_id"`
+	Item       *itemFacts       `json:"item,omitempty"`
+	Result     *resultInfo      `json:"result,omitempty"`
+	Removing   []removingFolder `json:"removing,omitempty"`
+}
+
+type removingFolder struct {
+	Folder        string         `json:"folder"`
+	ExpectedAudio map[string]int `json:"expected_audio,omitempty"`
 }
 
 type itemFacts struct {
@@ -77,6 +83,10 @@ func (s *Service) jobTypes() []jobs.Type {
 		{
 			Name: NotifyJobType, Queue: jobs.QueueSystem, MaxAttempts: 1,
 			Steps: []jobs.Step{{Name: "notify", Run: s.notifyStep}},
+		},
+		{
+			Name: PurgeJobType, Queue: jobs.QueueSystem, MaxAttempts: 1, Quiet: true,
+			Steps: []jobs.Step{{Name: "purge", Run: s.purgeStep}},
 		},
 	}
 }
@@ -296,13 +306,33 @@ func (s *Service) fetch(ctx context.Context, r *jobs.Run) error {
 	if err := r.SavePayload(ctx, p); err != nil {
 		return err
 	}
+	var cleanFolders []string
+	for _, f := range res.Folders {
+		if cf := cleanRelFolder(f); cf != "" && !slices.Contains(cleanFolders, cf) {
+			cleanFolders = append(cleanFolders, cf)
+		}
+	}
 	folder := ""
-	if len(res.Folders) > 0 {
-		folder = filepath.ToSlash(res.Folders[0])
+	if len(cleanFolders) > 0 {
+		folder = cleanFolders[0]
 	}
 	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE downloads SET folder = ? WHERE id = ?`, folder, d.ID)
-		return err
+		if prev := cleanRelFolder(d.Folder); prev != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO download_folders (download_id, folder) VALUES (?, ?)`, d.ID, prev); err != nil {
+				return err
+			}
+		}
+		for _, cf := range cleanFolders {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO download_folders (download_id, folder) VALUES (?, ?)`, d.ID, cf); err != nil {
+				return err
+			}
+		}
+		if folder != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE downloads SET folder = ? WHERE id = ?`, folder, d.ID); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -367,20 +397,31 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 		}
 	}
 
+	var removedFolders, missingFolders, purgeFolders []string
+	if (status == Done || (status == Partial && failed == 0 && d.Error == "")) && p.Result != nil && len(p.Result.Folders) > 0 {
+		removedFolders, missingFolders, purgeFolders = s.cleanupSuperseded(ctx, r, &p, d, tracks, p.Result.Folders)
+	}
+
+	writeCtx := ctx
+	if len(removedFolders) > 0 || len(missingFolders) > 0 || len(purgeFolders) > 0 {
+		writeCtx = context.WithoutCancel(ctx)
+	}
+	missing := s.missingPort()
+	queuedPurge := false
 	var parent Download
-	if err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
+	if err := s.db.Write(writeCtx, func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(writeCtx, `
 			UPDATE download_tracks SET status = 'failed', error = 'not downloaded'
 			WHERE download_id = ? AND status IN ('pending', 'running')`, d.ID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(writeCtx, `
 			UPDATE downloads SET status = ?, tracks_done = ?, tracks_failed = ?, tracks_unavailable = ?, finished_at = ? WHERE id = ?`,
 			status, done, failed, unavailable, finished, d.ID); err != nil {
 			return err
 		}
 		if status == Done && !d.Ref.Kind.Collection() {
-			if _, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(writeCtx, `
 				INSERT INTO downloaded_items (source, kind, item_id, download_id, quality, path, imported, at)
 				VALUES (?, ?, ?, ?, ?, ?, 0, ?)
 				ON CONFLICT (source, kind, item_id) DO UPDATE SET download_id = excluded.download_id,
@@ -389,14 +430,47 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 				return err
 			}
 		}
+		goneFolders := append(slices.Clone(removedFolders), missingFolders...)
+		for _, f := range goneFolders {
+			if _, err := tx.ExecContext(writeCtx, `
+				DELETE FROM download_folders
+				WHERE folder = ? AND download_id IN (SELECT id FROM downloads WHERE source = ? AND kind = ? AND item_id = ?)`,
+				f, d.Ref.Source, string(d.Ref.Kind), d.Ref.ID); err != nil {
+				return err
+			}
+		}
+		if status == Partial && len(goneFolders) > 0 {
+			for _, f := range goneFolders {
+				if _, err := tx.ExecContext(writeCtx, `
+					DELETE FROM downloaded_items WHERE source = ? AND kind = ? AND item_id = ? AND path = ?`,
+					d.Ref.Source, string(d.Ref.Kind), d.Ref.ID, f); err != nil {
+					return err
+				}
+			}
+		}
+		if missing != nil && len(purgeFolders) > 0 {
+			delay := s.purgeDelay()
+			for _, f := range purgeFolders {
+				if _, err := s.jobs.Enqueue(writeCtx, tx, jobs.Request{
+					Type: PurgeJobType, Payload: purgePayload{Folder: f},
+					CoalescingKey: "purge:" + f, Delay: delay, CreatedBy: r.Info().Actor(),
+				}); err != nil {
+					return err
+				}
+				queuedPurge = true
+			}
+		}
 		if d.ParentID != 0 {
 			var err error
-			parent, err = s.refreshParent(ctx, tx, d.ParentID, false)
+			parent, err = s.refreshParent(writeCtx, tx, d.ParentID, false)
 			return err
 		}
 		return nil
 	}); err != nil {
 		return err
+	}
+	if queuedPurge {
+		s.jobs.Kick()
 	}
 	if unavailable > 0 {
 		r.Log().Info("Finished: %s, %d of %d tracks (%d unavailable)", status, done, len(tracks), unavailable)
@@ -409,7 +483,7 @@ func (s *Service) finish(ctx context.Context, r *jobs.Run) error {
 	}
 	if status == Done || status == Partial {
 		if _, sc := s.ports(); sc != nil {
-			if err := sc.RequestScan(ctx); err != nil {
+			if err := sc.RequestScan(writeCtx); err != nil {
 				r.Log().Warn("Could not ask for a library scan: %v", err)
 			}
 		}

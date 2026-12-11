@@ -80,6 +80,12 @@ CREATE TABLE downloaded_items (
     artist      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source, kind, item_id)
 ) STRICT;
+
+CREATE TABLE download_folders (
+    download_id INTEGER NOT NULL REFERENCES downloads (id) ON DELETE CASCADE,
+    folder      TEXT NOT NULL,
+    PRIMARY KEY (download_id, folder)
+) STRICT;
 ```
 
 Rules:
@@ -91,7 +97,8 @@ Rules:
 - A track a cancel or a shutdown cut off goes back to `pending`, even when the source ends it as failed or never reports it, as a killed amdl does. So `tracks_failed` of a `canceled` download counts only tracks that failed before the cancel.
 - An artist or label download has children and no tracks. Its counts are the sums of its children's counts. Children share their parent's origin, format and force flag, with an empty `origin_ref`.
 - `downloaded_items` gets a row when an album, playlist or track download ends `done`, and one for each track of a Qobuz playlist, without a `download_id`. A `partial` download writes no row, so asking for it again fetches the missing tracks; the sources skip files that are already complete. `skipped` downloads read the table and never write it.
-- A delete in the library removes the rows of its folder and the folders under it, so asking for one of them downloads it again.
+- `download_folders` (`00005_download_folders.sql`, backfilled from non-skipped `downloads.folder` rows) records every release folder each download wrote to, so a retry or re-download that moves to a new folder (for example when quality or release metadata changes) can still find and remove superseded folders even across intermediate failed retries. A failed retry that writes no files keeps `downloads.folder`. `finish` deletes a prior folder for the same `(source, kind, item_id)` only when the new run ends `done` or `partial` with zero failures, every track of the new run is a verified non-empty regular file inside the new folder without symlink ancestors, every previously downloaded track from the old folder's `shelf.txt` is covered by the new run, the old folder is not a configured source root or shared in the database or `shelf.txt`, contains no nested `shelf.txt`, unlisted or misplaced audio files, hard links to the new files, or symlinks, is writable, and every entry is owned by shelf's UID. Completed folders in a different requested format are kept. Removal intent is recorded in the job payload before unlinking so a crash or restart still finishes removal and queues a `downloads.purge` job to clear its missing tracks in Navidrome.
+- A delete in the library removes the rows of its folder and the folders under it from `downloaded_items` and `download_folders`, so asking for one of them downloads it again.
 - `shelf manage import-qobuz-db` writes rows with `imported = 1`, no `download_id`, and the title and artist the old bot's database knew. See [sources/qobuz.md](sources/qobuz.md).
 - `origin_ref` holds what the bot needs to edit its status message. `status_is_text` marks a status message sent as text, without a cover, whose edits change the text and not a caption. The bot sends the message before it queues, so a download from Telegram has its message from the start. It never holds tokens.
 - Paths are relative to `SHELF_MUSIC_DIR`, so the database stays valid if the mount point changes.

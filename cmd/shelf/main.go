@@ -56,6 +56,7 @@ func modules(cfg *config.Config) []module.Module {
 	lib.SetForget(dl.Service().Forget)
 	lib.SetRecords(downloadRecords(dl.Service()))
 	if cfg.Navidrome.Enabled() {
+		dl.Service().SetMissingRemover(navidromeMissing{nav})
 		lib.SetConfig(navidromeConfig(nav))
 		lib.SetScanner(func(ctx context.Context) error { return nav.RequestScanFor(ctx, "library") })
 		lib.SetNavidrome(library.Navidrome{
@@ -84,6 +85,13 @@ func (ss scanners) RequestScan(ctx context.Context) error {
 		errs = append(errs, s.RequestScan(ctx))
 	}
 	return errors.Join(errs...)
+}
+
+type navidromeMissing struct{ nav *navidrome.Module }
+
+func (n navidromeMissing) RemoveMissing(ctx context.Context, folder string) (int, bool, error) {
+	r, err := n.nav.RemoveMissing(ctx, folder)
+	return r.Removed, r.Purges, err
 }
 
 func downloadRecords(svc *downloads.Service) library.RecordsReader {

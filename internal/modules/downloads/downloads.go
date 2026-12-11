@@ -47,7 +47,9 @@ type Module struct {
 }
 
 // New returns the module.
-func New() *Module { return &Module{KeepAlive: web.KeepAlive, svc: &Service{Now: time.Now}} }
+func New() *Module {
+	return &Module{KeepAlive: web.KeepAlive, svc: &Service{Now: time.Now, PurgeWait: DefaultPurgeWait}}
+}
 
 func (*Module) Name() string { return Name }
 
@@ -70,8 +72,9 @@ func (m *Module) Enabled() bool { return m.enabled }
 // Service is the module's service, for the modules that queue downloads.
 func (m *Module) Service() *Service { return m.svc }
 
-// JobTypes are the download job and the notify job. The module registers them
-// in every mode so queued jobs settle as failed after downloads are switched off.
+// JobTypes are the download, notify, and superseded-folder purge jobs. The
+// module registers them in every mode so queued jobs settle cleanly after
+// downloads are switched off.
 func (m *Module) JobTypes() []jobs.Type { return m.svc.jobTypes() }
 
 // Schedules: none.
@@ -336,7 +339,13 @@ func (s *Service) workDone(id int64) {
 
 // Busy reports whether a running download writes in dir, an absolute
 // folder, or in a folder above it.
-func (s *Service) Busy(dir string) bool {
+func (s *Service) Busy(dir string) bool { return s.busy(0, dir, false) }
+
+// busyOther reports whether any download other than excludeID writes in dir
+// or in a folder above or below it.
+func (s *Service) busyOther(excludeID int64, dir string) bool { return s.busy(excludeID, dir, true) }
+
+func (s *Service) busy(excludeID int64, dir string, includeChildren bool) bool {
 	rel, err := filepath.Rel(s.cfg.MusicDir, dir)
 	if err != nil {
 		return false
@@ -344,9 +353,12 @@ func (s *Service) Busy(dir string) bool {
 	rel = filepath.ToSlash(rel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, folders := range s.working {
+	for id, folders := range s.working {
+		if excludeID != 0 && id == excludeID {
+			continue
+		}
 		for _, w := range folders {
-			if w == "." || rel == w || strings.HasPrefix(rel, w+"/") {
+			if w == "." || rel == w || strings.HasPrefix(rel, w+"/") || (includeChildren && strings.HasPrefix(w, rel+"/")) {
 				return true
 			}
 		}

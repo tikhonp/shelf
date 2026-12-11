@@ -54,7 +54,7 @@ Put Shelf behind a TLS-terminating reverse proxy such as nginx, Caddy, or Traefi
 
 - By default `shelf` runs as `10001:10001` with umask `022`, creating folders with `0755` and files with `0644`. `amdl` and `ffmpeg` inherit the umask, and `qobuz-dl-go` passes modes explicitly.
 - Shelf refuses to write or delete any file owned by another UID, or with a group Shelf does not belong to, reporting it as locked without touching disk.
-- Shelf never changes the owner or mode of a file it did not create. Besides its own temp files (`.shelf-tmp-*`), it deletes a release folder's `cover.*` when you replace or delete a cover (keeping a copy under `/data/library/covers` for undo), and deletes a release folder only when you confirm Delete in the Library tab and Shelf's UID owns every file inside it.
+- Shelf never changes the owner or mode of a file it did not create. Besides its own temp files (`.shelf-tmp-*`), it deletes a release folder's `cover.*` when you replace or delete a cover (keeping a copy under `/data/library/covers` for undo), deletes a release folder when you confirm Delete in the Library tab and Shelf's UID owns every file inside it, and removes a superseded release folder replaced by a retry or re-download of the same item under the same ownership and single-release checks.
 - Navidrome can keep a read-only mount because new files are world-readable.
 - At startup Shelf runs a write probe in each top folder of `/music`, and every index walk counts locked files. `GET /api/library/index` reports folder writability and the `locked` count.
 

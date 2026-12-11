@@ -33,6 +33,12 @@ type Scanner interface {
 	RequestScan(ctx context.Context) error
 }
 
+// MissingRemover asks Navidrome to forget tracks whose files were removed with
+// a superseded release folder.
+type MissingRemover interface {
+	RemoveMissing(ctx context.Context, folder string) (removed int, purges bool, err error)
+}
+
 // QueueRequest asks for a download, by ref or by link.
 type QueueRequest struct {
 	Ref       source.Ref
@@ -45,7 +51,8 @@ type QueueRequest struct {
 
 // Service holds downloads.
 type Service struct {
-	Now func() time.Time
+	Now       func() time.Time
+	PurgeWait time.Duration
 
 	enabled    bool
 	cfg        *config.Config
@@ -59,6 +66,7 @@ type Service struct {
 	mu       sync.Mutex
 	notifier Notifier
 	scanner  Scanner
+	missing  MissingRemover
 	working  map[int64][]string
 }
 
@@ -84,10 +92,23 @@ func (s *Service) SetScanner(sc Scanner) {
 	s.mu.Unlock()
 }
 
+// SetMissingRemover wires Navidrome missing-track cleanup for superseded folders.
+func (s *Service) SetMissingRemover(m MissingRemover) {
+	s.mu.Lock()
+	s.missing = m
+	s.mu.Unlock()
+}
+
 func (s *Service) ports() (Notifier, Scanner) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.notifier, s.scanner
+}
+
+func (s *Service) missingPort() MissingRemover {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.missing
 }
 
 func (s *Service) target(r QueueRequest) (source.Ref, source.Downloader, error) {
@@ -641,10 +662,15 @@ func (s *Service) Forget(ctx context.Context, folder string) (int64, error) {
 	if folder == "" || folder == "." {
 		return 0, nil
 	}
+	prefix := folder + "/"
 	var n int64
 	err := s.db.Write(ctx, func(tx *sqlx.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM downloaded_items WHERE path = ? OR substr(path, 1, ?) = ?`,
-			folder, len(folder)+1, folder+"/")
+		if _, err := tx.ExecContext(ctx, `DELETE FROM download_folders WHERE folder = ? OR substr(folder, 1, length(?)) = ?`,
+			folder, prefix, prefix); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM downloaded_items WHERE path = ? OR substr(path, 1, length(?)) = ?`,
+			folder, prefix, prefix)
 		if err != nil {
 			return err
 		}

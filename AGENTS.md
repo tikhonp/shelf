@@ -17,7 +17,7 @@ Music Shelf, short name shelf, manages a Navidrome music library. Library taggin
 - A source is a module that implements the interfaces in `internal/source`. Code outside that module never knows which source it talks to.
 - Nothing slow or remote happens inside a database transaction. Read, act, then write.
 - Schema changes go only into new goose migrations. Tables are STRICT. Stored times are UTC text.
-- The runtime container runs as UID `10001` with umask `022`. shelf never changes the owner or mode of a file it did not create. It deletes only its own temp files, a folder's `cover.*` when the user replaces or deletes a cover, and a release folder the user deletes when shelf's UID owns everything in it.
+- The runtime container runs as UID `10001` with umask `022`. shelf never changes the owner or mode of a file it did not create. It deletes only its own temp files, a folder's `cover.*` when the user replaces or deletes a cover, a release folder the user deletes when shelf's UID owns everything in it, and a superseded release folder replaced by a retry or re-download of the same item under the same ownership and single-release checks.
 - Secrets never reach logs, job logs, `shelf.txt`, or API answers. That covers the Qobuz token, the Telegram token, the Navidrome password, the wrapper token, the AcoustID key, and Apple ID passwords and codes.
 - Comments say why, not what. Match the surrounding code.
 - Shelf uses no error reporting service and logs errors with slog.
