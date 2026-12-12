@@ -159,7 +159,11 @@ watch(() => props.cursor, () => void nextTick(() => resRoot.value?.querySelector
 .rs .srcbtn .lamps { display: inline-flex; gap: 6px; margin-left: 2px; } .rs .srcbtn .chev { width: 16px; height: 16px; transition: transform .2s ease; } .rs .srcbtn[aria-expanded="true"] .chev { transform: rotate(180deg); }
 .rs .rockers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 8px 10px; background: var(--win-2); border: 1px solid var(--ink); border-radius: 6px; box-shadow: inset 0 1px 3px rgba(0, 0, 0, .35); }
 .rs .about { margin-left: auto; max-width: 320px; } .rs .res-wrap { container-type: inline-size; }
-@container (max-width: 900px) { .rs .g-res { grid-template-columns: var(--cv) minmax(140px, 1fr) 130px 124px 140px; } .rs .g-res .w { display: none; } }
+.rs .g-res .ver, .rs .g-res .src { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rs .g-res .ver { flex-shrink: 100; }
+.rs .g-res .src { display: block; }
+.rs .g-res .src::before { margin-right: 8px; }
+@container (max-width: 900px) { .rs .g-res { grid-template-columns: var(--cv) minmax(0, 1fr) 130px 124px var(--result-action); } .rs .g-res .w { display: none; } }
 .rs .g-res-n { grid-template-columns: var(--cv) minmax(140px, 1fr) 130px 124px 46px; }
 .rs .open { gap: 3px; color: inherit; } .rs .extra { flex-wrap: wrap; row-gap: 4px; margin-top: 4px; }
 .rs .g-ph.k-track { grid-template-columns: 48px minmax(0, 1fr) 50px; } .rs .g-ph.k-artist { grid-template-columns: 56px minmax(0, 1fr) 50px; } .rs .key.go { width: 50px; height: 50px; }

@@ -30,7 +30,7 @@ async function go(format?: Format) {
   <button v-else-if="layout === 'phone'" type="button" class="key sun icon big" :disabled="busy" :aria-label="`Download ${title} in ${fallback?.label ?? ''}`" :title="`Download ${title} in ${fallback?.label ?? ''}`" @click="go()">
     <Icon :name="live ? 'retry' : 'download'" size="l" />
   </button>
-  <span v-else-if="layout === 'wide'" class="split">
+  <span v-else-if="layout === 'wide'" class="split block">
     <button type="button" class="key sm" :disabled="busy" :aria-label="`Download ${title}`" @click="go()"><Icon name="download" size="s" />{{ live ? 'Retry' : 'Download' }}</button>
     <button type="button" class="key sm" aria-label="Choose format" aria-haspopup="menu" :aria-expanded="menu" @click="menu = !menu"><Icon name="chevron" size="s" /></button>
     <FormatMenu v-if="menu" :formats="formats" :source="sources.name(itemRef.source)" @pick="go" @close="menu = false" />

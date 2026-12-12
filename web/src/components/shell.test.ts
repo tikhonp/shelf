@@ -1117,6 +1117,13 @@ test('concurrent running downloads lay out Search and Downloads panels across ac
       return res.code
     }).join('\n')
   }
+  const parts = readFileSync(resolve(__dirname, '../styles/parts.css'), 'utf8')
+  expect(parts).toMatch(/\.g-res\s*\{[^}]*--result-action: 160px;[^}]*var\(--result-action\)/)
+  const results = compileScoped('./SearchWindow.vue')
+  expect(results).toMatch(/@container \(max-width: 900px\)\s*\{\s*\.rs \.g-res[^}]*minmax\(0, 1fr\)[^}]*var\(--result-action\)/)
+  expect(results).toMatch(/\.g-res \.src[^}]*text-overflow: ellipsis/)
+  expect(results).toMatch(/\.g-res \.ver[^}]*text-overflow: ellipsis/)
+
   const searchCss = compileScoped('../pages/SearchPage.vue')
   expect(searchCss).toMatch(/\.dl-now\[data-v-test0\]\s*\{[^}]*flex:\s*0 1 auto/)
   expect(searchCss).toMatch(/\.page\s*>\s*\.page-side\[data-v-test0\]:has\(\s*>\s*\.dl-now\s*\)/)

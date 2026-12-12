@@ -45,6 +45,15 @@ test('a 24/96 album drops Max and keeps CD', () => {
   expect(labels(w)).toEqual(['24/96default', 'CD', 'MP3 320'])
 })
 
+test('Download and Retry fill the same search column with the format button', async () => {
+  const album = item('qobuz', 'album')
+  const w = mount(ItemAction, { props: { itemRef: album.ref, title: album.title, layout: 'wide' }, global: { plugins: [pinia] } })
+  expect(w.get('.split.block').text()).toBe('Download')
+  await w.setProps({ status: { state: 'failed' } })
+  expect(w.get('.split.block').text()).toBe('Retry')
+  expect(w.get('.split.block button:last-child').attributes('aria-label')).toBe('Choose format')
+})
+
 test('a 24/192 album, a playlist and an album of unknown quality offer every format', () => {
   const all = ['Maxdefault', '24/96', 'CD', 'MP3 320']
   expect(labels(mountFor(item('qobuz', 'max', { quality: { codec: 'flac', bit_depth: 24, sample_rate: 192000 } })))).toEqual(all)

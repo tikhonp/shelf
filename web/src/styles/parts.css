@@ -118,7 +118,7 @@ body:has(.rs) { background: #14171C; } body:has(.rs.day) { background: #CBC6BC; 
 .rs .ver { color: var(--text-3); font-weight: 400; white-space: nowrap; } .rs .ver:empty { display: none; }
 .rs .sub { font-size: 13px; color: var(--text-2); } .rs .row .sub .by { color: var(--text); font-weight: 600; }
 .rs .e { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 17px; height: 17px; border: 1px solid var(--text-3); border-radius: 3px; font-size: 10px; font-weight: 700; color: var(--text-2); }
-.rs .g-res { grid-template-columns: var(--cv) minmax(220px, 1fr) 46px 64px 150px 140px 140px 34px; }
+.rs .g-res { --result-action: 160px; grid-template-columns: var(--cv) minmax(140px, 1fr) 46px 64px 150px 140px var(--result-action) 34px; }
 .rs .g-res-n { grid-template-columns: var(--cv) minmax(180px, 1fr) 150px 140px 46px; } .rs .g-res .n, .rs .g-res-n .w { display: none; }
 .rs .g-ph { grid-template-columns: 62px minmax(0, 1fr) 50px; min-height: 88px; padding: 10px 12px; }
 .rs .hist-rows { container-type: inline-size; }
