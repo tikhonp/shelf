@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1315,5 +1317,70 @@ func TestUploadMigrationKeepsTheHistory(t *testing.T) {
 	if err := d.W.Get(&afterDownID, `INSERT INTO library_changes (kind, album_id, folder, title, artist, state, created_at, author)
 		VALUES ('save', 1, 'qobuz/A', 'A', 'B', 'done', ?, 'Alice') RETURNING id`, at); err != nil || afterDownID != 9 {
 		t.Fatalf("post-down id=%d err=%v want 9", afterDownID, err)
+	}
+}
+
+func TestUploadUnlockSessionCloseAllHandoff(t *testing.T) {
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe.bin")
+	mustOK(t, os.WriteFile(probe, []byte("x"), 0o644))
+
+	// Run parallel handoff loops across multiple goroutines so any gap between
+	// releasing um.mu and releasing s.mu lets closeAll miss TryLock and leak activeFH.
+	workers := min(max(runtime.GOMAXPROCS(0), 4), 8)
+	const itersPerWorker = 2000
+	errCh := make(chan error, workers)
+	var all sync.WaitGroup
+	for w := range workers {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			for i := range itersPerWorker {
+				um := newUploadManager(dir)
+				fh, err := os.Open(probe)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				sess := &uploadSession{id: "s", activeIdx: 0, activeFH: fh, state: uploadStateUploading}
+				um.sessions[sess.id] = sess
+
+				sess.mu.Lock()
+				um.mu.Lock()
+				unlockReady := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					close(unlockReady)
+					um.unlockSession(sess)
+				}()
+				<-unlockReady
+				runtime.Gosched()
+				go func() {
+					defer wg.Done()
+					um.closeAll()
+				}()
+				<-um.shutdown
+				um.mu.Unlock()
+				wg.Wait()
+
+				if sess.activeFH != nil {
+					_ = fh.Close()
+					errCh <- fmt.Errorf("worker %d iter %d: activeFH remained open after concurrent unlockSession and closeAll", w, i)
+					return
+				}
+				if _, err := fh.Stat(); !errors.Is(err, os.ErrClosed) {
+					_ = fh.Close()
+					errCh <- fmt.Errorf("worker %d iter %d: file descriptor not closed (stat err=%v)", w, i, err)
+					return
+				}
+			}
+		}()
+	}
+	all.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

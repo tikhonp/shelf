@@ -10,7 +10,7 @@ End-to-end checks that need a live deployment: real accounts, `shelf-wrapper`, N
 
 ## Core checks
 
-With `SHELF_DOWNLOADS_ENABLED=false`, the default, check that the Search and Downloads tabs and the source, Telegram, and Notices cards on Status stay hidden, and that download, catalog, Telegram, and wrapper API routes answer 404. Check that Library tagging, Navidrome scans, and `/api/events` still work while downloads are off. Then turn `SHELF_DOWNLOADS_ENABLED=true` back on and check that existing download history is intact.
+With `SHELF_DOWNLOADS_ENABLED=false`, the default, check that the Search and Downloads tabs and the source, Telegram, and Notices cards on Status stay hidden, and that download, catalog, Telegram, and wrapper API routes answer 404. Check that Library tagging, album uploads, Navidrome scans, and `/api/events` still work while downloads are off. Then turn `SHELF_DOWNLOADS_ENABLED=true` back on and check that existing download history is intact.
 
 With `SHELF_DOWNLOADS_ENABLED=true`:
 
@@ -64,3 +64,10 @@ With `SHELF_DOWNLOADS_ENABLED=true`:
 - **Rivals and split suggestions.** Taking one suggestion on a single-value field folds rivals into one chip before and after Save. Split `ARTIST` without `ARTISTS` shows "Navidrome's split" at 50%.
 - **Infinite scroll and formats.** Long lists load pages on scroll without duplicates. Albums offer only the lowest lossless format covering their quality.
 - **Desktop navigation, Help, genres, and Inbox search.** `Shift` with Left or Right arrow and `P` chords (`P L`, `P I`, `P M`, `P S`, `P D`, `P T`, or `P` with a tab position) switch between enabled pages. `?` and `G` open, switch between, and close the Help sheet. Every desktop page scrolls inside its windows without outer page scroll and keeps the menubar on one row down to 720px. Genre inputs suggest library genres, flag new genres and typos per segment, and keep the caret on replaced segments. Inbox search filters by folded Unicode text across titles, artists, folders, and operation values.
+
+## Album uploads
+
+- **Desktop and phone entry.** With `SHELF_DOWNLOADS_ENABLED=false` and `true`, upload an album folder on desktop using both the Upload picker and drag-and-drop onto Library, and upload audio files and a `.zip` archive on both desktop and phone.
+- **Cover promotion and subfolders.** Upload an album with one root JPEG or PNG named something other than `cover.*` and disc subfolders such as `CD 1` and `CD 2`. Verify the cover promotes to `cover.jpg` or `cover.png`, the disc folders stay intact, and Navidrome shows the album and cover after one scan.
+- **Reverse proxy, cancel, and History.** Upload a large `.zip` archive behind the reverse proxy so `/finish` stays open through extraction without a 413 or proxy timeout. Cancel an in-flight upload and confirm its `.shelf-upload-*` staging folder disappears. Verify finished uploads appear in History, cannot be undone, and match the `Upload` entry in the Sources filter.
+- **Delete and restart cleanup.** Delete the test upload from Library and confirm the folder leaves `SHELF_UPLOAD_DIR` and Navidrome drops it. Verify no `.shelf-upload-*` folders remain after a container restart.
