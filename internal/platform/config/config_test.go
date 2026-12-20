@@ -20,7 +20,7 @@ func TestConfigDefaultsAndParsing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.DataDir != "/data" || c.MusicDir != "/music" || c.HTTPAddr != ":8080" || c.IPHeader != IPHeaderXFF ||
+	if c.DataDir != "/data" || c.MusicDir != "/music" || c.UploadDir != "uploads" || c.HTTPAddr != ":8080" || c.IPHeader != IPHeaderXFF ||
 		c.DatabasePath() != "/data/shelf.db" || c.PublicURL != nil || c.Proxy != nil || c.TZ.String() != "UTC" ||
 		c.AuthProvider != "none" || !c.AuthSetupUI || c.AgentEnabled || c.DownloadsEnabled || c.DevFakeSource ||
 		c.LogLevel != slog.LevelInfo || c.AgentLimits != DefaultAgentLimits() {
@@ -45,14 +45,14 @@ func TestConfigDefaultsAndParsing(t *testing.T) {
 	}
 
 	parsed, err := Load(env(map[string]string{
-		"SHELF_DOWNLOADS_ENABLED": "true", "SHELF_PUBLIC_URL": "https://shelf.example.com",
+		"SHELF_DOWNLOADS_ENABLED": "true", "SHELF_PUBLIC_URL": "https://shelf.example.com", "SHELF_UPLOAD_DIR": "incoming/",
 		"SHELF_PROXY_URL": "socks5h://proxy:1080", "SHELF_QOBUZ_TOKEN": "tok", "SHELF_QOBUZ_DIR": "music/qobuz/",
 		"SHELF_QOBUZ_QUALITY": "6", "SHELF_QOBUZ_FALLBACK": "false", "SHELF_QOBUZ_DELAY": "1s", "SHELF_QOBUZ_USE_PROXY": "true",
 		"SHELF_TELEGRAM_USERS": " 101, 202,,303 ", "SHELF_TELEGRAM_USE_PROXY": "1", "SHELF_TIMEZONE": "UTC",
 		"SHELF_LOG_LEVEL": "DEBUG", "SHELF_AGENT_ENABLED": "true", "SHELF_AUTH_SETUP_UI": "false",
 	}))
 	if err != nil || parsed.PublicURL.Host != "shelf.example.com" || parsed.Proxy.Scheme != "socks5h" ||
-		!parsed.Qobuz.Enabled() || parsed.Qobuz.Token.Reveal() != "tok" || parsed.Qobuz.Dir != "music/qobuz" ||
+		!parsed.Qobuz.Enabled() || parsed.Qobuz.Token.Reveal() != "tok" || parsed.Qobuz.Dir != "music/qobuz" || parsed.UploadDir != "incoming" ||
 		parsed.Qobuz.Quality != 6 || parsed.Qobuz.Fallback || parsed.Qobuz.Delay != time.Second || !parsed.Qobuz.UseProxy ||
 		!slices.Equal(parsed.Telegram.Users, []int64{101, 202, 303}) || !parsed.Telegram.UseProxy ||
 		parsed.LogLevel != slog.LevelDebug || !parsed.AgentEnabled || parsed.AuthSetupUI {
@@ -90,6 +90,9 @@ func TestConfigValidationAndIgnoredFlags(t *testing.T) {
 		{"SHELF_WRAPPER_CONTROL_URL", ""}, {"SHELF_NAVIDROME_URL", "navidrome:4533"}, {"SHELF_PROXY_URL", "ftp://proxy:21"},
 		{"SHELF_TIMEZONE", "Europe/Atlantis"}, {"SHELF_TIMEZONE", ""}, {"SHELF_QOBUZ_DIR", "../elsewhere"},
 		{"SHELF_APPLE_DIR", "/music/apple"}, {"SHELF_DATA_DIR", " "}, {"SHELF_IP_HEADER", "forwarded"}, {"SHELF_IP_HEADER", ""},
+		{"SHELF_UPLOAD_DIR", ""}, {"SHELF_UPLOAD_DIR", "."}, {"SHELF_UPLOAD_DIR", ".."}, {"SHELF_UPLOAD_DIR", ".hidden"},
+		{"SHELF_UPLOAD_DIR", "a/b"}, {"SHELF_UPLOAD_DIR", `a\b`}, {"SHELF_UPLOAD_DIR", "/abs"}, {"SHELF_UPLOAD_DIR", "qobuz"},
+		{"SHELF_UPLOAD_DIR", "Apple-Music"}, {"SHELF_UPLOAD_DIR", "@eaDir"}, {"SHELF_UPLOAD_DIR", "@Recently-Snapshot"}, {"SHELF_UPLOAD_DIR", "bad\x00name"},
 	} {
 		if _, err := Load(env(map[string]string{"SHELF_DOWNLOADS_ENABLED": "true", tc.name: tc.value})); err == nil || !strings.Contains(err.Error(), tc.name) {
 			t.Errorf("%s=%q: err=%v", tc.name, tc.value, err)

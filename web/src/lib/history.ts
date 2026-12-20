@@ -4,15 +4,15 @@ import { runTitle } from './bulk'
 import { count, size } from './format'
 
 export const stateWord = (c: LibraryChange) =>
-  c.undone ? 'Undone' : c.state === 'partial' ? 'Partial' : c.state === 'failed' ? 'Failed' : c.kind === 'delete' ? (c.state === 'done' ? 'Deleted' : 'Deleting') : (c.state === 'done' ? 'Saved' : 'Saving')
+  c.undone ? 'Undone' : c.state === 'partial' ? 'Partial' : c.state === 'failed' ? 'Failed' : c.kind === 'delete' ? (c.state === 'done' ? 'Deleted' : 'Deleting') : c.kind === 'upload' ? 'Uploaded' : (c.state === 'done' ? 'Saved' : 'Saving')
 export const stateClass = (c: LibraryChange) => (c.undone ? 'canceled' : c.state === 'done' || c.state === 'partial' || c.state === 'failed' ? c.state : 'run')
-export const reversible = (c: LibraryChange) => c.kind !== 'delete' && (c.state === 'done' || c.state === 'partial')
-export const changeTitle = (c: LibraryChange) => (c.run ? runTitle(c.run.fixes) : c.kind === 'delete' ? 'Delete' : c.tags === 0 && c.cover ? 'Save: cover' : 'Save')
-export const changeTags = (c: LibraryChange) => (c.kind === 'delete' ? '' : c.tags > 0 && c.cover ? `${c.tags} · Cover` : c.cover ? 'Cover' : String(c.tags))
-export const changeTagWords = (c: LibraryChange) => (c.kind === 'delete' ? '' : c.cover ? changeTags(c) : count(c.tags, 'tag'))
+export const reversible = (c: LibraryChange) => c.kind !== 'delete' && c.kind !== 'upload' && (c.state === 'done' || c.state === 'partial')
+export const changeTitle = (c: LibraryChange) => (c.run ? runTitle(c.run.fixes) : c.kind === 'delete' ? 'Delete' : c.kind === 'upload' ? 'Upload' : c.tags === 0 && c.cover ? 'Save: cover' : 'Save')
+export const changeTags = (c: LibraryChange) => (c.kind === 'delete' || c.kind === 'upload' ? '' : c.tags > 0 && c.cover ? `${c.tags} · Cover` : c.cover ? 'Cover' : String(c.tags))
+export const changeTagWords = (c: LibraryChange) => (c.kind === 'delete' || c.kind === 'upload' ? '' : c.cover ? changeTags(c) : count(c.tags, 'tag'))
 export const keyWord = (c: LibraryChange) => `${c.undone ? 'Redo' : 'Undo'}${c.run ? ' run' : ''}`
 export const runNote = (c: LibraryChange) => !c.run ? '' : `${c.undone ? 'Redoes' : 'Undoes'} the run on ${c.run.albums === 1 ? 'its album' : `all ${c.run.albums} albums`}.`
-export const undoSlot = (c: LibraryChange) => c.kind !== 'delete' && c.state !== 'failed'
+export const undoSlot = (c: LibraryChange) => c.kind !== 'delete' && c.kind !== 'upload' && c.state !== 'failed'
 
 export function slotWords(c: LibraryChange, files: ChangeFile[] = []): string {
   const tracks = files.filter((f) => f.kind === 'audio').length
@@ -54,5 +54,15 @@ export function deletedLines(c: LibraryChange): DeletedLine[] {
   if (d.forgot > 0) lines.push({ label: 'Downloads', value: d.forgot === 1 ? '1 item downloads again' : `${d.forgot} items download again` })
   const nav = d.navidrome === 'removed' ? `Forgot ${count(d.navidrome_tracks, 'track')}` : navidromeWords[d.navidrome]
   if (nav) lines.push({ label: 'Navidrome', value: nav })
+  return lines
+}
+
+export function uploadedLines(c: LibraryChange): DeletedLine[] {
+  const u = c.uploaded; if (!u) return []
+  const filePart = u.files === u.audio_files ? count(u.audio_files, 'track') : `${count(u.audio_files, 'track')}, ${count(u.files, 'file')}`
+  const lines: DeletedLine[] = [{ label: 'Folder', value: c.folder }, { label: 'Files', value: `${filePart}, ${size(u.bytes)}` }]
+  if (u.archive) lines.push({ label: 'Archive', value: u.archive })
+  if (u.cover_promoted) lines.push({ label: 'Cover', value: u.cover_promoted })
+  if (u.skipped > 0) lines.push({ label: 'Skipped', value: count(u.skipped, 'file') })
   return lines
 }

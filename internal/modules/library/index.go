@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	ignore "github.com/sabhiram/go-gitignore"
@@ -47,6 +48,8 @@ type Status struct {
 	Error           string        `json:"error"`
 	Locked          int           `json:"locked"`
 	Folders         []FolderState `json:"folders"`
+	UploadDir       string        `json:"upload_dir,omitempty"`
+	CoverNames      []string      `json:"cover_names"`
 }
 
 // FolderState is one top folder, with whether the probe at start could write in it.
@@ -106,15 +109,16 @@ func sourcesOf(reg *source.Registry) []sourceInfo {
 
 // index walks the music folder into the store.
 type index struct {
-	root     string
-	uid      int
-	store    store
-	config   ConfigReader
-	recs     RecordsReader
-	sources  *source.Registry
-	lastRecs []Record
-	publish  func(Status)
-	log      interface {
+	root      string
+	uploadDir string
+	uid       int
+	store     store
+	config    ConfigReader
+	recs      RecordsReader
+	sources   *source.Registry
+	lastRecs  []Record
+	publish   func(Status)
+	log       interface {
 		Info(string, ...any)
 		Warn(string, ...any)
 	}
@@ -122,9 +126,17 @@ type index struct {
 	mu          sync.Mutex
 	state       Status
 	genresReady bool
+	walkSeq     uint64
+	walkDone    uint64
 	cur         *tagio.Rules
 	files       map[string]*file
 	saved       [32]byte
+}
+
+func (ix *index) walkGenerations() (started, done uint64) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return ix.walkSeq, ix.walkDone
 }
 
 func (ix *index) genresAreReady() bool {
@@ -147,6 +159,9 @@ func (ix *index) status() Status {
 	defer ix.mu.Unlock()
 	st := ix.state
 	st.Folders = append([]FolderState{}, st.Folders...)
+	if st.CoverNames != nil {
+		st.CoverNames = append([]string{}, st.CoverNames...)
+	}
 	return st
 }
 
@@ -180,8 +195,10 @@ func (ix *index) load(ctx context.Context) error {
 			genresReady = false
 		}
 	}
+	resolvedUpload := resolveUploadDir(ix.root, ix.uploadDir)
 	ix.set(func(s *Status) {
 		s.Ready = len(files) > 0
+		s.UploadDir = resolvedUpload
 		ix.genresReady = genresReady
 		s.Albums, s.NavidromeAlbums, s.Tracks = albums.Albums, nd, 0
 		for _, f := range files {
@@ -238,26 +255,38 @@ type entry struct {
 }
 
 func (ix *index) walk(ctx context.Context) error {
-	ix.set(func(s *Status) { s.Indexing, s.Read, s.Error = true, 0, "" })
-	err := ix.run(ctx)
+	resolvedUpload := resolveUploadDir(ix.root, ix.uploadDir)
+	ix.set(func(s *Status) { s.Indexing, s.Read, s.Error, s.UploadDir = true, 0, "", resolvedUpload })
+	err := ix.run(ctx, resolvedUpload)
 	now := time.Now().UTC()
 	ix.set(func(s *Status) {
 		s.Indexing = false
 		if err != nil && ctx.Err() == nil {
 			s.Error = err.Error()
 		} else if err == nil {
+			if s.LastIndex != nil && !now.After(*s.LastIndex) {
+				now = s.LastIndex.Add(time.Nanosecond)
+			}
 			s.Ready, ix.genresReady, s.LastIndex = true, true, &now
 		}
 	})
 	return err
 }
 
-func (ix *index) run(ctx context.Context) error {
+func (ix *index) run(ctx context.Context, resolvedUpload string) error {
+	ix.mu.Lock()
+	ix.walkSeq++
+	gen := ix.walkSeq
+	ix.mu.Unlock()
+
 	rules, from := ix.rules(ctx)
 	ix.mu.Lock()
 	ix.cur = rules
 	ix.mu.Unlock()
-	ix.set(func(s *Status) { s.Rules = from })
+	ix.set(func(s *Status) {
+		s.Rules = from
+		s.CoverNames = nonNil(rules.CoverNames())
+	})
 	entries, images, imageMeta, notes, err := scanDetailed(ix.root, ix.log)
 	if err != nil {
 		return err
@@ -319,7 +348,7 @@ func (ix *index) run(ctx context.Context) error {
 	}
 	albums := group(all, images, rules)
 	setCoverVersions(albums, imageMeta, rules)
-	tellSources(albums, ix.records(ctx), readBlocks(ix.root, notes), sourcesOf(ix.sources))
+	tellSources(albums, ix.records(ctx), readBlocks(ix.root, notes), sourcesOf(ix.sources), resolvedUpload)
 	if sum := albumsSum(albums); sum != ix.saved {
 		if err := ix.store.saveAlbums(ctx, albums); err != nil {
 			return err
@@ -334,6 +363,8 @@ func (ix *index) run(ctx context.Context) error {
 		ix.log.Info("library: indexed", "read", read, "gone", len(gone), "albums", len(albums), "unreadable", unreadable)
 	}
 	ix.set(func(s *Status) {
+		ix.walkDone = gen
+		s.UploadDir = resolvedUpload
 		s.Read, s.Albums, s.NavidromeAlbums = read, len(albums), len(nd)
 		s.Tracks, s.Unreadable, s.Locked = len(all)-unreadable, unreadable, 0
 		for i := range s.Folders {
@@ -365,7 +396,24 @@ func (ix *index) probe() {
 		}
 		out = append(out, fs)
 	}
-	ix.set(func(s *Status) { s.Folders = out })
+	resolvedUpload := resolveUploadDir(ix.root, ix.uploadDir)
+	ix.set(func(s *Status) {
+		prevLocked := make(map[string]int, len(s.Folders))
+		prevFolderLocked := 0
+		for _, f := range s.Folders {
+			prevLocked[f.Name] = f.Locked
+			prevFolderLocked += f.Locked
+		}
+		rootLocked := max(0, s.Locked-prevFolderLocked)
+		folderLocked := 0
+		for i := range out {
+			out[i].Locked = prevLocked[out[i].Name]
+			folderLocked += out[i].Locked
+		}
+		s.Folders = out
+		s.Locked = rootLocked + folderLocked
+		s.UploadDir = resolvedUpload
+	})
 }
 
 func albumsSum(albums []*album) [32]byte {
@@ -539,10 +587,9 @@ type ignoreFrame struct {
 	matcher  *ignore.GitIgnore
 }
 
-func (c *ignoreChecker) push(dir string, log interface{ Warn(string, ...any) }) (pushed, skipAll bool) {
-	patterns, skipAll := loadIgnorePatterns(dir, log)
-	if skipAll || len(patterns) == 0 {
-		return false, skipAll
+func (c *ignoreChecker) pushPatterns(patterns []string) {
+	if len(patterns) == 0 {
+		return
 	}
 	var prev []string
 	if n := len(c.frames); n > 0 {
@@ -550,6 +597,14 @@ func (c *ignoreChecker) push(dir string, log interface{ Warn(string, ...any) }) 
 	}
 	all := append(slices.Clone(prev), patterns...)
 	c.frames = append(c.frames, ignoreFrame{patterns: all, matcher: ignore.CompileIgnoreLines(all...)})
+}
+
+func (c *ignoreChecker) push(dir string, log interface{ Warn(string, ...any) }) (pushed, skipAll bool) {
+	patterns, skipAll := loadIgnorePatterns(dir, log)
+	if skipAll || len(patterns) == 0 {
+		return false, skipAll
+	}
+	c.pushPatterns(patterns)
 	return true, false
 }
 
@@ -596,10 +651,17 @@ func ignoreForDir(root, relDir string) (*ignoreChecker, bool) {
 
 func loadIgnorePatterns(dir string, log interface{ Warn(string, ...any) }) (patterns []string, skipAll bool) {
 	p := filepath.Join(dir, ".ndignore")
-	f, err := os.Open(p)
+	st, err := os.Lstat(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false
 	}
+	if err != nil || !st.Mode().IsRegular() {
+		if log != nil {
+			log.Warn("library: skip an unreadable .ndignore", "path", p, "error", cmp.Or(err, fs.ErrInvalid))
+		}
+		return nil, false
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if log != nil {
 			log.Warn("library: skip an unreadable .ndignore", "path", p, "error", err)
@@ -607,6 +669,12 @@ func loadIgnorePatterns(dir string, log interface{ Warn(string, ...any) }) (patt
 		return nil, false
 	}
 	defer func() { _ = f.Close() }()
+	if fst, err := f.Stat(); err != nil || !fst.Mode().IsRegular() {
+		if log != nil {
+			log.Warn("library: skip an unreadable .ndignore", "path", p, "error", cmp.Or(err, fs.ErrInvalid))
+		}
+		return nil, false
+	}
 
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -623,8 +691,8 @@ func loadIgnorePatterns(dir string, log interface{ Warn(string, ...any) }) (patt
 	return patterns, len(patterns) == 0
 }
 
-// tellSources sets each album's source from download records, shelf.txt, or source folder.
-func tellSources(albums []*album, recs []Record, blocks map[string][]provenance, sources []sourceInfo) {
+// tellSources sets each album's source from download records, shelf.txt, source folder, or upload folder.
+func tellSources(albums []*album, recs []Record, blocks map[string][]provenance, sources []sourceInfo, uploadDir string) {
 	names, ids := map[string]sourceInfo{}, map[string]sourceInfo{}
 	for _, s := range sources {
 		names[strings.ToLower(s.name)], ids[s.id] = s, s
@@ -644,13 +712,20 @@ func tellSources(albums []*album, recs []Record, blocks map[string][]provenance,
 			byName[path.Base(f)] = append(byName[path.Base(f)], f)
 		}
 	}
+	uploadPrefix := ""
+	if uploadDir != "" && uploadDir != "." {
+		uploadPrefix = strings.Trim(uploadDir, "/") + "/"
+	}
 	for _, a := range albums {
 		a.Source = AlbumSource{}
-		if rs := inFolder[a.Folder]; rs != nil {
-			a.Source = fromRecord(pickRecord(rs), ids)
-		} else if fs := byName[path.Base(a.Folder)]; len(fs) == 1 && albumNames[path.Base(a.Folder)] == 1 {
-			a.Source = fromRecord(pickRecord(inFolder[fs[0]]), ids)
-			a.Source.Recorded = fs[0]
+		inUpload := uploadPrefix != "" && strings.HasPrefix(a.Folder, uploadPrefix)
+		if !inUpload {
+			if rs := inFolder[a.Folder]; rs != nil {
+				a.Source = fromRecord(pickRecord(rs), ids)
+			} else if fs := byName[path.Base(a.Folder)]; len(fs) == 1 && albumNames[path.Base(a.Folder)] == 1 {
+				a.Source = fromRecord(pickRecord(inFolder[fs[0]]), ids)
+				a.Source.Recorded = fs[0]
+			}
 		}
 		if b := pickProvenance(blocks[a.Folder]); b != nil {
 			if s, ok := names[strings.ToLower(b.Source)]; ok {
@@ -669,6 +744,9 @@ func tellSources(albums []*album, recs []Record, blocks map[string][]provenance,
 					break
 				}
 			}
+		}
+		if a.Source.ID == "" && inUpload {
+			a.Source = AlbumSource{ID: UploadSourceID, Name: UploadSourceName, By: byFolder}
 		}
 	}
 }

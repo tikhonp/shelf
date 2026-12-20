@@ -41,6 +41,7 @@ type Config struct {
 	AuthSetupUI      bool
 	DataDir          string
 	MusicDir         string
+	UploadDir        string
 	HTTPAddr         string
 	IPHeader         string
 	PublicURL        *url.URL
@@ -154,6 +155,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		AuthSetupUI:  p.strictBool("SHELF_AUTH_SETUP_UI", true),
 		DataDir:      p.required("SHELF_DATA_DIR", "/data"),
 		MusicDir:     p.required("SHELF_MUSIC_DIR", "/music"),
+		UploadDir:    p.singleFolder("SHELF_UPLOAD_DIR", "uploads"),
 		HTTPAddr:     p.required("SHELF_HTTP_ADDR", ":8080"),
 		IPHeader:     p.ipHeader("SHELF_IP_HEADER", IPHeaderXFF),
 		PublicURL:    p.url("SHELF_PUBLIC_URL", "", false, "http", "https"),
@@ -210,6 +212,14 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		}
 		if c.Telegram.UseProxy {
 			p.fail("SHELF_TELEGRAM_USE_PROXY is true but SHELF_PROXY_URL is empty")
+		}
+	}
+	if c.UploadDir != "" {
+		if top := topSegment(c.Qobuz.Dir); top != "" && strings.EqualFold(c.UploadDir, top) {
+			p.fail("SHELF_UPLOAD_DIR: %q must not match SHELF_QOBUZ_DIR", c.UploadDir)
+		}
+		if top := topSegment(c.Apple.Dir); top != "" && strings.EqualFold(c.UploadDir, top) {
+			p.fail("SHELF_UPLOAD_DIR: %q must not match SHELF_APPLE_DIR", c.UploadDir)
 		}
 	}
 	if len(p.errs) > 0 {
@@ -348,6 +358,46 @@ func (p *parser) optFolder(name, def string) string {
 		return filepath.Clean(v)
 	}
 	return def
+}
+
+func (p *parser) singleFolder(name, def string) string {
+	v := p.required(name, def)
+	if v == "" {
+		return ""
+	}
+	v = strings.TrimRight(v, "/")
+	if v == "" || v == "." || v == ".." || strings.HasPrefix(v, ".") ||
+		strings.ContainsAny(v, `/\`) || !filepath.IsLocal(v) || hasControl(v) || isSystemDir(v) {
+		p.fail("%s: %q must be a single folder name inside the music folder", name, v)
+		return ""
+	}
+	return v
+}
+
+func topSegment(rel string) string {
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "" || rel == "." {
+		return ""
+	}
+	seg, _, _ := strings.Cut(rel, "/")
+	return seg
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemDir(name string) bool {
+	switch strings.ToLower(name) {
+	case "$recycle.bin", "#snapshot", "@recycle", "@eadir", "@recently-snapshot", "lost+found":
+		return true
+	}
+	return false
 }
 
 func (p *parser) timeZone(name, def string) *time.Location {

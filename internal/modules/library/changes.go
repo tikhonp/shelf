@@ -27,6 +27,7 @@ const (
 	KindUndo   = "undo"
 	KindRedo   = "redo"
 	KindDelete = "delete"
+	KindUpload = "upload"
 
 	StateQueued  = "queued"
 	StateWriting = "writing"
@@ -191,7 +192,7 @@ func (s store) insertChange(ctx context.Context, tx *sqlx.Tx, c *changeRow) erro
 func (s store) writingChanges(ctx context.Context) ([]changeRow, error) {
 	var rows []changeRow
 	err := s.db.R.SelectContext(ctx, &rows, `SELECT `+changeCols+` FROM library_changes WHERE state = ?
-		AND kind != ? AND id NOT IN (SELECT change_id FROM library_runs)`, StateWriting, KindDelete)
+		AND kind NOT IN (?, ?) AND id NOT IN (SELECT change_id FROM library_runs)`, StateWriting, KindDelete, KindUpload)
 	return rows, err
 }
 
@@ -743,7 +744,7 @@ func (m *Module) clearHistory(c *echo.Context) error {
 }
 
 func (s store) saves(ctx context.Context, before int64, limit int, album int64) ([]changeRow, error) {
-	q := `SELECT ` + changeCols + ` FROM library_changes WHERE kind IN ('save', 'delete') AND parent IS NULL`
+	q := `SELECT ` + changeCols + ` FROM library_changes WHERE kind IN ('save', 'delete', 'upload') AND parent IS NULL`
 	var args []any
 	if album > 0 {
 		q += ` AND id IN (
@@ -754,8 +755,12 @@ func (s store) saves(ctx context.Context, before int64, limit int, album int64) 
 			SELECT f.change_id FROM library_files lf JOIN library_change_files f ON f.path = lf.path WHERE lf.album_id = ?
 			UNION
 			SELECT k.parent FROM library_files lf JOIN library_change_files f ON f.path = lf.path JOIN library_changes k ON k.id = f.change_id WHERE lf.album_id = ? AND k.parent IS NOT NULL
+			UNION
+			SELECT c.id FROM library_changes c JOIN library_albums a ON a.id = ?
+			WHERE c.kind = 'upload' AND c.parent IS NULL
+				AND (a.folder = c.folder OR substr(a.folder, 1, length(c.folder) + 1) = c.folder || '/')
 		)`
-		args = append(args, album, album, album, album)
+		args = append(args, album, album, album, album, album)
 	}
 	if before > 0 {
 		q += ` AND id < ?`
@@ -798,8 +803,8 @@ func (s store) trim(ctx context.Context, keep int, now time.Time) (int64, error)
 			args = append(args, through, through)
 		}
 		if keep != 0 {
-			cond = `kind IN ('save', 'delete') AND ` + cond + ` AND id < (
-				SELECT id FROM library_changes WHERE kind IN ('save', 'delete') AND parent IS NULL ORDER BY id DESC LIMIT 1 OFFSET ?)`
+			cond = `kind IN ('save', 'delete', 'upload') AND ` + cond + ` AND id < (
+				SELECT id FROM library_changes WHERE kind IN ('save', 'delete', 'upload') AND parent IS NULL ORDER BY id DESC LIMIT 1 OFFSET ?)`
 			args = append(args, keep-1)
 		}
 		var highest int64
@@ -861,6 +866,11 @@ func (m *Module) retain(ctx context.Context, r *jobs.Run) error {
 	if m.thumbs != nil {
 		if err := sweep(func() (int, error) { return m.thumbs.sweep(now) }, "Removed %d old cover thumbnails"); err != nil {
 			return err
+		}
+	}
+	if m.uploads != nil {
+		if n := m.uploads.sweepExpired(); n > 0 {
+			r.Log().Info("Removed %d expired album uploads", n)
 		}
 	}
 	old, err := m.store.trimLookups(ctx, now)

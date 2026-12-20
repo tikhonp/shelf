@@ -351,7 +351,7 @@ func (s store) albums(ctx context.Context, q listQuery) ([]albumRow, int, error)
 		add(`kinds LIKE ? ESCAPE '\'`, "%,"+like(q.Filter)+",%")
 	}
 	if q.Folder != "" {
-		add(`(folder = ? OR substr(folder, 1, ?) = ?)`, q.Folder, len(q.Folder)+1, q.Folder+"/")
+		add(`(folder = ? OR substr(folder, 1, length(?) + 1) = ? || '/')`, q.Folder, q.Folder, q.Folder)
 	}
 	switch q.Source {
 	case "":

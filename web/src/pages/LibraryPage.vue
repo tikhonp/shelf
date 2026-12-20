@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import type { LibraryAlbum } from '../api/types'
 import Icon from '../components/Icon.vue'
 import LibBulk from '../components/LibBulk.vue'
 import LibCoverDialog from '../components/LibCoverDialog.vue'
@@ -12,11 +13,13 @@ import LibPhoneField from '../components/LibPhoneField.vue'
 import LibSaveBar from '../components/LibSaveBar.vue'
 import LibSplit from '../components/LibSplit.vue'
 import LibTracks from '../components/LibTracks.vue'
+import LibUploadContent from '../components/LibUploadContent.vue'
 import Modal from '../components/Modal.vue'
 import { keepNum, readNum, useFocusTrap, usePhone, vVars } from '../lib/async'
 import { keyWord, reversible, slotWords, undoSlot } from '../lib/history'
 import { blurActiveInput, useKeys } from '../lib/keys'
 import { fieldView, isGuide, mainFields, offersFor } from '../lib/tags'
+import { useFileDrop } from '../lib/upload'
 import { useBulk } from '../stores/bulk'
 import { useEditor } from '../stores/editor'
 import { useHelp } from '../stores/help'
@@ -24,8 +27,9 @@ import { useHistory } from '../stores/history'
 import { useInbox } from '../stores/inbox'
 import { libraryQuery, useLibrary } from '../stores/library'
 import { usePlayer } from '../stores/player'
+import { useUpload } from '../stores/upload'
 
-const route = useRoute(), router = useRouter(), inbox = useInbox(), library = useLibrary(), phone = usePhone(), editor = useEditor(), player = usePlayer(), help = useHelp(), bulk = useBulk(), history = useHistory()
+const route = useRoute(), router = useRouter(), inbox = useInbox(), library = useLibrary(), phone = usePhone(), editor = useEditor(), player = usePlayer(), help = useHelp(), bulk = useBulk(), history = useHistory(), upload = useUpload()
 const albumQuery = (extra: Record<string, string> = {}) => libraryQuery(route.query, library.appliedQuery, extra)
 const listLoc = () => ({ name: 'library', query: albumQuery() })
 const list = ref<InstanceType<typeof LibList>>(), editorPanel = ref<InstanceType<typeof LibEditor>>(), tracksPanel = ref<InstanceType<typeof LibTracks>>(), phoneAskEl = ref<HTMLElement>()
@@ -34,7 +38,28 @@ useFocusTrap(phoneAskEl, () => editor.cancelAsks(), { initialSelector: '.ask-key
 const id = computed(() => (route.params.id ? Number(route.params.id) : undefined))
 const field = computed(() => (typeof route.query.field === 'string' ? route.query.field : ''))
 const issues = computed(() => route.query.view === 'issues'), guide = computed(() => route.query.view === 'guide')
+const phoneUpload = computed(() => phone.value && !id.value && route.query.upload === '1')
 const albumHistory = computed(() => !!id.value && route.query.view === 'history'), historyOpenId = ref<number | null>(null)
+const { dragging: deskDrop, on: deskDropOn } = useFileDrop(() => upload.active, (dt) => upload.pickDrop(dt, true))
+const isViewingUpload = computed(() => (phone.value ? phoneUpload.value : upload.open))
+
+function openUpload() {
+  if (phone.value) void router.push({ name: 'library', query: albumQuery({ upload: '1' }) })
+  else upload.open = true
+}
+function closeUpload() {
+  if (phone.value) void router.push(listLoc())
+  else upload.open = false
+}
+function openUploadedAlbum(album: LibraryAlbum) {
+  upload.open = false; historyOpen.value = false; bulk.panel = false; upload.reset()
+  void router.push({ name: 'album', params: { id: album.id }, query: albumQuery() })
+}
+watch(() => upload.phase, (next) => {
+  if (next === 'done' && !upload.indexFailed && upload.albums.length === 1 && isViewingUpload.value && !(upload.session?.warnings?.length)) {
+    openUploadedAlbum(upload.albums[0]!)
+  }
+})
 watch(albumHistory, (on) => { if (!on) historyOpenId.value = null })
 const undoChange = computed(() => { const c = albumHistory.value ? history.changes.find((x) => x.id === historyOpenId.value) : undefined; return c && undoSlot(c) ? c : undefined })
 const coverOpen = ref(false), historyOpen = ref(route.query.history === '1')
@@ -73,6 +98,7 @@ useKeys([
   { key: 'd', mod: true, shift: true, inInput: true, run: () => editor.discard() },
   { key: '/', run: () => list.value?.focusSearch() },
   { key: 'f', run: () => list.value?.toggleFilter() },
+  { key: 'u', run: () => { upload.open = !upload.open } },
   { key: 'h', run: () => { historyOpen.value = !historyOpen.value } },
   { key: 'b', run: () => { bulk.panel = !bulk.panel && (bulk.count > 0 || !!bulk.run) } },
   { key: 'x', run: () => !!list.value?.pickRow() },
@@ -115,11 +141,29 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
 
 <template>
   <div v-if="phone" class="stack">
-    <LibList v-if="!id"><template v-if="inbox.enabled" #caps><RouterLink class="wbtn txt inbox-cap" to="/inbox">Inbox<template v-if="inbox.info?.pending"><span class="led" :title="`${inbox.info.pending} to review`"></span><span class="sr">, {{ inbox.info.pending }} to review</span></template></RouterLink></template></LibList>
+    <section v-if="phoneUpload" class="win" aria-labelledby="lu-t">
+      <div class="tb">
+        <button type="button" class="wbtn" aria-label="Back to library" @click="closeUpload()"><Icon name="back" /></button>
+        <h1 id="lu-t">Upload album</h1>
+        <span class="stripes"></span>
+        <span v-if="upload.active" class="led run blink" title="Upload in progress"></span>
+      </div>
+      <div class="vscroll"><LibUploadContent part="body" @open-album="openUploadedAlbum" /></div>
+    </section>
+    <LibList v-else-if="!id" @upload="openUpload()">
+      <template #caps>
+        <button type="button" class="wbtn txt up-cap" :aria-label="upload.active ? 'Upload album, upload in progress' : 'Upload album'" @click="openUpload()">
+          <Icon name="upload" size="s" /><span class="up-lbl">Upload</span>
+          <span v-if="upload.active" class="led run blink" title="Upload in progress"></span>
+        </button>
+        <RouterLink v-if="inbox.enabled" class="wbtn txt inbox-cap" to="/inbox">Inbox<template v-if="inbox.info?.pending"><span class="led" :title="`${inbox.info.pending} to review`"></span><span class="sr">, {{ inbox.info.pending }} to review</span></template></RouterLink>
+      </template>
+    </LibList>
     <section v-else-if="guide" class="win" aria-labelledby="lg-t"><div class="tb"><button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: albumQuery() })"><Icon name="back" /></button><h1 id="lg-t">Tagging guide</h1><span class="stripes"></span></div><div class="vscroll"><LibGuide /></div></section>
     <LibHistory v-else-if="id && albumHistory" v-model:open="historyOpenId" :album-id="id" :change-id="historyChangeId" />
     <LibPhoneField v-else-if="field" :field="field" />
     <LibEditor v-else :view="issues ? 'issues' : 'album'" @cover="coverOpen = true" />
+    <div v-if="phoneUpload && upload.phase !== 'pick'" class="win slot tall"><LibUploadContent part="footer" @open-album="openUploadedAlbum" /></div>
     <div v-if="id && player.track" class="win slot" role="group" aria-label="Player"><LibTracks part="player" /></div>
     <div v-if="help.note" class="win slot tall" role="note"><div class="lib-note"><span class="line g8"><span class="grow bold">{{ help.note.title }}</span><button type="button" class="wbtn" aria-label="Close the note" @click="help.note = null"><Icon name="close" /></button></span><p class="t2">{{ help.note.text }}</p><button v-if="!albumHistory" type="button" class="link start" @click="router.push({ query: albumQuery({ view: 'guide' }) }); help.note = null">Tagging guide</button></div></div>
     <section v-if="editor.asks" ref="phoneAskEl" class="win slot tall" role="alertdialog" aria-modal="true" aria-labelledby="ask-t" aria-describedby="ask-d">
@@ -133,8 +177,16 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
     </div>
     <div v-else-if="id && saveSlot && !albumHistory" class="win slot tall"><LibSaveBar /></div>
   </div>
-  <main v-else v-vars="widths" class="lib-main">
-    <LibList ref="list" class="list" :class="{ wide: !id && !historyOpen && !bulk.panel }" :current="id"><template #caps><button type="button" class="wbtn txt" :aria-pressed="bulk.selecting" @click="bulk.toggleSelecting()">Select</button><button type="button" class="wbtn txt" :aria-pressed="historyOpen" @click="historyOpen = !historyOpen">History</button></template></LibList>
+  <main v-else v-vars="widths" class="lib-main" :class="{ 'lib-drop': deskDrop }" v-on="deskDropOn">
+    <LibList ref="list" class="list" :class="{ wide: !id && !historyOpen && !bulk.panel }" :current="id" @upload="openUpload()">
+      <template #caps>
+        <button type="button" class="wbtn txt up-cap" :aria-pressed="upload.open" @click="upload.open = !upload.open">
+          Upload<template v-if="upload.active"><span class="led run blink" title="Upload in progress"></span><span class="sr">, upload in progress</span></template>
+        </button>
+        <button type="button" class="wbtn txt" :aria-pressed="bulk.selecting" @click="bulk.toggleSelecting()">Select</button>
+        <button type="button" class="wbtn txt" :aria-pressed="historyOpen" @click="historyOpen = !historyOpen">History</button>
+      </template>
+    </LibList>
     <template v-if="bulk.panel"><LibSplit label="album list" @move="moveList" /><LibBulk class="editor" /></template>
     <template v-else-if="historyOpen"><LibSplit label="album list" @move="moveList" /><LibHistory class="editor" :change-id="historyChangeId" @close="historyOpen = false" /></template>
     <template v-else-if="id && albumHistory"><LibSplit label="album list" @move="moveList" /><LibHistory class="editor" :album-id="id" :change-id="historyChangeId" @close="router.push(listLoc())" @editor="router.push({ query: albumQuery() })" /></template>
@@ -142,9 +194,14 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
     <Modal v-if="editor.asks" :title="askTitle" role="alertdialog" led="warn" :closable="false" max-width="480px" describedby="ask-d" @close="editor.cancelAsks()"><div id="ask-d" class="col g10 ask-body"><p v-for="w in editor.asks" :key="w.kind">{{ w.message }}</p></div><div class="ask-keys"><button type="button" class="key" @click="editor.cancelAsks()">Cancel</button><button type="button" class="key sun" @click="editor.confirmAsks()">{{ editor.askKey }}</button></div></Modal>
   </main>
   <LibCoverDialog v-if="coverOpen" @close="coverOpen = false" />
+  <Modal v-if="!phone && upload.open" title="Upload album" title-id="du-t" :led="upload.active ? 'run blink' : undefined" max-width="640px" @close="upload.open = false">
+    <LibUploadContent part="both" @open-album="openUploadedAlbum" />
+  </Modal>
 </template>
 
 <style scoped>
-.rs .inbox-cap { position: relative; gap: 6px; } .rs .inbox-cap .led { --c: var(--sun); width: 9px; height: 9px; }
+.rs .inbox-cap, .rs .up-cap { position: relative; gap: 6px; } .rs .inbox-cap .led { --c: var(--sun); width: 9px; height: 9px; } .rs .up-cap .led { width: 9px; height: 9px; }
 .rs .list { flex: 0 0 var(--list-w, 372px); } .rs .list.wide, .rs .editor { flex: 1 1 0; } .rs .tracks { flex: 0 0 var(--tracks-w, 322px); }
+.rs .lib-main.lib-drop > .win { outline: 2px dashed var(--sun); outline-offset: -4px; }
+@media (max-width: 420px) { .rs .up-cap { padding: 0 7px; } .rs .up-cap .up-lbl { display: none; } }
 </style>

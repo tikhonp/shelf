@@ -7,7 +7,7 @@ import type { Download, DownloadList, LibraryChange } from '../api/types'
 import { useMinute, usePhone } from '../lib/async'
 import { runSub, runTitle } from '../lib/bulk'
 import { ago, count, downloadResultWord, finishedAt, longDate } from '../lib/format'
-import { changeTags, changeTagWords, changeTitle, deletedLines, historyLines, keyWord, reversible, runNote, stateClass, stateWord } from '../lib/history'
+import { changeTags, changeTagWords, changeTitle, deletedLines, historyLines, keyWord, reversible, runNote, stateClass, stateWord, uploadedLines } from '../lib/history'
 import { historyNote } from '../lib/notes'
 import { useDownloads } from '../stores/downloads'
 import { useEditor } from '../stores/editor'
@@ -52,7 +52,7 @@ watch([() => editor.album?.folder, () => downloadsStore.enabled, () => props.alb
 
 const toggle = (c: LibraryChange) => { const next = open.value === c.id ? null : c.id; open.value = next; if (next !== null && !history.details[c.id]) void history.open(c.id) }
 const downloadedAt = (d: Download) => d.finished_at ?? d.created_at
-const what = (c: LibraryChange) => (c.kind === 'delete' ? '' : c.tags > 0 ? c.tags : c.cover ? 'Cover' : 0)
+const what = (c: LibraryChange) => (c.kind === 'delete' || c.kind === 'upload' ? '' : c.tags > 0 ? c.tags : c.cover ? 'Cover' : 0)
 const linesOf = (c: LibraryChange) => historyLines(history.details[c.id]?.files ?? [], !isAlbum.value && !!c.run)
 const proposalOf = (c: LibraryChange) => proposalOrigin(c.origin ?? '')
 const clear = async () => { await history.clear(); asking.value = false }
@@ -86,7 +86,7 @@ onBeforeUnmount(() => { if (help.note?.title === 'History') help.note = null })
           <div v-else class="row" :class="[isAlbum ? 'g-ah' : 'g-lh', { cur: open === c.id }]" :data-change="c.id" role="row">
             <span role="cell" class="t2 num sm"><LibTip v-if="isAlbum" :note="longDate(c.created_at)">{{ ago(c.created_at, now) }}</LibTip><template v-else>{{ finishedAt(c.created_at, now) }}</template></span>
             <button type="button" class="lib-open two" :aria-expanded="open === c.id" @click="toggle(c)">
-              <span class="ttl"><span class="ell">{{ isAlbum ? changeTitle(c) : c.run ? runTitle(c.run.fixes) : c.kind === 'delete' ? `Deleted: ${c.title}` : c.title }}</span></span>
+              <span class="ttl"><span class="ell">{{ isAlbum ? changeTitle(c) : c.run ? runTitle(c.run.fixes) : c.kind === 'delete' ? `Deleted: ${c.title}` : c.kind === 'upload' ? `Uploaded: ${c.title}` : c.title }}</span></span>
               <span v-if="isAlbum" class="sub ell"><span class="by">By {{ c.author || 'Unknown' }}</span><template v-if="c.run"> · Run on {{ count(c.run.albums, 'album') }}, undone together</template><template v-else-if="c.tracks > 0"> · {{ count(c.tracks, 'track') }}</template></span>
               <span v-else class="sub ell">{{ [`Change ${c.id}`, c.run ? runSub(c.run) : c.artist, `By ${c.author || 'Unknown'}`].filter(Boolean).join(' · ') }}</span>
             </button>
@@ -99,6 +99,7 @@ onBeforeUnmount(() => { if (help.note?.title === 'History') help.note = null })
           <p v-if="history.conflicts[c.id]" class="conflict t2" role="status">{{ count(history.conflicts[c.id]!.length, 'field') }} changed since then and stayed: {{ [...new Set(history.conflicts[c.id]!.map((x) => x.key))].join(', ') }}.</p>
           <div v-if="open === c.id" class="lib-ba">
             <template v-if="c.kind === 'delete'"><div v-for="l in deletedLines(c)" :key="l.label" class="row g-del"><span class="t2">{{ l.label }}</span><span class="ell">{{ l.value }}</span></div><p v-if="c.error" class="t2 del-err">{{ c.error }}</p></template>
+            <template v-else-if="c.kind === 'upload'"><div v-for="l in uploadedLines(c)" :key="l.label" class="row g-del"><span class="t2">{{ l.label }}</span><span class="ell">{{ l.value }}</span></div></template>
             <template v-else-if="phone"><p v-if="c.run" class="ah-note t2 sm">Run on {{ count(c.run.albums, 'album') }}, undone together. The lines below are this album's.</p><div v-for="l in linesOf(c)" :key="l.track + l.key + l.before" class="ah-pline"><span class="mono">{{ l.key }} · {{ l.track }}</span><span class="t2">Before</span><span>{{ l.before || 'Empty' }}</span><span class="t2">After</span><span class="bold">{{ l.after || 'Empty' }}</span></div></template>
             <template v-else><div class="row thead g-ba flat"><span>Track</span><span>Tag</span><span>Before</span><span>After</span></div><div v-for="l in linesOf(c)" :key="l.track + l.key + l.before" class="row g-ba"><span class="t2 ell">{{ l.track }}</span><span class="mono ell tag">{{ l.key }}</span><span class="t2 ell">{{ l.before || 'Empty' }}</span><span class="ell bold">{{ l.after || 'Empty' }}</span></div></template>
           </div>

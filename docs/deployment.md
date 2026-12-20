@@ -44,9 +44,9 @@ If your host already uses a different UID and GID for the music library, set `us
 Put Shelf behind a TLS-terminating reverse proxy such as nginx, Caddy, or Traefik:
 
 - Forward to `shelf:8080` (or `127.0.0.1:8080`).
-- Disable response buffering and raise the read timeout for Server-Sent Events (`/api/events` and `/api/downloads/{id}/log`). In nginx, set `proxy_buffering off;` and `proxy_read_timeout 1h;`.
+- Disable response buffering and raise the read timeout for Server-Sent Events (`/api/events` and `/api/downloads/{id}/log`) and `/api/library/uploads/{id}/finish`, which extracts ZIP archives and checks audio files before publishing. In nginx, set `proxy_buffering off;` and `proxy_read_timeout 1h;`.
 - Do not overwrite `Content-Security-Policy`; Shelf sends its own.
-- Raise the proxy's request body limit to at least 32 MiB if you upload large cover art.
+- Raise the proxy's request body limit to at least 32 MiB if you upload large cover art. Album uploads send 8 MiB chunks and fall back to 1 MiB on HTTP 413, so they work under the same limit.
 - Forward client addresses (`X-Forwarded-For` or `X-Real-IP`). By default Shelf reads `X-Forwarded-For` from loopback, link-local, or private peers (`SHELF_IP_HEADER=x-forwarded-for`). Set `SHELF_IP_HEADER=x-real-ip` to use `X-Real-IP` instead, or `none` to always log the TCP peer.
 - Set `SHELF_PUBLIC_URL` to the public HTTPS origin, such as `https://shelf.example.com`.
 
@@ -54,8 +54,9 @@ Put Shelf behind a TLS-terminating reverse proxy such as nginx, Caddy, or Traefi
 
 - By default `shelf` runs as `10001:10001` with umask `022`, creating folders with `0755` and files with `0644`. `amdl` and `ffmpeg` inherit the umask, and `qobuz-dl-go` passes modes explicitly.
 - Shelf refuses to write or delete any file owned by another UID, or with a group Shelf does not belong to, reporting it as locked without touching disk.
-- Shelf never changes the owner or mode of a file it did not create. Besides its own temp files (`.shelf-tmp-*`), it deletes a release folder's `cover.*` when you replace or delete a cover (keeping a copy under `/data/library/covers` for undo), deletes a release folder when you confirm Delete in the Library tab and Shelf's UID owns every file inside it, and removes a superseded release folder replaced by a retry or re-download of the same item under the same ownership and single-release checks.
+- Shelf never changes the owner or mode of a file it did not create. Besides its own temp files (`.shelf-tmp-*`) and abandoned `.shelf-upload-*` staging folders that carry the staging marker and belong to Shelf's UID, it deletes a release folder's `cover.*` when you replace or delete a cover (keeping a copy under `/data/library/covers` for undo), deletes a release folder when you confirm Delete in the Library tab and Shelf's UID owns every file inside it, and removes a superseded release folder replaced by a retry or re-download of the same item under the same ownership and single-release checks.
 - Navidrome can keep a read-only mount because new files are world-readable.
+- Album uploads publish into `SHELF_UPLOAD_DIR` with an exclusive directory rename, `RENAME_NOREPLACE` on Linux and `RENAME_EXCL` on macOS, so they never replace an existing folder. Mount `/music` on a local filesystem that supports exclusive renames when using album uploads.
 - At startup Shelf runs a write probe in each top folder of `/music`, and every index walk counts locked files. `GET /api/library/index` reports folder writability and the `locked` count.
 
 The easiest option is to set `user: "<uid>:<gid>"` on the `shelf` service in `compose.yaml` to match both the UID and GID of your existing library and data folders.

@@ -72,6 +72,7 @@ func (r *rig) module(c ConfigReader) *Module {
 	if err := m.Init(module.Deps{Cfg: &config.Config{MusicDir: r.root, DataDir: r.data}, Log: dbtest.Discard, DB: d, Hub: r.hub, Jobs: r.sys}); err != nil {
 		r.t.Fatal(err)
 	}
+	r.t.Cleanup(m.uploads.closeAll)
 	if err := r.sys.Register(Name, m.JobTypes()...); err != nil {
 		r.t.Fatal(err)
 	}
@@ -119,10 +120,6 @@ func (r *rig) walk() Status {
 	if err := r.m.ix.walk(bg); err != nil {
 		r.t.Fatal(err)
 	}
-	// As Run does, so the module reads an opened album under the walk's rules.
-	r.m.mu.Lock()
-	r.m.rules = r.m.ix.current()
-	r.m.mu.Unlock()
 	return r.m.ix.status()
 }
 
@@ -1122,6 +1119,7 @@ func TestSourcesAndWalkSources(t *testing.T) {
 		{name: "unregistered source record", folder: "rock/Old", recs: []Record{{Source: "tidal", Kind: "album", ItemID: "x", Folder: "rock/Old", Imported: true}},
 			want: AlbumSource{ID: "tidal", Name: "tidal", By: byImport, Kind: "album", ItemID: "x"}},
 		{name: "plain", folder: "rock/Plain"},
+		{name: "upload folder", folder: "uploads/Custom", want: AlbumSource{ID: UploadSourceID, Name: UploadSourceName, By: byFolder}},
 	} {
 		a := &album{Folder: c.folder, Source: AlbumSource{ID: "stale"}}
 		albs := []*album{a}
@@ -1132,7 +1130,7 @@ func TestSourcesAndWalkSources(t *testing.T) {
 		if c.blocks != nil {
 			bm[c.folder] = c.blocks
 		}
-		tellSources(albs, c.recs, bm, infos)
+		tellSources(albs, c.recs, bm, infos, "uploads")
 		if a.Source != c.want {
 			t.Errorf("%s: got %+v want %+v", c.name, a.Source, c.want)
 		}

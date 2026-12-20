@@ -48,7 +48,7 @@ export function usePopup(open: Ref<boolean>, isInside: (t: Node | null) => boole
   onBeforeUnmount(() => set(false))
 }
 
-const focusableSelector = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+const focusableSelector = 'button:not(:disabled):not([tabindex="-1"]), [href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'
 export function useFocusTrap(el: Ref<HTMLElement | undefined>, onClose: () => void, options?: { fallback?: Ref<HTMLElement | undefined>; initialSelector?: string }) {
   let active = false, opener: HTMLElement | null = null
   const suspended = (node: HTMLElement) => !!node.closest('[inert]') || (() => { const d = document.querySelector<HTMLElement>('dialog[open]'); return !!d && !d.contains(node) })()

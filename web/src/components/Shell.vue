@@ -13,11 +13,12 @@ import { useSettings } from '../stores/settings'
 import { useSources } from '../stores/sources'
 import { useStatus } from '../stores/status'
 import { useTheme } from '../stores/theme'
+import { useUpload } from '../stores/upload'
 import HelpModal from './HelpModal.vue'
 import Icon, { type IconName } from './Icon.vue'
 
 const route = useRoute(), router = useRouter(), phone = usePhone(), now = useNow(), sources = useSources(), downloads = useDownloads(), status = useStatus()
-const events = useEvents(), theme = useTheme(), settings = useSettings(), help = useHelp(), bulk = useBulk(), inbox = useInbox()
+const events = useEvents(), theme = useTheme(), settings = useSettings(), help = useHelp(), bulk = useBulk(), inbox = useInbox(), upload = useUpload()
 
 const tabs = computed<{ to: string; label: string; icon: IconName }[]>(() => [
   { to: '/library', label: 'Library', icon: 'library' },
@@ -30,7 +31,7 @@ function lampFor(to: string): string {
   if (to === '/downloads') return downloads.busy ? 'downloads in progress' : ''
   if (to === '/status') return status.attention.join(', ')
   const waiting = inbox.info?.pending ? `${inbox.info.pending} ${inbox.info.pending === 1 ? 'proposal' : 'proposals'} to review` : ''
-  return to === '/library' ? [bulk.working ? 'bulk run in progress' : '', phone.value ? waiting : ''].filter(Boolean).join(', ') : to === '/inbox' ? waiting : ''
+  return to === '/library' ? [bulk.working ? 'bulk run in progress' : '', upload.active ? 'upload in progress' : '', phone.value ? waiting : ''].filter(Boolean).join(', ') : to === '/inbox' ? waiting : ''
 }
 const section = computed(() => tabs.value.find((t) => isOn(t.to))?.to), current = computed(() => downloads.running[0])
 const two = (n: number) => String(n).padStart(2, '0')
@@ -79,8 +80,29 @@ useChord('p', (k) => {
   return true
 })
 
-onMounted(() => { events.connect(); void Promise.allSettled([status.check(), bulk.check(), inbox.detect()]) })
-onBeforeUnmount(() => { events.disconnect(); help.sheet = null })
+function onWindowDrag(e: DragEvent) {
+  if ((upload.open || upload.active) && e.dataTransfer?.types.includes('Files')) e.preventDefault()
+}
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (!upload.active) return
+  e.preventDefault()
+  e.returnValue = ''
+}
+
+onMounted(() => {
+  events.connect()
+  void Promise.allSettled([status.check(), bulk.check(), inbox.detect()])
+  window.addEventListener('dragover', onWindowDrag)
+  window.addEventListener('drop', onWindowDrag)
+  window.addEventListener('beforeunload', onBeforeUnload)
+})
+onBeforeUnmount(() => {
+  events.disconnect()
+  help.sheet = null
+  window.removeEventListener('dragover', onWindowDrag)
+  window.removeEventListener('drop', onWindowDrag)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+})
 </script>
 
 <template>

@@ -27,8 +27,10 @@ const json = (method: string, body?: unknown): RequestInit => ({
 })
 
 export const get = <T>(path: string, signal?: AbortSignal) => request<T>(path, signal ? { signal } : undefined)
-export const post = <T>(path: string, body?: unknown) => request<T>(path, json('POST', body))
+export const post = <T>(path: string, body?: unknown, signal?: AbortSignal) => request<T>(path, signal ? { ...json('POST', body), signal } : json('POST', body))
 export const put = <T>(path: string, body: unknown) => request<T>(path, json('PUT', body))
 export const del = <T>(path: string) => request<T>(path, { method: 'DELETE' })
 export const upload = <T>(path: string, file: Blob) => request<T>(path, { method: 'POST', headers: { 'Content-Type': file.type }, body: file })
+export const putChunk = <T>(path: string, chunk: Blob, signal?: AbortSignal) =>
+  request<T>(path, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: chunk, signal })
 export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err))

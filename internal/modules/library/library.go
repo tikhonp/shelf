@@ -5,6 +5,7 @@
 package library
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"errors"
@@ -54,6 +55,8 @@ type Module struct {
 
 	historyReader libraryport.HistoryReader
 	root          string
+	uploadDir     string
+	uploads       *uploadManager
 	log           *slog.Logger
 	store         store
 	ix            *index
@@ -75,7 +78,6 @@ type Module struct {
 	mu            sync.Mutex
 	config        ConfigReader
 	recs          RecordsReader
-	rules         *tagio.Rules
 	busy          func(dir string) bool
 	scan          func(ctx context.Context) error
 	nav           *Navidrome
@@ -85,7 +87,7 @@ type Module struct {
 
 // New returns the module.
 func New() *Module {
-	return &Module{Every: IndexEvery, DeleteWait: DeleteWait, FFmpeg: "ffmpeg", kick: make(chan struct{}, 1), rules: tagio.DefaultRules()}
+	return &Module{Every: IndexEvery, DeleteWait: DeleteWait, FFmpeg: "ffmpeg", kick: make(chan struct{}, 1)}
 }
 
 func (*Module) Name() string { return Name }
@@ -124,15 +126,20 @@ func (m *Module) navidrome() *Navidrome {
 }
 
 func (m *Module) currentRules() *tagio.Rules {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.rules
+	if m.ix != nil {
+		if r := m.ix.current(); r != nil {
+			return r
+		}
+	}
+	return tagio.DefaultRules()
 }
 
 // Init keeps the music folder's path and the database. The walk reads the
 // whole library, so it waits for Run, which only serve calls.
 func (m *Module) Init(d module.Deps) error {
 	m.root, m.log, m.jobs, m.hub = d.Cfg.MusicDir, d.Log, d.Jobs, d.Hub
+	m.uploadDir = cmp.Or(d.Cfg.UploadDir, "uploads")
+	m.uploads = newUploadManager(m.root)
 	m.store = store{db: d.DB, historyReader: m.historyReader, countsCache: &countsCache{}}
 	m.covers = coverStore{dir: filepath.Join(d.Cfg.DataDir, "library", "covers")}
 	m.thumbs = newThumbCache(filepath.Join(d.Cfg.DataDir, "library", "thumbs"))
@@ -152,7 +159,8 @@ func (m *Module) Init(d module.Deps) error {
 	m.mu.Lock()
 	config, recs := m.config, m.recs
 	m.mu.Unlock()
-	m.ix = &index{root: m.root, uid: os.Getuid(), store: m.store, config: config, recs: recs, sources: d.Sources, log: d.Log,
+	m.ix = &index{root: m.root, uploadDir: m.uploadDir, uid: os.Getuid(), store: m.store, config: config, recs: recs, sources: d.Sources, log: d.Log,
+		state: Status{UploadDir: m.uploadDir, CoverNames: nonNil(tagio.DefaultRules().CoverNames())},
 		publish: func(s Status) {
 			if d.Hub != nil {
 				d.Hub.Publish(Topic, s)
@@ -195,6 +203,11 @@ func (m *Module) startupCleanup(ctx context.Context) {
 		if err != nil {
 			m.log.Warn("temp sweep", "error", err)
 		}
+		if n, err := sweepUploadStaging(m.root, m.uploadDir, os.Getuid()); err != nil {
+			m.log.Warn("upload staging sweep", "error", err)
+		} else if n > 0 {
+			m.log.Info("removed leftover upload staging folders", "count", n)
+		}
 		if err := m.reconcileAll(bg); err != nil {
 			m.log.Error("library: settle interrupted changes", "error", err)
 		}
@@ -204,6 +217,7 @@ func (m *Module) startupCleanup(ctx context.Context) {
 // Run sweeps leftover temp files, settles interrupted changes, probes top
 // folders, then walks the music folder at start, every m.Every, and on Kick.
 func (m *Module) Run(ctx context.Context) error {
+	defer m.uploads.closeAll()
 	sweep := func(name string, fn func() (int, error)) {
 		if n, err := fn(); err != nil {
 			m.log.Warn(name+" temp sweep", "error", err)
@@ -236,7 +250,6 @@ func (m *Module) Run(ctx context.Context) error {
 		if err := m.ix.walk(ctx); err != nil && ctx.Err() == nil {
 			m.log.Warn("library: index", "error", err)
 		}
-		m.withLock(func() { m.rules = m.ix.current() })
 		t.Reset(m.Every)
 	}
 }

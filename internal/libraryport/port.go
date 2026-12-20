@@ -254,7 +254,7 @@ type HistoryPage struct {
 }
 type HistoryChange struct {
 	ID        int64         `json:"id"`
-	Kind      string        `json:"kind"` // save | undo | redo | delete | run
+	Kind      string        `json:"kind"` // save | undo | redo | delete | upload | run
 	Target    *int64        `json:"target"`
 	Origin    string        `json:"origin"` // "" or "proposal:<p>/acceptance:<a>"
 	AuthorID  string        `json:"author_id"`
@@ -265,7 +265,7 @@ type HistoryChange struct {
 	State     string        `json:"state"`
 	Undone    bool          `json:"undone"`
 	CreatedAt string        `json:"created_at"`
-	Files     []HistoryFile `json:"files"` // empty for run heads and deletes
+	Files     []HistoryFile `json:"files"` // empty for run heads, uploads, and deletes
 	Truncated bool          `json:"truncated,omitempty"`
 }
 

@@ -3,6 +3,7 @@
 Music Shelf manages a Navidrome music library from a single Go binary with SQLite and an embedded web UI.
 
 - Edit tags, covers, and lyrics in the browser with suggestions from file names, MusicBrainz, Cover Art Archive, LRCLIB, AcoustID, and optional sources or agents.
+- Upload albums into the library from folders, audio files, or `.zip` archives.
 - Check albums against Navidrome's tagging guide, run ReplayGain in bulk, and undo any save.
 - Trigger Navidrome scans after edits, and remove missing tracks after deleting a release folder.
 - Enable optional accounts and passkeys with `SHELF_AUTH_PROVIDER=simple`.

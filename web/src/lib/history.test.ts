@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { ChangeFile, LibraryChange } from '../api/types'
-import { changeTags, changeTagWords, changeTitle, deletedLines, historyLines, keyWord, reversible, runNote, slotWords, stateClass, stateWord, undoSlot } from './history'
+import { changeTags, changeTagWords, changeTitle, deletedLines, historyLines, keyWord, reversible, runNote, slotWords, stateClass, stateWord, undoSlot, uploadedLines } from './history'
 
 const file = (path: string, keys: ChangeFile['keys'], over: Partial<ChangeFile> = {}): ChangeFile => ({ track_id: 1, path, kind: 'audio', written: true, revision: 'r', keys, cover_before: '', cover_after: '', ...over })
 const k = (key: string, before: string[], after: string[]) => ({ key, before, after })
@@ -46,9 +46,28 @@ const ch = (over: Partial<LibraryChange> = {}) => ({ kind: 'save', state: 'done'
 
 test('a change says its state in the app\'s words, and a queued one says Saving', () => {
   expect([ch(), ch({ state: 'queued' }), ch({ state: 'writing' }), ch({ state: 'partial' }), ch({ state: 'failed' }), ch({ undone: true })].map(stateWord)).toEqual(['Saved', 'Saving', 'Saving', 'Partial', 'Failed', 'Undone'])
-  expect([ch({ kind: 'delete' }), ch({ kind: 'delete', state: 'queued' })].map(stateWord)).toEqual(['Deleted', 'Deleting'])
+  expect([ch({ kind: 'delete' }), ch({ kind: 'delete', state: 'queued' }), ch({ kind: 'upload' })].map(stateWord)).toEqual(['Deleted', 'Deleting', 'Uploaded'])
   expect([ch(), ch({ state: 'queued' }), ch({ undone: true })].map(stateClass)).toEqual(['done', 'run', 'canceled'])
-  expect([ch(), ch({ state: 'partial' }), ch({ state: 'failed' }), ch({ kind: 'delete' })].map(reversible)).toEqual([true, true, false, false])
+  expect([ch(), ch({ state: 'partial' }), ch({ state: 'failed' }), ch({ kind: 'delete' }), ch({ kind: 'upload' })].map(reversible)).toEqual([true, true, false, false, false])
+})
+
+test('an upload says what it added and is not reversible', () => {
+  const c = {
+    kind: 'upload',
+    folder: 'uploads/The Black Dog',
+    uploaded: { files: 15, audio_files: 11, bytes: 379_000_000, skipped: 2, archive: 'album.zip', cover_promoted: 'Art.jpeg to cover.jpg' },
+  } as unknown as LibraryChange
+  expect(changeTitle(c)).toBe('Upload')
+  expect(changeTags(c)).toBe('')
+  expect(changeTagWords(c)).toBe('')
+  expect(undoSlot(c)).toBe(false)
+  expect(uploadedLines(c)).toEqual([
+    { label: 'Folder', value: 'uploads/The Black Dog' },
+    { label: 'Files', value: '11 tracks, 15 files, 379 MB' },
+    { label: 'Archive', value: 'album.zip' },
+    { label: 'Cover', value: 'Art.jpeg to cover.jpg' },
+    { label: 'Skipped', value: '2 files' },
+  ])
 })
 
 test('an album\'s History names the kind of change and counts tags and the cover', () => {

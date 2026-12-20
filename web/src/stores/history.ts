@@ -48,7 +48,7 @@ export const useHistory = defineStore('history', () => {
   function applyChange(c: LibraryChange) {
     if (!ended(c)) return
     const save = running.value[c.id]
-    if (save === undefined) { if (c.run || c.kind === 'delete' || changes.value.some((x) => x.id === c.id)) void load(); return }
+    if (save === undefined) { if (c.run || c.kind === 'delete' || c.kind === 'upload' || changes.value.some((x) => x.id === c.id)) void load(); return }
     const { [c.id]: _, ...rest } = running.value; running.value = rest
     if (c.conflicts.length) conflicts.value = { ...conflicts.value, [save]: c.conflicts }
     if (c.state === 'failed') error.value = c.error

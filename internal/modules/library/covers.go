@@ -47,7 +47,11 @@ var (
 )
 
 func (*Module) BodyLimits() map[string]int64 {
-	return map[string]int64{"/api/library/covers": uploadLimit, "/api/library/albums/:id/save": 8 << 20}
+	return map[string]int64{
+		"/api/library/covers":                  uploadLimit,
+		"/api/library/albums/:id/save":         8 << 20,
+		"/api/library/uploads/:id/files/:file": uploadChunkLimit,
+	}
 }
 
 type coverStore struct{ dir string }

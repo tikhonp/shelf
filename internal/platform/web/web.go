@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	CSP = "default-src 'self'; img-src 'self' https://static.qobuz.com https://*.mzstatic.com data:; " +
+	CSP = "default-src 'self'; img-src 'self' https://static.qobuz.com https://*.mzstatic.com data: blob:; " +
 		"style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; " +
 		"base-uri 'none'; form-action 'self'"
 	KeepAlive = 15 * time.Second

@@ -21,6 +21,7 @@ import SearchField from './SearchField.vue'
 interface FilterEntry { label: string; filter: string; folder?: string; source?: string; type?: string; count: number }
 
 const props = defineProps<{ current?: number }>()
+const emit = defineEmits<{ upload: [] }>()
 const phone = usePhone(), library = useLibrary(), bulk = useBulk(), downloads = useDownloads(), route = useRoute(), router = useRouter()
 const showSource = computed(() => !!downloads.enabled || (library.filters?.sources.length ?? 0) > 0 || library.albums.some((a) => !!a.source.id))
 const menu = ref(false), pop = ref<HTMLElement>(), root = ref<HTMLElement>(), searchEl = ref<InstanceType<typeof SearchField>>(), row = ref(-1), lastOpen = ref(0)
@@ -144,7 +145,7 @@ onBeforeUnmount(() => library.cancelSearch())
 
     <div v-if="firstIndex" class="state"><div class="lcd tight"><div class="line g10"><span class="lcd-big num">{{ library.index?.read ?? 0 }}</span><span class="lcd-l">FILES READ</span></div></div><p class="t2 center">Shelf is reading the music folder for the first time. Albums appear here when it ends.</p></div>
     <div v-else-if="library.error" class="state"><p class="bad-text">{{ library.error }}</p><button type="button" class="key block" @click="library.load()">Try again</button></div>
-    <div v-else-if="none" class="state"><div class="lcd lcd-state"><div class="lcd-big">NO ALBUMS</div><div v-if="library.filtering" class="lcd-l">FILTER: {{ filterName.toUpperCase() }}</div></div><p class="t2 center">{{ noneWords }}</p><button v-if="library.filtering || library.appliedQuery" type="button" class="key block" @click="library.clear()">Clear filter and search</button></div>
+    <div v-else-if="none" class="state"><div class="lcd lcd-state"><div class="lcd-big">NO ALBUMS</div><div v-if="library.filtering" class="lcd-l">FILTER: {{ filterName.toUpperCase() }}</div></div><p class="t2 center">{{ noneWords }}</p><button v-if="library.filtering || library.appliedQuery" type="button" class="key block" @click="library.clear()">Clear filter and search</button><button v-else type="button" class="key sun block" @click="emit('upload')"><Icon name="upload" size="s" />Upload album</button></div>
 
     <div v-else-if="phone" class="rows list-phone" role="list" aria-label="Albums">
       <div v-for="{ a, tape, cover, line, lit } in albumRows" :key="a.id" class="row lib-prow" role="listitem">

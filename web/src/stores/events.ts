@@ -10,6 +10,7 @@ import { useInbox } from './inbox'
 import { useLibrary } from './library'
 import { useSources } from './sources'
 import { useStatus } from './status'
+import { useUpload } from './upload'
 
 const read = <T>(m: Event) => JSON.parse((m as MessageEvent<string>).data) as T
 
@@ -23,7 +24,7 @@ export const useEvents = defineStore('events', () => {
     return Promise.allSettled([
       dl, ed.saving || ed.deleting ? ed.recheck() : ed.reload(true), useBulk().check(),
       lib.loadIndex(), lib.load(), lib.loadFilters(), lib.refreshGenres(), useHistory().load(), useInbox().reload(),
-    ])
+    ]).finally(() => useUpload().recheck())
   }
 
   const leave = () => { stream?.close(); stream = null; connected.value = false }
@@ -39,7 +40,7 @@ export const useEvents = defineStore('events', () => {
     const on = <T>(topic: string, fn: (v: T) => void) => stream!.addEventListener(topic, (m) => fn(read<T>(m)))
     on<DownloadEvent>('download', (e) => useDownloads().applyEvent(e))
     on<ScanEvent>('scan', (e) => useStatus().applyScan(e))
-    on<LibraryIndex>('library', (e) => { if (useLibrary().applyIndex(e)) void useEditor().follow() })
+    on<LibraryIndex>('library', (e) => { if (useLibrary().applyIndex(e)) void useEditor().follow(); useUpload().onIndexEvent(e) })
     on<LibraryChange>('change', (c) => { useEditor().applyChange(c); useHistory().applyChange(c); useInbox().applyLibraryChange(c) })
     on<{ proposal?: number }>('inbox', (e) => useInbox().applyHub(e))
     on<RunProgress>('run', (e) => useBulk().applyRun(e))

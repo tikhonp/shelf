@@ -9,6 +9,7 @@ function day(time?: string): string {
 
 export function sourceWords(s: LibrarySource): string {
   if (!s.id) return 'No known source'
+  if (s.id === 'upload') return 'Uploaded to Shelf'
   const when = day(s.at) ? ` on ${day(s.at)}` : ''
   const map: Record<string, string> = {
     download: `Downloaded from ${s.name}${when}`,

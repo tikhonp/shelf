@@ -61,7 +61,7 @@ export interface LibraryFilters {
   albums: number; issues: number; no_mbid: number; kinds: LibraryCount[]; folders: LibraryCount[]
   sources: { id: string; name: string; albums: number }[]; no_source: number; types: LibraryCount[]
 }
-export interface LibraryIndex { indexing: boolean; ready: boolean; albums: number; tracks: number; read: number; error: string }
+export interface LibraryIndex { indexing: boolean; ready: boolean; albums: number; tracks: number; read: number; error: string; last_index?: string | null; upload_dir?: string; cover_names?: string[] }
 export interface TagKey { key: string; fields?: string[]; values: string[]; read_only?: boolean }
 export interface LibraryTrack {
   id: number; path: string; disc: number; track: number; title: string; artist: string; duration: number
@@ -85,12 +85,29 @@ export interface DeletedFolder {
   files: number; bytes: number; albums: { title: string; artist: string }[]; forgot: number
   navidrome: '' | 'waiting' | 'removed' | 'purges' | 'none' | 'failed' | 'off'; navidrome_tracks: number
 }
+export interface UploadedFolder {
+  files: number; audio_files: number; bytes: number; skipped: number; archive?: string; cover_promoted?: string
+}
 export interface LibraryChange {
-  author?: string; author_id?: string | null; id: number; kind: 'save' | 'undo' | 'redo' | 'delete'; target: number | null
+  author?: string; author_id?: string | null; id: number; kind: 'save' | 'undo' | 'redo' | 'delete' | 'upload'; target: number | null
   album_id: number; folder: string; title: string; artist: string; state: ChangeState; reason: string; error: string
   undone: boolean; tags: number; cover: boolean; tracks: number; conflicts: ChangeConflict[]; job_id: number | null
-  created_at: string; finished_at: string | null; files?: ChangeFile[]; run?: RunSummary; deleted?: DeletedFolder; origin?: string | null
+  created_at: string; finished_at: string | null; files?: ChangeFile[]; run?: RunSummary; deleted?: DeletedFolder; uploaded?: UploadedFolder; origin?: string | null
 }
+export interface UploadFileState {
+  index: number; source_path: string; dest_path: string; size: number; received: number; audio: boolean; cover_promoted?: boolean
+}
+export interface UploadSkipped { path: string; reason: string }
+export interface UploadSession {
+  id: string; state: 'uploading' | 'finishing' | 'done'; folder: string; folder_name: string; archive: boolean
+  chunk_bytes: number; files: UploadFileState[]; skipped: UploadSkipped[]; warnings: string[]
+  audio_files: number; total_bytes: number; received_bytes: number; cover_promoted?: string
+  change_id?: number; indexed?: boolean; indexing?: boolean; albums?: LibraryAlbum[]
+}
+export interface UploadChunkResult {
+  index: number; received: number; size: number; complete: boolean; received_bytes: number; total_bytes: number
+}
+export interface UploadCheck { ok: boolean; folder?: string; reason?: string; error?: string }
 export interface RunSummary { fixes: string[]; albums: number; files: number; skipped: number; failed: number }
 export interface RunSelection { albums?: number[]; all?: boolean; q?: string; filter?: string; folder?: string; source?: string; type?: string; except?: number[] }
 export interface RunSample { album: string; key: string; before: string; after: string }

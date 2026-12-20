@@ -166,12 +166,12 @@ Rules:
 - `kinds` lists the issue kinds between commas, so the filter matches `,kind,`. `search` is the title, artist, and folder, Unicode case-folded with typographic quotes and dashes made plain. Queries fold stored values through `shelf_fold` and match up to 20 whitespace-separated terms literally.
 - `library_state` holds one row, `navidrome_config`, with the tag settings last read from Navidrome as JSON.
 
-`00002_changes.sql`, with columns from `00003_covers.sql` and `00005_cover_descriptions.sql`, holds every tag write and every delete. Unlike the index, the files can't rebuild it. `00006_runs.sql` below adds `parent` to `library_changes`, and `00007_deletes.sql` builds the table again to add the kind `delete`, with foreign keys off so the old table's drop deletes nothing, and the ID sequence kept.
+`00002_changes.sql`, with columns from `00003_covers.sql` and `00005_cover_descriptions.sql`, holds every tag write, album upload, and delete. Unlike the index, the files can't rebuild it. `00006_runs.sql` below adds `parent` to `library_changes`, `00007_deletes.sql` adds the kind `delete`, and `00014_uploads.sql` rebuilds the table again with foreign keys off to add the kind `upload` while keeping all existing rows and the ID sequence.
 
 ```sql
 CREATE TABLE library_changes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT NOT NULL CHECK (kind IN ('save', 'undo', 'redo', 'delete')),
+    kind        TEXT NOT NULL CHECK (kind IN ('save', 'undo', 'redo', 'delete', 'upload')),
     target      INTEGER REFERENCES library_changes (id) ON DELETE CASCADE, -- the save an undo or redo works on
     album_id    INTEGER NOT NULL,          -- the index's album row when asked for; no foreign key
     folder      TEXT NOT NULL,
@@ -181,7 +181,7 @@ CREATE TABLE library_changes (
     reason      TEXT NOT NULL DEFAULT '',  -- 'conflict', 'locked', 'busy', 'refused', 'verify', 'interrupted', 'cancelled', 'error'
     error       TEXT NOT NULL DEFAULT '' CHECK (length(error) <= 4100),
     undone      INTEGER NOT NULL DEFAULT 0 CHECK (undone IN (0, 1)),
-    request     TEXT NOT NULL DEFAULT '{}', -- JSON: the edits as asked, or what a delete removed
+    request     TEXT NOT NULL DEFAULT '{}', -- JSON: the edits as asked, what a delete removed, or what an upload saved
     conflicts   TEXT NOT NULL DEFAULT '[]', -- JSON: what an undo or redo left alone
     tags        INTEGER NOT NULL DEFAULT 0, -- keys changed, over all files
     job_id      INTEGER,
@@ -212,7 +212,7 @@ CREATE TABLE library_change_files (
 - An `audio` row holds its front cover's hash and description before and after. The hashes are equal when the change left the cover alone. An undo that puts a removed cover back gives it its description. A `cover` row is a folder's cover file, with `{}` for its tags. The images live in `/data/library/covers` under their hashes.
 - History has no foreign key to the index, which a walk rebuilds. Paths are relative to the music folder, as in the index.
 - An undo or redo has its save as `target` and lists the keys it left alone in `conflicts`. When it replaces any file, it sets its save's `undone`, to 1 for an undo and 0 for a redo.
-- The `library.retention` job at 05:15 keeps the newest 1,000 saves and deletes, and `ON DELETE CASCADE` takes their undos, redos and files with them. Clear history deletes every ended change, except a save whose undo or redo is still to run. Retention and Clear history also keep a change with an `origin` for 10 minutes after it, or its undo or redo, ended, so the agents module records its outcome first. With agents enabled, Clear and retention first have the agents module read the finished changes, and delete only the ones it has read. If it fails, they delete nothing. The same job removes stored covers no change refers to, except uploads younger than a day, sweeps expired cached transcodes and stale temp files under `/data/library/transcodes`, and trims expired or over-budget cover thumbnails under `/data/library/thumbs`. Migration `00012_perf.sql` adds `library_change_files (path, change_id)` and `library_changes (album_id, id)` indexes for album-scoped history queries.
+- The `library.retention` job at 05:15 keeps the newest 1,000 saves, uploads, and deletes, and `ON DELETE CASCADE` takes their undos, redos and files with them. Clear history deletes every ended change, except a save whose undo or redo is still to run. Retention and Clear history also keep a change with an `origin` for 10 minutes after it, or its undo or redo, ended, so the agents module records its outcome first. With agents enabled, Clear and retention first have the agents module read the finished changes, and delete only the ones it has read. If it fails, they delete nothing. The same job removes stored covers no change refers to, except uploads younger than a day, sweeps expired cached transcodes and stale temp files under `/data/library/transcodes`, and trims expired or over-budget cover thumbnails under `/data/library/thumbs`. Migration `00012_perf.sql` adds `library_change_files (path, change_id)` and `library_changes (album_id, id)` indexes for album-scoped history queries.
 
 `00004_lookups.sql` holds what suggestions looked up. The services can answer again, so nothing here is a record.
 

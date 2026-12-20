@@ -178,7 +178,7 @@ export const keyGroupsByPage: Record<KeyPage, KeyGroup[]> = {
       ['Open the filter', 'F'],
       ['Close or unselect', 'Esc'],
     ),
-    g('Views', ['History', 'H'], ['Bulk run', 'B'], ['Tagging guide', 'G'], ['This sheet', '?']),
+    g('Views', ['Upload album', 'U'], ['History', 'H'], ['Bulk run', 'B'], ['Tagging guide', 'G'], ['This sheet', '?']),
     g(
       'Fields',
       ['Next field', 'Tab'],

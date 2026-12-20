@@ -136,7 +136,7 @@ The design's own decisions are in [ui/design/README.md](ui/design/README.md): th
 | A tag that belongs to a single track, such as Title, Track, ISRC, a track ID, track gain or lyrics, is read-only with no track selected. A suggestion may still fill every track with its own ID. | Typing at album level would give every track the same value. |
 | A multi-value tag has one input per value, and pressing a suggestion adds it as another value. | Navidrome's guide prefers `ARTISTS` and `ALBUMARTISTS` with one artist per value, and it never splits those. A single input with a separator breaks names that hold the separator. Adding loses nothing, and each value can be removed. |
 | Adding a custom field whose key already has a row goes to that row. A new key Navidrome reads goes under Standard. | Two rows must never edit one tag. |
-| The Library tab shows the amber lamp only while a bulk run works. | A run can take about 12 hours, and issues would light the lamp on nearly every album. |
+| The Library tab shows the amber lamp while a bulk run or an album upload works. | A run or a large upload can run in the background, while issues would light the lamp on nearly every album. |
 | On a phone the editor covers albums, issues and main fields with suggestions. It also has the album's History. Custom fields, bulk runs and the global History need a desktop. | The owner's choice. |
 | A History cap before Delete opens an album's own History at `/library/<id>?view=history`. On the desktop the cap sits after All fields and stays lit, History takes the place of the Editor and the Tracks window, and pressing the cap again brings the Editor back. On the phone History is a page with a back button. The global History stays as it is. | The owner's choice on 2026-11-12. With an album open, the owner couldn't see who changed it, what changed, or when. |
 | A row in an album's History names the kind of change: "Save", "Save: cover", the run's title, or "Delete". The global History keeps album names, such as "Deleted: Blue". | The owner's choice, except for "Delete", which the build chose. The title bar already names the album. |
@@ -253,6 +253,16 @@ The design's own decisions are in [ui/design/README.md](ui/design/README.md): th
 | `POST /runs` lists only the calling connection's outstanding work. | The prompt has an agent answer only its own proposals, and the lists stay short. |
 | The built-in agent setup prompt keeps only Shelf's API contract, Navidrome tagging rules, and rule-learning workflow. | Each self-hoster develops their own tagging rules in Memory instead of inheriting fixed preferences. |
 | Agent throttling uses four environment variables: `SHELF_AGENT_DAILY_PROPOSALS`, `SHELF_AGENT_DAILY_LOOKUPS`, `SHELF_AGENT_MAX_PENDING`, and `SHELF_AGENT_RATE_LIMIT`. Request burst is three times the rate limit, cover offers share the daily lookup budget, and internal storage and shape caps stay fixed constants (500 MiB daily cover upload bytes, 2,000 daily runs, 50 agent revisions and 100 agent comments per proposal). | Four settings bound inbox backlog, daily proposal output, external service lookups, and API request rate without per-endpoint quota sprawl or dynamic schema bounds, while fixed internal ceilings keep disk and database growth bounded. |
+
+## Album uploads
+
+| Decision | Why |
+| --- | --- |
+| Album uploads live in the `library` module under `SHELF_UPLOAD_DIR`, which defaults to `uploads`, whether `SHELF_DOWNLOADS_ENABLED` is `true` or `false`. | Users running Shelf for tagging without Qobuz or Apple Music still need to upload albums from elsewhere. |
+| Uploads send 8 MiB raw chunks in order into a dot-prefixed staging folder on `/music` and fall back to 1 MiB on HTTP 413. Finish publishes the folder with an exclusive directory rename. | Lossless albums reach hundreds of megabytes or gigabytes and exceed common reverse-proxy request limits. Staging on `/music` keeps the publish atomic and hidden from Navidrome and index walks until verified. |
+| Single `.zip` archives use the same chunked session. The server extracts them with Go's `archive/zip` and unwraps a single shared top folder. | Bandcamp and other stores deliver albums as `.zip` files, and mobile browsers pick `.zip` files more reliably than folders. |
+| Shelf keeps all non-system files and one-level subfolders such as `CD 1`, `Bonus`, and `Scans`. It skips OS metadata, `.mp4`, `shelf.txt`, and `.ndignore`, and renames a single root JPEG or PNG to `cover.jpg` or `cover.png` when no standard cover exists. | Users keep rip logs, CUE sheets, and scans with their albums. Without renaming, cover files such as `Album.jpeg` stay hidden in Navidrome. |
+| Uploads appear in History as non-undoable `upload` changes (`00014_uploads.sql`) and receive the `Upload` source in Library without a `source.Registry` entry. | Uploaded albums stay filterable by source and show their author in album and global History without adding entries to Search or Downloads. |
 
 ## First account from the web UI
 

@@ -211,7 +211,7 @@ func sizeText(b int64) string {
 func (s store) albumsUnder(ctx context.Context, folder string) ([]albumRow, error) {
 	var rows []albumRow
 	err := s.db.R.SelectContext(ctx, &rows, `SELECT `+albumCols+` FROM library_albums
-		WHERE folder = ? OR substr(folder, 1, ?) = ? ORDER BY id`, folder, len(folder)+1, folder+"/")
+		WHERE folder = ? OR substr(folder, 1, length(?) + 1) = ? || '/' ORDER BY id`, folder, folder, folder)
 	return rows, err
 }
 

@@ -50,13 +50,27 @@ func (m *Module) routes(api *echo.Group) {
 	api.POST("/library/runs/:id/cancel", m.cancelRun)
 	api.GET("/library/remote/:id", m.remoteImage)
 	api.POST("/library/remote/:id/cover", m.remoteCover)
+	api.GET("/library/uploads/check", m.checkUpload)
+	api.POST("/library/uploads", m.createUpload)
+	api.GET("/library/uploads/:id", m.getUpload)
+	api.PUT("/library/uploads/:id/files/:file", m.putUploadChunk)
+	api.POST("/library/uploads/:id/finish", m.finishUpload)
+	api.DELETE("/library/uploads/:id", m.cancelUpload)
 }
 
-func (m *Module) getIndex(c *echo.Context) error { return c.JSON(http.StatusOK, m.ix.status()) }
+func (m *Module) getIndex(c *echo.Context) error {
+	st := m.ix.status()
+	st.UploadDir = m.resolvedUploadDir()
+	st.CoverNames = nonNil(m.currentRules().CoverNames())
+	return c.JSON(http.StatusOK, st)
+}
 
 func (m *Module) postIndex(c *echo.Context) error {
+	st := m.ix.status()
 	m.Kick()
-	return c.JSON(http.StatusAccepted, m.ix.status())
+	st.UploadDir = m.resolvedUploadDir()
+	st.CoverNames = nonNil(m.currentRules().CoverNames())
+	return c.JSON(http.StatusAccepted, st)
 }
 
 func httpNotFound(err error, what string) error {
@@ -205,7 +219,7 @@ func releaseType(t string) (string, bool) {
 }
 
 func (m *Module) validSource(id string) bool {
-	if id == "" || id == "none" {
+	if id == "" || id == "none" || id == UploadSourceID {
 		return true
 	}
 	if m.sources == nil {
@@ -226,6 +240,9 @@ func (m *Module) filters(c *echo.Context) error {
 		if a := n.Sources[s.id]; a > 0 {
 			out.Sources = append(out.Sources, sourceCountJSON{ID: s.id, Name: s.name, Albums: a})
 		}
+	}
+	if a := n.Sources[UploadSourceID]; a > 0 {
+		out.Sources = append(out.Sources, sourceCountJSON{ID: UploadSourceID, Name: UploadSourceName, Albums: a})
 	}
 	for _, k := range Kinds {
 		out.Kinds = append(out.Kinds, countJSON{Name: string(k), Albums: n.Kinds[k]})
@@ -587,6 +604,7 @@ type changeJSON struct {
 	Files      []changeFileJSON `json:"files,omitempty"`
 	Run        *runSummaryJSON  `json:"run,omitempty"`
 	Deleted    *storedDelete    `json:"deleted,omitempty"`
+	Uploaded   *storedUpload    `json:"uploaded,omitempty"`
 }
 
 type conflictJSON struct {
@@ -643,6 +661,15 @@ func (m *Module) changesJSON(ctx context.Context, rows []changeRow) []changeJSON
 					sd.Albums = []deletedAlbum{}
 				}
 				j.Deleted = &sd
+			}
+			out[i] = j
+			continue
+		}
+		if c.Kind == KindUpload {
+			var su storedUpload
+			if json.Unmarshal([]byte(c.Request), &su) == nil {
+				j.Uploaded = &su
+				j.Tracks = su.AudioFiles
 			}
 			out[i] = j
 			continue

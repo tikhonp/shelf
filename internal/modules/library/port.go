@@ -257,7 +257,7 @@ func (p port) historyChange(ctx context.Context, r changeRow, review bool) (libr
 		}
 		return hc, nil
 	}
-	if r.Kind == KindDelete {
+	if r.Kind == KindDelete || r.Kind == KindUpload {
 		return hc, nil
 	}
 	files, err := m.store.changeFiles(ctx, r.ID)
