@@ -1,19 +1,20 @@
 # Vision
 
-Music Shelf manages a personal Navidrome library. Navidrome streams the music. Library tagging is always on. Downloads and external library agents are opt-in.
+Music Shelf manages a personal Navidrome library. Navidrome streams the music. Library tagging and album uploads are always on. Downloads and external library agents are opt-in.
 
 ## Library
 
-The Library tab is the home screen. It lists every album with its quality, plus its source when known, and handles tag editing:
+The Library tab is the home screen. It lists every album with its quality, plus its source when known, and handles album uploads and tag editing:
 
+- Upload album folders, audio and sidecar files, or single `.zip` archives into the library upload folder.
 - Edit all tags, custom fields, covers, and lyrics, with in-browser playback.
 - Show suggestions beside tag fields from file and folder names, MusicBrainz, LRCLIB, AcoustID, and optional download sources or agents.
 - Check albums against Navidrome's tagging guide and apply fixes only when started by the user.
-- Keep undoable history for every save, across restarts.
+- Keep history for saves, uploads, and deletes across restarts, with undo for every save.
 - Measure and write ReplayGain in the background.
-- Trigger a Navidrome scan after edits.
+- Trigger a Navidrome scan after edits and uploads.
 
-Shelf edits tags and covers, deletes a release folder only when asked, and never renames or moves files. Nothing changes automatically after a download.
+Shelf writes uploaded albums into the upload folder, edits tags and covers, deletes a release folder only when asked, and never renames or moves existing files. Nothing changes automatically after an upload or download.
 
 ## Optional downloads
 
