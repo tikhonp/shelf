@@ -2,6 +2,8 @@
 
 Music Shelf manages a Navidrome music library from a single Go binary with SQLite and an embedded web UI.
 
+![Music Shelf with a tag change staged for “Reckoner” from Radiohead’s In Rainbows, alongside the album list and player](docs/ui/library-editor.png)
+
 - Edit tags, covers, and lyrics in the browser with suggestions from file names, MusicBrainz, Cover Art Archive, LRCLIB, AcoustID, and optional sources or agents.
 - Upload albums into the library from folders, audio files, or `.zip` archives.
 - Check albums against Navidrome's tagging guide, run ReplayGain in bulk, and undo any save.
