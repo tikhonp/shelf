@@ -9,20 +9,20 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "pinia": "^4.1.0",
-    "vue": "^3.5.47",
-    "vue-router": "^5.6.1"
+    "pinia": "^4.1.1",
+    "vue": "^3.5.48",
+    "vue-router": "^5.7.6"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.2",
     "@vue/test-utils": "^2.6.0",
     "@vue/tsconfig": "^0.9.1",
-    "jsdom": "^31.0.1",
+    "jsdom": "~31.2.0",
     "typescript": "~6.0.3",
-    "vite": "^8.4.2",
+    "vite": "^8.4.5",
     "vitest": "~5.1.2",
-    "vue-tsc": "^3.4.1"
+    "vue-tsc": "^3.4.4"
   },
   "overrides": {
     "js-beautify": {

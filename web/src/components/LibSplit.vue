@@ -8,7 +8,11 @@ let from: number | null = null
 function down(e: PointerEvent) {
   e.preventDefault()
   from = e.clientX
-  ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
+  try {
+    ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
+  } catch {
+    // Synthetic events and inactive pointers throw NotFoundError or InvalidStateError.
+  }
 }
 function drag(e: PointerEvent) {
   if (from === null) return

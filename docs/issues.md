@@ -15,5 +15,6 @@ Open bugs, upstream limits, and dependency constraints.
 
 ## Dependency constraints
 
-- **TypeScript pinned at `6.0.3`.** `vue-tsc` `3.4.1` cannot start with TypeScript 7, which dropped `lib/tsc`. Move when TypeScript 7.1 and `@vue/content-mapper` 4 are both stable, then put `vueCompilerOptions` under `contentMappers[].options` in `tsconfig` and declare global components in `GlobalComponents`.
-- **`web/package.json` overrides.** Keep the `overrides` for `glob >= 14.0.4` under `js-beautify` and `minimatch >= 11.0.10` under `editorconfig` until `js-beautify` depends on fixed versions.
+- **TypeScript pinned at `6.0.3`.** `vue-tsc` `3.4.4` cannot start with TypeScript 7, which dropped `lib/tsc`. TypeScript 7.1 is stable, so move once `@vue/content-mapper` 4 is stable, then put `vueCompilerOptions` under `contentMappers[].options` in `tsconfig` and declare global components in `GlobalComponents`.
+- **`jsdom` pinned at `31.2.0`.** `vitest` `5.1.2` reads jsdom `Blob` bytes through `jsdom/lib/generated/idl/utils.js`, which `jsdom` `31.3.0` replaced with `webidl2js-api.js` via `webidl2js` 22, breaking `URL.createObjectURL` on `File` in tests. Unpin once Vitest resolves `webidl2js-api.js`.
+- **`web/package.json` overrides.** Keep the `overrides` for `glob >= 14.0.7` under `js-beautify` and `minimatch >= 11.0.10` under `editorconfig` until `js-beautify` depends on fixed versions.
