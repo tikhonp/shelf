@@ -967,6 +967,7 @@ const undoSlot = (w: Awaited<ReturnType<typeof at>>['w']) => w.findAll('.stack >
 test('on the phone the History cap sits before Delete and opens the album\'s History, and the back button returns', async () => {
   const { w, router, calls } = await phoneAt('/library/7', phoneRoutes())
   const caps = w.find('[aria-labelledby=la-t] .tb').findAll('button').map((b) => b.text() || b.attributes('aria-label'))
+  expect(w.get('[aria-labelledby=la-t] .tb').classes()).toContain('album-tb')
   expect(caps).toEqual(['Back to the list', 'History', 'Delete', '?'])
   await w.find('[aria-labelledby=la-t] .tb').findAll('button').find((b) => b.text() === 'History')!.trigger('click')
   await flushPromises()
@@ -999,6 +1000,7 @@ test('on the phone opening /library/7?q= directly preserves ?q= through History,
     await w.get('button.lib-irow').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.fullPath).toBe('/library/7?view=issues&q=Miles')
+    expect(w.get('[aria-labelledby=li-t] .tb').classes()).not.toContain('album-tb')
     await w.find('[aria-labelledby=li-t] button[aria-label="Back to the album"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.fullPath).toBe('/library/7?q=Miles')
@@ -1162,6 +1164,7 @@ test('on the phone the ? cap explains History and gives the open change\'s full 
 test('on the phone the Release type page offers the MusicBrainz types', async () => {
   const { w } = await phoneAt('/library/7?field=releasetype')
   expect(w.find('h1').text()).toBe('Release type')
+  expect(w.get('#lf-t').classes()).toContain('ell')
   expect(w.find('.lbl-f input').attributes('list')).toBe('pf-releasetype-choices')
   expect(w.findAll('#pf-releasetype-choices option').map((o) => o.attributes('value'))).toContain('soundtrack')
   expect(w.text()).toContain('Add value')

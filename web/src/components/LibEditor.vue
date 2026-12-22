@@ -88,7 +88,7 @@ defineExpose({ toggleAll: () => (all.value = !all.value) })
   </section>
 
   <section v-else class="win" :aria-labelledby="phone ? 'la-t' : 'ld-e'">
-    <div class="tb">
+    <div class="tb" :class="{ 'album-tb': phone }">
       <template v-if="phone"><button type="button" class="wbtn" aria-label="Back to the list" @click="router.push({ name: 'library', query: albumQuery() })"><Icon name="back" /></button><h1 id="la-t">Album</h1><span class="stripes"></span><button v-if="editor.album" type="button" class="wbtn txt" @click="router.push({ query: albumQuery({ view: 'history' }) })">History</button><button v-if="editor.album" type="button" class="wbtn txt" :disabled="!!editor.saving || !!editor.deleting" @click="editor.remove()">Delete</button><button type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="help.note = help.note ? null : { title: 'Album', text: scopeNote }">?</button></template>
       <template v-else><h2 id="ld-e">Editor</h2><span class="stripes"></span><button type="button" class="rocker mini" role="switch" :aria-checked="all" @click="all = !all"><span class="rk" aria-hidden="true"><span class="rk-case"><span class="rk-paddle"></span></span></span><span class="rk-name">All fields</span></button><button type="button" class="wbtn txt" aria-pressed="false" @click="$emit('history')">History</button><button v-if="editor.album" type="button" class="wbtn txt" :disabled="!!editor.saving || !!editor.deleting" @click="editor.remove()">Delete</button><button type="button" class="wbtn" aria-label="Close the editor" @click="$emit('close')"><Icon name="close" /></button></template>
     </div>
@@ -186,6 +186,6 @@ defineExpose({ toggleAll: () => (all.value = !all.value) })
 .rs :is(.pf-open, .pf-flag) .two { gap: 2px; } .rs .ph-trks { margin-top: 10px; border-top: 1px solid var(--ink); }
 .rs .add { padding: 8px 14px 12px; } .rs .iss-name { white-space: normal; font-size: 15px; letter-spacing: .06em; line-height: 1.2; }
 .rs .sk-art { width: 72px; height: 72px; } .rs .sk-wide { width: 80%; } .rs .sk-mid { width: 55%; } .rs .sk-tall { height: 36px; }
-@media (max-width: 400px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb .stripes + * { margin-left: auto; } }
-@media (max-width: 340px) { .rs .tb #la-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }
+@media (max-width: 400px) { .rs .tb.album-tb { gap: 6px; } .rs .tb.album-tb .stripes { display: none; } .rs .tb.album-tb #la-t { margin-right: auto; } }
+@media (max-width: 340px) { .rs .tb.album-tb #la-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } .rs .tb.album-tb .stripes + * { margin-left: auto; } }
 </style>

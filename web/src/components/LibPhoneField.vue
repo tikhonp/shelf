@@ -38,7 +38,7 @@ const removeAt = (i: number) => editor.edit(props.field, view.value.values.filte
   <section class="win" aria-labelledby="lf-t">
     <div class="tb">
       <button type="button" class="wbtn" aria-label="Back to the album" @click="router.push({ query: libraryQuery(route.query, library.appliedQuery) })"><Icon name="back" /></button>
-      <h1 id="lf-t">{{ f.label }}</h1>
+      <h1 id="lf-t" class="ell">{{ f.label }}</h1>
       <span class="stripes"></span>
       <button v-if="note" type="button" class="wbtn q" aria-label="Note on this page" :aria-pressed="!!help.note" @click="help.note = help.note ? null : { title: f.label, text: note }">?</button>
     </div>
@@ -80,4 +80,5 @@ const removeAt = (i: number) => editor.edit(props.field, view.value.values.filte
 .rs .pad, .rs .scope { padding: 0 12px; }
 .rs .scope .lib-scope { position: relative; top: 0; margin: 0; }
 .rs .rm { align-self: flex-end; margin-bottom: 5px; }
+@media (max-width: 340px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb #lf-t { margin-right: auto; } }
 </style>

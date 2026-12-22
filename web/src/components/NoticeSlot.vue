@@ -28,7 +28,7 @@ onBeforeUnmount(() => clearTimeout(timer))
   <div v-if="notice" class="win slot" role="status">
     <div class="tb slot-tb">
       <span class="led" :class="notice.lamp"></span>
-      <h2>{{ notice.title }}</h2>
+      <h2 class="ell">{{ notice.title }}</h2>
       <span class="stripes"></span>
       <button type="button" class="wbtn" aria-label="Dismiss" @click="downloads.notice = null"><Icon name="close" /></button>
     </div>
@@ -43,4 +43,5 @@ onBeforeUnmount(() => clearTimeout(timer))
 <style scoped>
 .rs .body { padding: 10px 12px; }
 .rs .key.sm { height: 44px; }
+@media (max-width: 380px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb h2 { margin-right: auto; } }
 </style>

@@ -249,6 +249,6 @@ const replyKey = (e: KeyboardEvent) => { if (matchKey(e, { key: 'Enter', mod: tr
   .rs .ib-body { scrollbar-width: none; } .rs .pad { padding: 10px 12px; } .rs .ib-why { margin: 0 12px 10px; } .rs .ib-why-summary { margin-top: 10px; }
   .rs .ib-head { gap: 10px; } .rs .ib-tabs { padding: 8px; } .rs .ib-tabs .segk button { gap: 4px; height: 44px; padding: 0 4px; } .rs .ib-why .link { min-height: 30px; }
 }
+@media (max-width: 400px) { .rs .ib-detail .tb { gap: 6px; } .rs .ib-detail .tb .stripes { display: none; } .rs .ib-detail .tb h2 { margin-right: auto; } }
 @media (max-width: 380px) { .rs .ib-tabs .segk button { font-size: 11.5px; letter-spacing: .03em; } }
-@media (max-width: 400px) { .rs .ib-detail .tb .stripes { display: none; } .rs .ib-detail .tb .stripes + * { margin-left: auto; } }
 </style>

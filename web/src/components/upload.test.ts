@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import type { LibraryAlbum, UploadSession } from '../api/types'
 import LibraryPage from '../pages/LibraryPage.vue'
+import { useInbox } from '../stores/inbox'
+import { useLibrary } from '../stores/library'
 import { useUpload } from '../stores/upload'
 import { stubApi } from '../testing/api'
 
@@ -85,6 +87,42 @@ test('phone Upload cap opens /library?upload=1 with Back cap, footer slot, activ
   await flushPromises()
   expect(w.text()).toContain('No supported audio files found')
   expect(w.text()).toContain('Show 1 skipped file')
+  w.unmount()
+})
+
+test('phone Library title bar sets has-inbox, ellipsizes the filter cap, and keeps Upload and Inbox lamps and labels intact', async () => {
+  stubLib({
+    '/api/library/index': { indexing: true, ready: true, albums: 1, tracks: 1, read: 1, error: '', upload_dir: 'uploads' },
+    '/api/library/filters': { albums: 1, issues: 0, no_mbid: 1, kinds: [], folders: [], sources: [], no_source: 1, types: [] },
+  })
+  const inbox = useInbox()
+  inbox.enabled = false
+  const { w, store } = await mountLibrary(390)
+  const lib = useLibrary()
+  lib.setFilter('no_mbid')
+  await flushPromises()
+
+  expect(w.find('section.win').classes()).not.toContain('has-inbox')
+  const filterBtn = w.get('.tb .srcbtn')
+  expect(filterBtn.attributes('aria-label')).toBe('Filter: No MusicBrainz ID')
+  expect(filterBtn.find('.ell.name').text()).toBe('No MusicBrainz ID')
+  expect(filterBtn.find('svg.chev').exists()).toBe(true)
+  expect(w.find('.tb > .led.run.blink').exists()).toBe(true)
+  expect(w.find('.inbox-cap').exists()).toBe(false)
+
+  inbox.enabled = true
+  inbox.info = { pending: 3, changes_requested: 0, connections: 1, accounts: 'none', can_create_connections: false }
+  store.phase = 'uploading'
+  await flushPromises()
+
+  expect(w.find('section.win').classes()).toContain('has-inbox')
+  expect(w.get('.tb #lib-t').text()).toBe('Library')
+  expect(w.get('.up-cap .up-lbl').text()).toBe('Upload')
+  expect(w.find('.up-cap svg.i').exists()).toBe(true)
+  expect(w.get('.up-cap').attributes('aria-label')).toBe('Upload album, upload in progress')
+  expect(w.find('.up-cap .led.run.blink').exists()).toBe(true)
+  expect(w.find('.inbox-cap .led').exists()).toBe(true)
+  expect(w.find('.inbox-cap .sr').text()).toContain('3 to review')
   w.unmount()
 })
 

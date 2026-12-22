@@ -150,7 +150,7 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
       </div>
       <div class="vscroll"><LibUploadContent part="body" @open-album="openUploadedAlbum" /></div>
     </section>
-    <LibList v-else-if="!id" @upload="openUpload()">
+    <LibList v-else-if="!id" :class="{ 'has-inbox': inbox.enabled }" @upload="openUpload()">
       <template #caps>
         <button type="button" class="wbtn txt up-cap" :aria-label="upload.active ? 'Upload album, upload in progress' : 'Upload album'" @click="openUpload()">
           <Icon name="upload" size="s" /><span class="up-lbl">Upload</span>
@@ -167,7 +167,7 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
     <div v-if="id && player.track" class="win slot" role="group" aria-label="Player"><LibTracks part="player" /></div>
     <div v-if="help.note" class="win slot tall" role="note"><div class="lib-note"><span class="line g8"><span class="grow bold">{{ help.note.title }}</span><button type="button" class="wbtn" aria-label="Close the note" @click="help.note = null"><Icon name="close" /></button></span><p class="t2">{{ help.note.text }}</p><button v-if="!albumHistory" type="button" class="link start" @click="router.push({ query: albumQuery({ view: 'guide' }) }); help.note = null">Tagging guide</button></div></div>
     <section v-if="editor.asks" ref="phoneAskEl" class="win slot tall" role="alertdialog" aria-modal="true" aria-labelledby="ask-t" aria-describedby="ask-d">
-      <div class="tb"><span class="led warn"></span><h2 id="ask-t">{{ askTitle }}</h2><span class="stripes"></span></div>
+      <div class="tb"><span class="led warn"></span><h2 id="ask-t" class="ell">{{ askTitle }}</h2><span class="stripes"></span></div>
       <div id="ask-d" class="col g10 ask-body"><p v-for="w in editor.asks" :key="w.kind">{{ w.message }}</p></div>
       <div class="ask-keys"><button type="button" class="key" @click="editor.cancelAsks()">Cancel</button><button type="button" class="key sun" @click="editor.confirmAsks()">{{ editor.askKey }}</button></div>
     </section>
@@ -200,8 +200,9 @@ const saveSlot = computed(() => editor.staged > 0 || !!editor.saving || !!editor
 </template>
 
 <style scoped>
-.rs .inbox-cap, .rs .up-cap { position: relative; gap: 6px; } .rs .inbox-cap .led { --c: var(--sun); width: 9px; height: 9px; } .rs .up-cap .led { width: 9px; height: 9px; }
+.rs .wbtn.inbox-cap, .rs .wbtn.up-cap { position: relative; gap: 6px; } .rs .wbtn.inbox-cap .led { --c: var(--sun); width: 9px; height: 9px; } .rs .wbtn.up-cap .led { width: 9px; height: 9px; }
 .rs .list { flex: 0 0 var(--list-w, 372px); } .rs .list.wide, .rs .editor { flex: 1 1 0; } .rs .tracks { flex: 0 0 var(--tracks-w, 322px); }
 .rs .lib-main.lib-drop > .win { outline: 2px dashed var(--sun); outline-offset: -4px; }
-@media (max-width: 420px) { .rs .up-cap { padding: 0 7px; } .rs .up-cap .up-lbl { display: none; } }
+@media (max-width: 540px) { .rs .wbtn.up-cap { min-width: 30px; gap: 5px; padding: 0 6px; } .rs .wbtn.up-cap .up-lbl { display: none; } }
+@media (max-width: 480px) { .rs .wbtn.inbox-cap { gap: 5px; padding: 0 7px; } }
 </style>

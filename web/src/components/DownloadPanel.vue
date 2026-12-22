@@ -55,7 +55,7 @@ const trackState = (t: DownloadTrack) => trackMap[t.status] ?? { led: 'off', tex
   <section class="win">
     <div class="tb">
       <button v-if="phone" type="button" class="wbtn" aria-label="Back to Downloads" @click="emit('close')"><Icon name="back" /></button>
-      <component :is="phone ? 'h1' : 'h2'" class="num">Download {{ id }}</component><span class="stripes"></span>
+      <component :is="phone ? 'h1' : 'h2'" class="num ell">Download {{ id }}</component><span class="stripes"></span>
       <a v-if="d?.url" class="wbtn" :href="d.url" target="_blank" rel="noreferrer" :aria-label="`Open on ${sources.name(d.source)}`"><Icon name="open" /></a>
       <button v-if="!phone" type="button" class="wbtn" aria-label="Close" @click="emit('close')"><Icon name="close" /></button>
     </div>
@@ -120,4 +120,5 @@ const trackState = (t: DownloadTrack) => trackMap[t.status] ?? { led: 'off', tex
 .rs .meta.wide { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); } .rs .path { word-break: break-all; } .rs .note > .led { margin-top: 4px; }
 .rs .trk { grid-template-columns: 22px minmax(0, 1fr) auto; min-height: 38px; padding: 4px 10px; row-gap: 2px; } .rs.compact .row.trk { min-height: 36px; padding-top: 2px; padding-bottom: 2px; }
 .rs .why { grid-column: 2 / -1; } .rs .kid { grid-template-columns: 36px minmax(0, 1fr) auto; min-height: 48px; padding: 4px 2px; } .rs.compact .kid { grid-template-columns: 30px minmax(0, 1fr) auto; }
+@media (max-width: 340px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb h1 { margin-right: auto; } }
 </style>

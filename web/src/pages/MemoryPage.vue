@@ -161,4 +161,5 @@ useKeys([
 .rs .ev { display: flex; flex-direction: column; gap: 2px; margin: 0; padding-left: 18px; }
 .rs .mem-ask { align-items: center; flex-wrap: wrap; }
 @media (max-width: 719px) { .rs .segk.block button { min-width: 0; padding: 0 6px; letter-spacing: .03em; } }
+@media (max-width: 380px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb #mem-h { margin-right: auto; } }
 </style>

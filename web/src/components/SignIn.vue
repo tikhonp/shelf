@@ -50,7 +50,7 @@ onBeforeUnmount(() => { clearInterval(timer); password.value = '' })
     <section ref="dialogEl" class="win" :class="{ 'dlg sign-dlg': !phone }" role="dialog" aria-modal="true" aria-label="Apple Music sign-in">
       <div class="tb">
         <button v-if="phone" type="button" class="wbtn" aria-label="Back to Status" @click="close"><Icon name="back" /></button>
-        <h2>Apple Music sign-in</h2><span class="stripes"></span>
+        <h2 class="ell">Apple Music sign-in</h2><span class="stripes"></span>
         <button v-if="!phone" type="button" class="wbtn" aria-label="Close" @click="close"><Icon name="close" /></button>
       </div>
       <div class="vscroll body">
@@ -92,4 +92,5 @@ onBeforeUnmount(() => { clearInterval(timer); password.value = '' })
 .rs .sign-dlg { max-width: 440px; } .rs .body { gap: 14px; padding: 18px 14px; } .rs .ask { font-size: 18px; font-weight: 700; line-height: 1.25; }
 .rs .plain-set { margin: 0; padding: 0; border: 0; } .rs .digits { display: flex; justify-content: space-between; gap: 8px; }
 .rs .digit { flex: 1; min-width: 0; max-width: 44px; height: 56px; padding: 0; text-align: center; background: var(--field); border: 1px solid var(--ink); border-radius: 6px; box-shadow: inset 1px 2px 4px rgba(0, 0, 0, .45); font: 600 26px var(--font); color: var(--text); }
+@media (max-width: 360px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb h2 { margin-right: auto; } }
 </style>

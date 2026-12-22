@@ -70,7 +70,7 @@ watch(() => props.cursor, () => void nextTick(() => resRoot.value?.querySelector
     <div class="tb">
       <h1>Search</h1><span class="stripes"></span>
       <span v-if="!phone && hasResults" class="on-tb num">{{ shown }}</span>
-      <button v-if="phone && !search.link" type="button" class="srcbtn wbtn txt" :aria-expanded="sourcesOpen" aria-controls="sources" :aria-label="`Sources: ${srcWords}`" @click="sourcesOpen = !sourcesOpen"><span>{{ srcWords }}</span><span class="lamps" aria-hidden="true"><span v-for="s in sources.list" :key="s.id" class="led" :class="sourceLamp(s, isOff(s))"></span></span><Icon name="chevron" class="chev" /></button>
+      <button v-if="phone && !search.link" type="button" class="srcbtn wbtn txt" :aria-expanded="sourcesOpen" aria-controls="sources" :aria-label="`Sources: ${srcWords}`" @click="sourcesOpen = !sourcesOpen"><span class="ell">{{ srcWords }}</span><span class="lamps" aria-hidden="true"><span v-for="s in sources.list" :key="s.id" class="led" :class="sourceLamp(s, isOff(s))"></span></span><Icon name="chevron" class="chev" /></button>
     </div>
     <div class="col g10 pad" :class="{ 'src-top': phone }">
       <SearchField ref="field" :model-value="search.query" label="Search, or paste a Qobuz or Apple Music link" :placeholder="firstRun ? 'Set up a source to search' : phone ? 'Search or paste a link' : 'Search, or paste a Qobuz or Apple Music link'" :disabled="firstRun" @update:model-value="onInput" @submit="enter" @clear="clear">
@@ -157,6 +157,8 @@ watch(() => props.cursor, () => void nextTick(() => resRoot.value?.querySelector
 .rs .fill { flex: 1; min-height: 0; } .rs .busy { flex: none; } .rs .src-top .rockers { order: -1; }
 .rs .cover { width: 52px; height: 52px; } .rs .w80 { width: 80%; } .rs .w50 { width: 55%; } .rs .note { margin: 0 12px 12px; }
 .rs .srcbtn .lamps { display: inline-flex; gap: 6px; margin-left: 2px; } .rs .srcbtn .chev { width: 16px; height: 16px; transition: transform .2s ease; } .rs .srcbtn[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.rs .tb .srcbtn { flex: 0 1 auto; min-width: 0; }
+@media (max-width: 380px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb h1 { margin-right: auto; } .rs .tb .srcbtn { gap: 5px; padding: 0 7px; } }
 .rs .rockers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 8px 10px; background: var(--win-2); border: 1px solid var(--ink); border-radius: 6px; box-shadow: inset 0 1px 3px rgba(0, 0, 0, .35); }
 .rs .about { margin-left: auto; max-width: 320px; } .rs .res-wrap { container-type: inline-size; }
 .rs .g-res .ver, .rs .g-res .src { min-width: 0; overflow: hidden; text-overflow: ellipsis; }

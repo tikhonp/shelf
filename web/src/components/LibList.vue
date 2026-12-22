@@ -123,7 +123,7 @@ onBeforeUnmount(() => library.cancelSearch())
     <div class="tb">
       <h1 id="lib-t">Library</h1><span class="stripes"></span>
       <span v-if="library.index?.indexing" class="led run blink" title="Indexing"></span>
-      <button v-if="phone" type="button" class="wbtn txt srcbtn" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell name">{{ filterName }}</span><Icon name="chevron" /></button>
+      <button v-if="phone" type="button" class="wbtn txt srcbtn" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell name">{{ filterName }}</span><Icon name="chevron" class="chev" /></button>
       <slot name="caps" />
     </div>
     <div class="top pad">
@@ -184,10 +184,14 @@ onBeforeUnmount(() => library.cancelSearch())
 .rs .top { position: relative; } .rs .top .srcbtn { max-width: 170px; }
 .rs .filter-pop { top: 66px; left: 14px; right: 14px; max-height: min(520px, calc(100dvh - 180px)); overflow-y: auto; scrollbar-width: thin; }
 .rs .top-h { border-top: 0; } .rs .pick-all { display: inline-flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; }
+.rs .tb .srcbtn { flex: 0 1 auto; min-width: 0; }
 .rs .name { max-width: 190px; }
 .rs .state { flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px; border-top: 1px solid var(--ink); }
 .rs .list-phone { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
 .rs .lib-prow .two { gap: 3px; } .rs .lib-prow .q { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .rs .more { padding: 12px; } .rs .list-phone .more { width: calc(100% - 24px); margin: 12px; padding: 0; }
 @media (max-width: 719px) { .rs .filter-pop { top: 6px; left: 8px; right: 8px; max-height: calc(100dvh - 180px); } }
+@media (max-width: 480px) { .rs .has-inbox .tb { gap: 6px; } .rs .has-inbox .tb .stripes { display: none; } .rs .has-inbox .tb #lib-t { margin-right: auto; } .rs .has-inbox .tb .srcbtn { gap: 5px; padding: 0 7px; } }
+@media (max-width: 360px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb #lib-t { margin-right: auto; } .rs .tb .srcbtn { gap: 5px; padding: 0 7px; } }
+@media (max-width: 340px) { .rs .has-inbox .tb #lib-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } .rs .has-inbox .tb .srcbtn { margin-right: auto; } }
 </style>
