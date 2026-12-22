@@ -614,4 +614,348 @@ func TestConfigAndRemoveMissing(t *testing.T) {
 			t.Errorf("without Navidrome: %v", err)
 		}
 	})
+
+	t.Run("caches native token, adopts refreshed header, and retries once on 401", func(t *testing.T) {
+		var mu sync.Mutex
+		logins := 0
+		accepted := "tok-1"
+		sendRefresh := true
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Method == http.MethodPost && r.URL.Path == "/auth/login" {
+				logins++
+				accepted = "tok-" + strconv.Itoa(logins)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": accepted, "isAdmin": true})
+				return
+			}
+			if r.Header.Get("X-ND-Authorization") != "Bearer "+accepted {
+				http.Error(w, "expired", http.StatusUnauthorized)
+				return
+			}
+			if sendRefresh {
+				accepted = "tok-refreshed"
+				w.Header().Set("X-Nd-Authorization", accepted)
+				sendRefresh = false
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"PID": map[string]any{"Album": "folder"}}})
+		}))
+		t.Cleanup(srv.Close)
+		u, _ := url.Parse(srv.URL)
+		c := NewClient(u, user, password, http.DefaultClient)
+
+		// First call logs in once and adopts the refreshed token from the response header.
+		if got, err := c.Config(bg); err != nil || got.AlbumPID != "folder" {
+			t.Fatalf("first Config: %+v, %v", got, err)
+		}
+		// Second call reuses the refreshed token without logging in again.
+		if _, err := c.Config(bg); err != nil {
+			t.Fatalf("second Config: %v", err)
+		}
+		mu.Lock()
+		if logins != 1 {
+			t.Fatalf("logins=%d want 1", logins)
+		}
+		// Expire the cached token; the next call gets 401, re-authenticates once, and succeeds.
+		accepted = "expired-on-server"
+		mu.Unlock()
+		if _, err := c.Config(bg); err != nil {
+			t.Fatalf("Config after expiry: %v", err)
+		}
+		mu.Lock()
+		gotLogins := logins
+		mu.Unlock()
+		if gotLogins != 2 {
+			t.Fatalf("logins after expiry=%d want 2", gotLogins)
+		}
+	})
+
+	t.Run("deduplicates concurrent 401 refreshes on both success and failure", func(t *testing.T) {
+		const workers = 6
+		waitChan := func(t *testing.T, ch <-chan struct{}, label string) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s", label)
+			}
+		}
+		for _, failLogin := range []bool{false, true} {
+			name := "success"
+			if failLogin {
+				name = "failure"
+			}
+			t.Run(name, func(t *testing.T) {
+				var mu sync.Mutex
+				logins := 0
+				accepted := "tok-initial"
+				loginEntered := make(chan struct{}, 1)
+				releaseLogin := make(chan struct{})
+				firstConfig := make(chan struct{}, workers)
+				release401 := make(chan struct{})
+				joined := make(chan struct{}, workers)
+				shutdown := make(chan struct{})
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && r.URL.Path == "/auth/login" {
+						mu.Lock()
+						logins++
+						n := logins
+						mu.Unlock()
+						if n == 1 {
+							_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-initial", "isAdmin": true})
+							return
+						}
+						select {
+						case loginEntered <- struct{}{}:
+						default:
+						}
+						select {
+						case <-releaseLogin:
+						case <-shutdown:
+							return
+						case <-r.Context().Done():
+							return
+						}
+						if failLogin {
+							http.Error(w, "rate limited", http.StatusTooManyRequests)
+							return
+						}
+						mu.Lock()
+						accepted = "tok-fresh"
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-fresh", "isAdmin": true})
+						return
+					}
+					mu.Lock()
+					want := accepted
+					mu.Unlock()
+					if r.Header.Get("X-ND-Authorization") != "Bearer "+want {
+						firstConfig <- struct{}{}
+						select {
+						case <-release401:
+						case <-shutdown:
+							return
+						case <-r.Context().Done():
+							return
+						}
+						http.Error(w, "expired", http.StatusUnauthorized)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"PID": map[string]any{"Album": "folder"}}})
+				}))
+				t.Cleanup(srv.Close)
+				t.Cleanup(func() { close(shutdown) })
+				u, _ := url.Parse(srv.URL)
+				c := NewClient(u, user, password, http.DefaultClient)
+				c.onWaitLogin = func() { joined <- struct{}{} }
+
+				// Seed initial cached token, then expire it on the server.
+				testCtx, cancel := context.WithTimeout(bg, 5*time.Second)
+				defer cancel()
+				if _, err := c.Config(testCtx); err != nil {
+					t.Fatalf("seed Config: %v", err)
+				}
+				mu.Lock()
+				accepted = "tok-expired"
+				mu.Unlock()
+
+				errs := make([]error, workers)
+				var wg sync.WaitGroup
+				for i := range workers {
+					wg.Add(1)
+					go func(i int) {
+						defer wg.Done()
+						_, errs[i] = c.Config(testCtx)
+					}(i)
+				}
+				for range workers {
+					waitChan(t, firstConfig, "initial 401 arrival")
+				}
+				close(release401)
+				waitChan(t, loginEntered, "leader login entry")
+				for range workers - 1 {
+					waitChan(t, joined, "peer join on in-flight login")
+				}
+				close(releaseLogin)
+				done := make(chan struct{})
+				go func() {
+					wg.Wait()
+					close(done)
+				}()
+				waitChan(t, done, "concurrent workers")
+
+				mu.Lock()
+				gotLogins := logins
+				mu.Unlock()
+				if gotLogins != 2 {
+					t.Fatalf("logins=%d want 2 (1 initial + 1 shared refresh)", gotLogins)
+				}
+				for i, err := range errs {
+					if failLogin && err == nil {
+						t.Errorf("worker %d succeeded, want shared login error", i)
+					}
+					if !failLogin && err != nil {
+						t.Errorf("worker %d failed: %v", i, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("delayed 401s share a failed refresh and later fresh requests recover", func(t *testing.T) {
+		waitChan := func(t *testing.T, ch <-chan struct{}, label string) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s", label)
+			}
+		}
+
+		var mu sync.Mutex
+		logins := 0
+		accepted := "tok-initial"
+		failLogin := true
+		reqCount := 0
+		allArrived := make(chan struct{}, 3)
+		releaseFirst := make(chan struct{})
+		releaseDelayed := make(chan struct{})
+		releaseAfterRecovery := make(chan struct{})
+		shutdown := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/auth/login" {
+				mu.Lock()
+				logins++
+				n := logins
+				shouldFail := failLogin
+				mu.Unlock()
+				if n == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-initial", "isAdmin": true})
+					return
+				}
+				if shouldFail {
+					http.Error(w, "rate limited", http.StatusTooManyRequests)
+					return
+				}
+				mu.Lock()
+				accepted = "tok-recovered"
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-recovered", "isAdmin": true})
+				return
+			}
+			mu.Lock()
+			want := accepted
+			mu.Unlock()
+			if r.Header.Get("X-ND-Authorization") != "Bearer "+want {
+				mu.Lock()
+				reqCount++
+				idx := reqCount
+				mu.Unlock()
+				allArrived <- struct{}{}
+				var gate <-chan struct{}
+				switch idx {
+				case 1:
+					gate = releaseFirst
+				case 2:
+					gate = releaseDelayed
+				default:
+					gate = releaseAfterRecovery
+				}
+				select {
+				case <-gate:
+				case <-shutdown:
+					return
+				case <-r.Context().Done():
+					return
+				}
+				http.Error(w, "expired", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"PID": map[string]any{"Album": "folder"}}})
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(shutdown) })
+		u, _ := url.Parse(srv.URL)
+		c := NewClient(u, user, password, http.DefaultClient)
+
+		testCtx, cancel := context.WithTimeout(bg, 5*time.Second)
+		defer cancel()
+		if _, err := c.Config(testCtx); err != nil {
+			t.Fatalf("seed Config: %v", err)
+		}
+		mu.Lock()
+		accepted = "tok-expired"
+		mu.Unlock()
+
+		// Launch three concurrent requests that all obtain tok-initial before it expires.
+		results := make(chan error, 3)
+		for range 3 {
+			go func() {
+				_, err := c.Config(testCtx)
+				results <- err
+			}()
+		}
+		for range 3 {
+			waitChan(t, allArrived, "expired token request arrival")
+		}
+
+		// Request 1 hits 401 and fails the refresh; its login finishes completely.
+		close(releaseFirst)
+		select {
+		case err := <-results:
+			if err == nil {
+				t.Fatal("first worker succeeded, want refresh failure")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first worker")
+		}
+
+		// Request 2 receives a delayed 401 for the same expired token generation
+		// after inFlight is nil; it must share the failure without logging in again.
+		close(releaseDelayed)
+		select {
+		case err := <-results:
+			if err == nil {
+				t.Fatal("delayed worker succeeded, want shared refresh failure")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for delayed worker")
+		}
+		mu.Lock()
+		if logins != 2 {
+			t.Fatalf("logins after delayed 401=%d want 2", logins)
+		}
+		// Allow Navidrome login to recover; a fresh request (no stale token) retries
+		// login and succeeds.
+		failLogin = false
+		mu.Unlock()
+		if got, err := c.Config(testCtx); err != nil || got.AlbumPID != "folder" {
+			t.Fatalf("fresh Config after recovery: %+v, %v", got, err)
+		}
+		mu.Lock()
+		if logins != 3 {
+			t.Fatalf("logins after recovery=%d want 3", logins)
+		}
+		mu.Unlock()
+
+		// Request 3 receives an even later 401 from the old generation after
+		// recovery; it adopts tok-recovered and succeeds without another login.
+		close(releaseAfterRecovery)
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("late worker after recovery failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for late worker after recovery")
+		}
+		mu.Lock()
+		gotLogins := logins
+		mu.Unlock()
+		if gotLogins != 3 {
+			t.Fatalf("final logins=%d want 3", gotLogins)
+		}
+	})
 }

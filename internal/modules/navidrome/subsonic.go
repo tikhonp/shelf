@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tikhonp/shelf/internal/platform/config"
@@ -96,13 +97,30 @@ type Missing struct {
 	Purges  bool
 }
 
+type loginCall struct {
+	done chan struct{}
+	tok  string
+	gen  uint64
+	err  error
+}
+
 type Client struct {
 	base     *url.URL
 	user     string
 	password config.Secret
 	http     *http.Client
 	salt     func() string
+
+	mu          sync.Mutex
+	token       string
+	tokenGen    uint64
+	failedGen   uint64
+	failedErr   error
+	inFlight    *loginCall
+	onWaitLogin func()
 }
+
+var errUnauthorized = errors.New("unauthorized")
 
 var _ source.Library = (*Client)(nil)
 
@@ -183,11 +201,7 @@ func (c *Client) StartScan(ctx context.Context) error {
 }
 
 func (c *Client) Config(ctx context.Context) (Config, error) {
-	token, err := c.login(ctx)
-	if err != nil {
-		return Config{}, err
-	}
-	a, err := c.config(ctx, token)
+	a, err := c.config(ctx)
 	if err != nil {
 		return Config{}, err
 	}
@@ -198,13 +212,97 @@ func (c *Client) Config(ctx context.Context) (Config, error) {
 	}, nil
 }
 
-func (c *Client) config(ctx context.Context, token string) (configAnswer, error) {
+func (c *Client) config(ctx context.Context) (configAnswer, error) {
 	var a configAnswer
-	err := c.doNative(ctx, http.MethodGet, c.base.JoinPath("api", "config").String()+"/", token, nil, maxAnswer, &a)
+	err := c.doNativeAuth(ctx, http.MethodGet, c.base.JoinPath("api", "config").String()+"/", nil, maxAnswer, &a)
 	if err != nil {
 		return a, fmt.Errorf("navidrome: config: %w", err)
 	}
 	return a, nil
+}
+
+// nativeToken caches Navidrome's admin JWT and deduplicates concurrent logins
+// (sharing successes, in-flight failures, and delayed 401s for the same token
+// generation) so rapid walks and retries stay below Navidrome's /auth/login
+// rate limit.
+func (c *Client) nativeToken(ctx context.Context, staleGen uint64) (string, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	c.mu.Lock()
+	if c.token != "" && (staleGen == 0 || c.tokenGen > staleGen) {
+		tok, gen := c.token, c.tokenGen
+		c.mu.Unlock()
+		return tok, gen, nil
+	}
+	if staleGen > 0 && c.token != "" && c.tokenGen <= staleGen {
+		c.token = ""
+	}
+	call := c.inFlight
+	joined := call != nil
+	if call == nil {
+		if staleGen > 0 && staleGen <= c.failedGen {
+			err := c.failedErr
+			c.mu.Unlock()
+			return "", 0, err
+		}
+		loginGen := c.tokenGen
+		call = &loginCall{done: make(chan struct{})}
+		c.inFlight = call
+		go func() {
+			timeout := requestTimeout
+			if c.http != nil && c.http.Timeout > 0 {
+				timeout = c.http.Timeout
+			}
+			loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+			defer cancel()
+			tok, err := c.login(loginCtx)
+			c.mu.Lock()
+			if err == nil {
+				c.tokenGen++
+				c.token = tok
+				c.failedGen = 0
+				c.failedErr = nil
+				call.tok, call.gen = tok, c.tokenGen
+			} else {
+				call.err = err
+				if staleGen > 0 && loginGen >= c.failedGen {
+					c.failedGen = loginGen
+					c.failedErr = err
+				}
+			}
+			c.inFlight = nil
+			c.mu.Unlock()
+			close(call.done)
+		}()
+	}
+	onWait := c.onWaitLogin
+	c.mu.Unlock()
+	if joined && onWait != nil {
+		onWait()
+	}
+	select {
+	case <-call.done:
+		return call.tok, call.gen, call.err
+	case <-ctx.Done():
+		return "", 0, ctx.Err()
+	}
+}
+
+func (c *Client) doNativeAuth(ctx context.Context, method, rawURL string, body []byte, limit int64, into any) error {
+	tok, gen, err := c.nativeToken(ctx, 0)
+	if err != nil {
+		return err
+	}
+	err = c.doNative(ctx, method, rawURL, tok, body, limit, into)
+	if !errors.Is(err, errUnauthorized) {
+		return err
+	}
+	tok, _, err = c.nativeToken(ctx, gen)
+	if err != nil {
+		return err
+	}
+	return c.doNative(ctx, method, rawURL, tok, body, limit, into)
 }
 
 func (c *Client) login(ctx context.Context) (string, error) {
@@ -248,8 +346,21 @@ func (c *Client) doNative(ctx context.Context, method, rawURL, token string, bod
 		return unwrapURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("answered %s: %w", resp.Status, errUnauthorized)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("answered %s", resp.Status)
+	}
+	if token != "" {
+		if next := strings.TrimSpace(strings.TrimPrefix(resp.Header.Get("X-Nd-Authorization"), "Bearer ")); next != "" && next != token {
+			c.mu.Lock()
+			if c.token == token {
+				c.token = next
+				c.tokenGen++
+			}
+			c.mu.Unlock()
+		}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(into); err != nil {
 		return fmt.Errorf("the answer is not JSON: %w", err)
@@ -258,11 +369,7 @@ func (c *Client) doNative(ctx context.Context, method, rawURL, token string, bod
 }
 
 func (c *Client) RemoveMissing(ctx context.Context, folder string) (Missing, error) {
-	token, err := c.login(ctx)
-	if err != nil {
-		return Missing{}, err
-	}
-	conf, err := c.config(ctx, token)
+	conf, err := c.config(ctx)
 	if err != nil {
 		return Missing{}, err
 	}
@@ -276,7 +383,7 @@ func (c *Client) RemoveMissing(ctx context.Context, folder string) (Missing, err
 		ID   string `json:"id"`
 		Path string `json:"path"`
 	}
-	if err := c.doNative(ctx, http.MethodGet, u.String(), token, nil, maxMissing, &files); err != nil {
+	if err := c.doNativeAuth(ctx, http.MethodGet, u.String(), nil, maxMissing, &files); err != nil {
 		return Missing{}, fmt.Errorf("navidrome: missing files: %w", err)
 	}
 	var ids []string
@@ -293,7 +400,7 @@ func (c *Client) RemoveMissing(ctx context.Context, folder string) (Missing, err
 		u.Path += "/"
 		u.RawQuery = url.Values{"id": batch}.Encode()
 		var ack map[string]any
-		if err := c.doNative(ctx, http.MethodDelete, u.String(), token, nil, maxAnswer, &ack); err != nil {
+		if err := c.doNativeAuth(ctx, http.MethodDelete, u.String(), nil, maxAnswer, &ack); err != nil {
 			return out, fmt.Errorf("navidrome: remove missing files: %w", err)
 		}
 		out.Removed += len(batch)

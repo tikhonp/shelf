@@ -350,7 +350,7 @@ Each check is a kind that the filter menu offers. Guide kinds are style only and
 
 After each step the test runs a quick scan and holds every album's Navidrome ID, year and songs against shelf's index:
 
-1. At start, shelf's album IDs and years match, Navidrome skips a `.shelf-tmp-` file, and both follow patterned `.ndignore` rules with negation.
+1. At start, shelf reads Navidrome's live tag settings from `GET /api/config/`, album IDs and years match, Navidrome skips a `.shelf-tmp-` file, and both follow patterned `.ndignore` rules with negation.
 2. A retag in place keeps a track's ID and star.
 3. A whole-album rename gets a new album ID, and the star follows it.
 4. Its undo brings the old ID back, with the star.
@@ -359,6 +359,7 @@ After each step the test runs a quick scan and holds every album's Navidrome ID,
 7. A new cover is the one Navidrome serves.
 8. A run's date fix keeps the album's year and star, Navidrome reports the run's ReplayGain on each song, and the run's undo brings the old gain and the album ID back.
 9. A delete removes its folder, and Navidrome forgets its tracks and the album, with no missing track left under the folder.
+10. Album uploads keep `.shelf-upload-*` staging folders invisible to Navidrome and shelf while in progress; finishing a multi-disc (`CD 1`/`CD 2`) folder upload and a `.zip` archive upload promotes non-`cover.*` root JPEG and PNG artwork to `cover.jpg` and `cover.png`, publishes exclusively into `SHELF_UPLOAD_DIR`, records the `Upload` source and non-undoable History rows, and lets Navidrome index the albums, tracks, and promoted covers. Deleting the uploaded albums removes their folders from `SHELF_UPLOAD_DIR` and drops them from Navidrome with no missing tracks left.
 
 Between steps 6 and 7, a Save of `single` and `soundtrack` as the release type of a FLAC, an MP3 and an M4A album gives each album both types in `getAlbum`'s `releaseTypes`, and shelf lists all three under soundtrack.
 
@@ -424,7 +425,7 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | Navidrome that purges by itself, never marks the tracks missing, or doesn't answer | `TestDeleteNavidromeOutcomes` |
 | A delete cut off part way is left alone at start and finished by its job | `TestDeleteCutOffGoesOn` |
 | The migration that adds deletes keeps every change, file, run and undo, the foreign keys and the ID sequence, and its down migration drops only the deletes | `TestDeleteMigrationKeepsTheHistory` |
-| Navidrome's missing tracks under a folder removed, a `LIKE` match beside it kept, nothing missing yet, `PurgeMissing` set to `always`, Navidrome not set up | `TestRemoveMissing` in `navidrome` |
+| Navidrome's missing tracks under a folder removed, a `LIKE` match beside it kept, nothing missing yet, `PurgeMissing` set to `always`, Navidrome not set up; native admin token cached, refreshed from `X-Nd-Authorization`, concurrent and delayed 401 re-authentication deduplicated across successes and failures, and fresh-request recovery | `TestConfigAndRemoveMissing` in `navidrome` |
 | A deleted folder's downloaded items and those under it forgotten, a folder whose name starts the same kept, the music folder itself refused | `TestForgetADeletedFolder` in `downloads` |
 | A delete's History lines | `web/src/lib/history.test.ts` |
 | Delete's confirm and its kinds, another change's event, leaving the album, a refusal, a partial delete | `web/src/stores/editor.store.test.ts` |
@@ -466,7 +467,7 @@ The test's container installs Alpine's ffmpeg, matching the runtime image, becau
 | An interrupted change's cover files settled by their hash | `TestInterruptedCoverIsSettled` |
 | The store keeps covers the history needs and young uploads | `TestCoverStoreSweep` |
 | A route's own body limit, and the 1 MiB limit everywhere else | `TestRouteBodyLimit` |
-| Navidrome's view after a retag, a rename, an undo, a split, the date fix and a cover; a disc album's cover, disc art and Delete; a cover reaching the album that shares its folder; a deleted album | `TestNavidromeContract`, with `make contract` |
+| Navidrome's view after a retag, a rename, an undo, a split, the date fix and a cover; a disc album's cover, disc art and Delete; a cover reaching the album that shares its folder; a deleted album; staged upload invisibility, folder and `.zip` album uploads with disc subfolders and cover promotion into `SHELF_UPLOAD_DIR`, `Upload` source and History, and deleting uploaded albums | `TestNavidromeContract`, with `make contract` |
 | A download's folders are busy while its source writes, and folders inside them; folders outside the music folder are ignored | `TestBusyWhileTheSourceWrites`, `TestWorkingFolderOutsideTheMusicFolder` |
 | Qobuz's work folder and both names it ends with; Apple Music's whole folder | `TestDownloadResult` in `qobuz`, `TestDownloadAlbum` in `applemusic` |
 | A cached MP3 transcode with byte ranges, ETag revalidation, cache invalidation, unreadable audio, missing ffmpeg, symlinks, shared concurrent encodes and cancel, active temp protection, LRU eviction and sweeps | `TestAudioTranscode`, `TestTranscodeCacheHitAndInvalidation`, `TestTranscodeCacheSingleflightAndCancel`, `TestTranscodeCacheEvictionAndSweep` |

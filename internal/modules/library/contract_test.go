@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"image"
 	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -34,8 +35,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tikhonp/shelf/internal/modules/library/tagio"
 	navidromemod "github.com/tikhonp/shelf/internal/modules/navidrome"
 	"github.com/tikhonp/shelf/internal/platform/config"
+	"github.com/tikhonp/shelf/internal/platform/identity"
 )
 
 // navidromeImage is the image the run uses. SHELF_CONTRACT_IMAGE picks
@@ -315,8 +318,32 @@ func TestNavidromeContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	nd := startNavidrome(t, music)
+	base, err := url.Parse(nd.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := navidromemod.NewClient(base, ndUser, config.Secret(ndPassword), http.DefaultClient)
+	r.m = r.module(func(ctx context.Context) (tagio.NavidromeConfig, error) {
+		c, err := client.Config(ctx)
+		if err != nil {
+			return tagio.NavidromeConfig{}, err
+		}
+		out := tagio.NavidromeConfig{
+			ArtistSplitExceptions: c.ArtistSplitExceptions, ArtistJoiner: c.ArtistJoiner,
+			GenreSeparators: c.GenreSeparators, AlbumPID: c.AlbumPID, CoverArtPriority: c.CoverArtPriority,
+		}
+		if len(c.Tags) > 0 {
+			out.Tags = make(map[string]tagio.TagConfig, len(c.Tags))
+			for k, v := range c.Tags {
+				out.Tags[k] = tagio.TagConfig(v)
+			}
+		}
+		return out, nil
+	})
 	nd.scan()
-	r.walk()
+	if st := r.walk(); st.Rules != "navidrome" {
+		t.Fatalf("rules = %q, want navidrome", st.Rules)
+	}
 	r.startJobs()
 
 	// shelf computes the album IDs Navidrome does, and Navidrome skips
@@ -542,11 +569,6 @@ func TestNavidromeContract(t *testing.T) {
 
 	// A delete removes the folder, and Navidrome forgets its tracks once its
 	// scan marked them missing, so the album leaves Navidrome too.
-	base, err := url.Parse(nd.base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := navidromemod.NewClient(base, ndUser, config.Secret(ndPassword), http.DefaultClient)
 	r.m.DeleteWait = 200 * time.Millisecond
 	r.m.SetNavidrome(Navidrome{
 		ScanNow: func(context.Context) error { nd.scan(); return nil },
@@ -567,6 +589,207 @@ func TestNavidromeContract(t *testing.T) {
 	}
 	if got, err := client.RemoveMissing(bg, "jazz/Else"); err != nil || got.Removed != 0 {
 		t.Errorf("Navidrome still lists missing tracks: %+v, %v", got, err)
+	}
+
+	// Album uploads stage under .shelf-upload-* invisible to Navidrome, promote a
+	// single non-cover root image, preserve disc subfolders, extract .zip
+	// archives, publish exclusively into SHELF_UPLOAD_DIR, and clean up on delete.
+	uploadScans := 0
+	r.m.SetScanner(func(context.Context) error { uploadScans++; return nil })
+	alice := identity.Author{ID: "u-alice", Name: "alice"}
+	upTrack := func(disc, title string) []byte {
+		return makeTaggedFLAC(t, map[string][]string{
+			"ALBUM": {"Uploaded Discs"}, "ARTIST": {"Upload Artist"},
+			"ALBUMARTIST": {"Upload Artist"}, "ALBUMARTISTS": {"Upload Artist"},
+			"TITLE": {title}, "TRACKNUMBER": {"1"}, "DISCNUMBER": {disc},
+			"DATE": {"2024"}, "RELEASEDATE": {"2024"},
+		})
+	}
+	ut1, ut2 := upTrack("1", "Disc One"), upTrack("2", "Disc Two")
+	upCover, upLog := jpegOf(t, 84, 84), []byte("log\n")
+	upFolder := "Upload Artist - Uploaded Discs (2024)"
+	upSess := r.createUpload(alice, uploadCreateReq{
+		Folder: upFolder,
+		Files: []uploadInputFile{
+			{Path: "CD 1/01.flac", Size: int64(len(ut1))},
+			{Path: "CD 2/01.flac", Size: int64(len(ut2))},
+			{Path: "Artwork.jpeg", Size: int64(len(upCover))},
+			{Path: "notes.log", Size: int64(len(upLog))},
+			{Path: ".DS_Store", Size: 4},
+		},
+	})
+	if upSess.AudioFiles != 2 || len(upSess.Skipped) != 1 || upSess.CoverPromoted != "Artwork.jpeg to cover.jpg" {
+		t.Fatalf("upload manifest %+v", upSess)
+	}
+	upPayloads := map[string][]byte{
+		"CD 1/01.flac": ut1, "CD 2/01.flac": ut2,
+		"Artwork.jpeg": upCover, "notes.log": upLog,
+	}
+	for _, f := range upSess.Files {
+		data := upPayloads[f.SourcePath]
+		if f.Index == 0 {
+			half := len(data) / 2
+			r.putChunkOK(alice, upSess.ID, f.Index, 0, data[:half])
+			r.putChunkOK(alice, upSess.ID, f.Index, int64(half), data[half:])
+			continue
+		}
+		r.putChunkOK(alice, upSess.ID, f.Index, 0, data)
+	}
+	if _, err := os.Stat(filepath.Join(r.stageDir(upSess.ID), "CD 1", "01.flac")); err != nil {
+		t.Fatalf("staged file missing before finish: %v", err)
+	}
+	// While staged under .shelf-upload-*, both Navidrome and shelf ignore it.
+	reindex()
+	nds = check("while upload is staged")
+	if _, ok := nds["Uploaded Discs"]; ok {
+		t.Errorf("Navidrome indexed staged upload before finish")
+	}
+	if _, ok := ours["Uploaded Discs"]; ok {
+		t.Errorf("shelf indexed staged upload before finish")
+	}
+
+	finRec := r.finishUpload(alice, upSess.ID)
+	expectHTTP(t, finRec, http.StatusOK)
+	upDone := decode[uploadSessionJSON](t, finRec)
+	if upDone.State != uploadStateDone || upDone.ChangeID == 0 || uploadScans != 1 {
+		t.Fatalf("upload finish %+v scans=%d", upDone, uploadScans)
+	}
+	if _, err := os.Stat(r.stageDir(upSess.ID)); !os.IsNotExist(err) {
+		t.Errorf("staging folder remained after finish: %v", err)
+	}
+	for _, want := range []string{"CD 1/01.flac", "CD 2/01.flac", "cover.jpg", "notes.log"} {
+		if !exists(t, r, "uploads/"+upFolder+"/"+want) {
+			t.Errorf("missing published upload file %s", want)
+		}
+	}
+	for _, absent := range []string{"Artwork.jpeg", ".DS_Store", uploadStageMarker} {
+		if exists(t, r, "uploads/"+upFolder+"/"+absent) {
+			t.Errorf("unexpected published upload file %s", absent)
+		}
+	}
+	if chk := decode[uploadCheckJSON](t, r.do(http.MethodGet, "/api/library/uploads/check?folder="+url.QueryEscape(upFolder))); chk.OK || chk.Reason != uploadReasonExists {
+		t.Errorf("exclusive publish re-check %+v", chk)
+	}
+	reindex()
+	nds = check("after folder upload")
+	upAlbum, ok := ours["Uploaded Discs"]
+	if !ok || upAlbum.Folder != "uploads/"+upFolder || upAlbum.Tracks != 2 || upAlbum.Year != 2024 ||
+		upAlbum.Source.ID != UploadSourceID || upAlbum.Source.Name != UploadSourceName {
+		t.Fatalf("uploaded album %+v ok=%v", upAlbum, ok)
+	}
+	if w := nd.cover("al-"+upAlbum.NavidromeID, 84); w != 84 {
+		t.Errorf("Navidrome serves a %d wide cover for Uploaded Discs, want 84", w)
+	}
+	if !bytes.Equal(shows("Uploaded Discs"), r.shown(upAlbum.ID)) {
+		t.Errorf("shelf and Navidrome show different covers for Uploaded Discs")
+	}
+	if after := decode[uploadSessionJSON](t, r.getUpload(alice, upSess.ID)); !after.Indexed || len(after.Albums) != 1 || after.Albums[0].ID != upAlbum.ID {
+		t.Errorf("upload status after walk %+v", after)
+	}
+	if flt := decode[filtersJSON](t, r.do(http.MethodGet, "/api/library/filters")); !slices.ContainsFunc(flt.Sources, func(s sourceCountJSON) bool {
+		return s.ID == UploadSourceID && s.Name == UploadSourceName && s.Albums == 1
+	}) {
+		t.Errorf("filters after folder upload %+v", flt.Sources)
+	}
+	if list := r.albums("?source=upload"); list.Total != 1 || list.Albums[0].ID != upAlbum.ID {
+		t.Errorf("source=upload after folder upload %+v", list)
+	}
+	if h := decode[historyJSON](t, r.do(http.MethodGet, "/api/library/history?album="+itoa(upAlbum.ID))); len(h.Changes) != 1 ||
+		h.Changes[0].ID != upDone.ChangeID || h.Changes[0].Kind != KindUpload || h.Changes[0].Author != "alice" ||
+		h.Changes[0].Uploaded == nil || h.Changes[0].Uploaded.AudioFiles != 2 || h.Changes[0].Uploaded.CoverPromoted != "Artwork.jpeg to cover.jpg" {
+		t.Errorf("upload album history %+v", h.Changes)
+	}
+	expectHTTP(t, r.post("/api/library/changes/"+itoa(upDone.ChangeID)+"/undo", map[string]any{}), http.StatusNotFound)
+
+	// A .zip upload extracts its shared top folder, promotes a root PNG cover,
+	// and publishes into SHELF_UPLOAD_DIR for Navidrome to index.
+	zt1 := makeTaggedFLAC(t, map[string][]string{
+		"ALBUM": {"Zipped Album"}, "ARTIST": {"Zip Artist"},
+		"ALBUMARTIST": {"Zip Artist"}, "ALBUMARTISTS": {"Zip Artist"},
+		"TITLE": {"Zip Track"}, "TRACKNUMBER": {"1"},
+		"DATE": {"2023"}, "RELEASEDATE": {"2023"},
+	})
+	zipFolder := "Zip Artist - Zipped Album (2023)"
+	zipData := makeZip(t, []zipEnt{
+		{zipFolder + "/01 Zip Track.flac", zt1, 0},
+		{zipFolder + "/Front Art.png", pngOf(t, 92, 92), 0},
+		{"__MACOSX/" + zipFolder + "/._01 Zip Track.flac", []byte("junk"), 0},
+	})
+	zSess, zFin := r.uploadZip(alice, zipFolder, zipFolder+".zip", zipData)
+	expectHTTP(t, zFin, http.StatusOK)
+	zDone := decode[uploadSessionJSON](t, zFin)
+	if zDone.State != uploadStateDone || zDone.ChangeID == 0 || zDone.CoverPromoted != "Front Art.png to cover.png" || uploadScans != 2 {
+		t.Fatalf("zip upload finish %+v scans=%d", zDone, uploadScans)
+	}
+	for _, want := range []string{"01 Zip Track.flac", "cover.png"} {
+		if !exists(t, r, "uploads/"+zipFolder+"/"+want) {
+			t.Errorf("missing published zip upload file %s", want)
+		}
+	}
+	for _, absent := range []string{"Front Art.png", uploadArchiveFileName, uploadStageMarker} {
+		if exists(t, r, "uploads/"+zipFolder+"/"+absent) {
+			t.Errorf("unexpected published zip upload file %s", absent)
+		}
+	}
+	reindex()
+	nds = check("after zip upload")
+	zAlbum, ok := ours["Zipped Album"]
+	if !ok || zAlbum.Folder != "uploads/"+zipFolder || zAlbum.Tracks != 1 || zAlbum.Year != 2023 ||
+		zAlbum.Source.ID != UploadSourceID || zAlbum.Source.Name != UploadSourceName {
+		t.Fatalf("zip uploaded album %+v ok=%v", zAlbum, ok)
+	}
+	if w := nd.cover("al-"+zAlbum.NavidromeID, 92); w != 92 {
+		t.Errorf("Navidrome serves a %d wide cover for Zipped Album, want 92", w)
+	}
+	if !bytes.Equal(shows("Zipped Album"), r.shown(zAlbum.ID)) {
+		t.Errorf("shelf and Navidrome show different covers for Zipped Album")
+	}
+	if after := decode[uploadSessionJSON](t, r.getUpload(alice, zSess.ID)); !after.Indexed || len(after.Albums) != 1 || after.Albums[0].ID != zAlbum.ID {
+		t.Errorf("zip upload status after walk %+v", after)
+	}
+	if flt := decode[filtersJSON](t, r.do(http.MethodGet, "/api/library/filters")); !slices.ContainsFunc(flt.Sources, func(s sourceCountJSON) bool {
+		return s.ID == UploadSourceID && s.Albums == 2
+	}) {
+		t.Errorf("filters after zip upload %+v", flt.Sources)
+	}
+	if h := decode[historyJSON](t, r.do(http.MethodGet, "/api/library/history?album="+itoa(zAlbum.ID))); len(h.Changes) != 1 ||
+		h.Changes[0].ID != zDone.ChangeID || h.Changes[0].Kind != KindUpload || h.Changes[0].Uploaded == nil ||
+		h.Changes[0].Uploaded.Archive != zipFolder+".zip" || h.Changes[0].Uploaded.CoverPromoted != "Front Art.png to cover.png" {
+		t.Errorf("zip upload album history %+v", h.Changes)
+	}
+
+	// Deleting uploaded albums removes their folders from SHELF_UPLOAD_DIR and
+	// drops their tracks and albums from Navidrome.
+	for _, tc := range []struct {
+		album  albumJSON
+		folder string
+		tracks int
+	}{
+		{upAlbum, "uploads/" + upFolder, 2},
+		{zAlbum, "uploads/" + zipFolder, 1},
+	} {
+		delUp := r.deleteAlbum(tc.album.ID, ConfirmDelete)
+		r.drain()
+		if delUp = r.change(delUp.ID); delUp.State != StateDone || delUp.Deleted == nil ||
+			delUp.Deleted.Navidrome != NavidromeRemoved || delUp.Deleted.NavidromeTracks != tc.tracks {
+			t.Fatalf("delete uploaded %s: %+v %+v", tc.album.Title, delUp, delUp.Deleted)
+		}
+		if exists(t, r, tc.folder) {
+			t.Errorf("uploaded folder %s still exists after delete", tc.folder)
+		}
+		if got, err := client.RemoveMissing(bg, tc.folder); err != nil || got.Removed != 0 {
+			t.Errorf("Navidrome still lists missing tracks under %s: %+v, %v", tc.folder, got, err)
+		}
+	}
+	reindex()
+	nds = check("after deleting uploaded albums")
+	for _, goneTitle := range []string{"Uploaded Discs", "Zipped Album"} {
+		if _, ok := nds[goneTitle]; ok {
+			t.Errorf("Navidrome still has deleted upload %s", goneTitle)
+		}
+	}
+	if list := r.albums("?source=upload"); list.Total != 0 {
+		t.Errorf("source=upload after delete %+v", list)
 	}
 
 	if _, err := os.Stat(p1); err != nil {

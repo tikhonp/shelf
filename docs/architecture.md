@@ -154,7 +154,7 @@ The navidrome module's `navidrome.Client` is the `Library`. It calls Navidrome's
 - When Navidrome doesn't answer, the job defers for a minute without counting an attempt, so it stays the one queued scan that requests merge into. After ten failures in a row the job fails. A Subsonic error, such as a wrong password, fails it at once.
 - The hub gets a `scan` event when a scan starts, and when a poll sees it end. Polling runs every 10 seconds only while a scan is known to run: after the job started one, after the job found one running, or after `GET /api/library/scan` saw one. It stops after about five minutes without an answer.
 - With `SHELF_NAVIDROME_URL` empty the module is off: downloads queue no scan, and `POST /api/library/scan` answers 422.
-- `Config` logs in to Navidrome's own API with the same account and reads `GET /api/config/`, with the trailing slash. shelf decodes only the tag settings and `Scanner.PurgeMissing`, because the rest may hold other services' keys. `Config` refuses a user who isn't an admin, and the library module then falls back to the settings it read last.
+- `Config` logs in to Navidrome's own API with the same account, caches the admin session token across native API calls (adopting refreshed `X-Nd-Authorization` headers and re-authenticating once on 401), and reads `GET /api/config/`, with the trailing slash. shelf decodes only the tag settings and `Scanner.PurgeMissing`, because the rest may hold other services' keys. `Config` refuses a user who isn't an admin, and the library module then falls back to the settings it read last.
 
 ## Events
 
