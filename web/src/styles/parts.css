@@ -144,7 +144,7 @@ body:has(.rs) { background: #14171C; } body:has(.rs.day) { background: #CBC6BC; 
 .rs .smod { display: flex; flex-direction: column; gap: 10px; padding: 14px 12px; border-bottom: 1px solid var(--ink); }
 .rs .smod-h { display: flex; align-items: center; gap: 10px; min-width: 0; } .rs .smod-h h2 { font: 700 16px/1.2 var(--label); letter-spacing: .1em; text-transform: uppercase; white-space: nowrap; color: var(--text); }
 .rs .smod-h .sub { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rs .smod-h .wbtn.q { margin-left: auto; }
-.rs .smod .lcd, .rs .panel .lcd, .rs .smod .ag-side, .rs .smod .ag-form { flex: none; }
+.rs .smod .lcd, .rs .panel .lcd { flex: none; }
 .rs .smod-keys { display: flex; gap: 10px; } .rs .smod-keys > .key { flex: 1; } .rs .smod-keys > .key.sun { flex: 2; }
 .rs .stack { position: absolute; left: 10px; right: 10px; top: 10px; bottom: calc(96px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 10px; }
 .rs .stack > .win { flex: 1 1 auto; min-height: 0; } .rs .stack > .win.slot { flex: none; animation: rs-slot .24s ease-out both; }

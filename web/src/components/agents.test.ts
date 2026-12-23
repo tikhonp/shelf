@@ -2,8 +2,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { compileStyle, parse } from 'vue/compiler-sfc'
 import type { Connection } from '../api/agents'
+import parts from '../styles/parts.css?raw'
 import AgentsPanel from './AgentsPanel.vue'
+import panelSource from './AgentsPanel.vue?raw'
 import { useAgents } from '../stores/agents'
 import { useInbox } from '../stores/inbox'
 import { Reply, stubApi } from '../testing/api'
@@ -71,6 +74,29 @@ test('each connection has a unit with its facts, and the Inbox lamp glows while 
   expect(toggle().text()).toBe('Show 1 revoked')
   expect(w.text()).not.toContain('NO SECRET')
   w.unmount()
+})
+
+test.each([true, false])('Status sizes connection controls and Connect for the layout (phone: %s)', async (phone) => {
+  vi.stubGlobal('matchMedia', () => ({ matches: phone, addEventListener() {}, removeEventListener() {} }))
+  const { w } = await mountPanel({ '/api/inbox/connections': [conn(1)] })
+  // Load shared styles first, as in the app, so the test exercises Vue's scoped selectors.
+  const block = parse(panelSource).descriptor.styles[0]!
+  const css = compileStyle({ filename: 'AgentsPanel.vue', source: block.content, scoped: block.scoped, id: AgentsPanel.__scopeId! })
+  expect(css.errors).toEqual([])
+  const style = document.createElement('style')
+  style.textContent = parts + '\n' + css.code
+  document.head.append(style)
+  document.body.classList.add('rs')
+  try {
+    for (const [selector, width] of [['.ag-side', '260px'], ['.ag-form', '640px']] as const) {
+      const layout = getComputedStyle(w.get(selector).element)
+      expect(layout.flexBasis).toBe(phone ? 'auto' : width)
+      expect(layout.flexGrow).toBe(phone ? '0' : '1')
+    }
+  } finally {
+    document.body.classList.remove('rs')
+    style.remove()
+  }
 })
 
 test('without waiting proposals the Inbox lamp is dark', async () => {

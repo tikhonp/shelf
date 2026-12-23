@@ -149,6 +149,7 @@ const doneSecret = (resetForm: boolean) => { if (!copied.value) { closing.value 
 .rs .ag-gear { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; } .rs .ag-full { flex: 1 1 100%; }
 .rs .ag-c :deep(.unit-body) { align-items: flex-start; } .rs .ag-c :deep(.plate h2) { overflow-wrap: anywhere; } .rs .ag-c.gone { opacity: .8; }
 .rs .ag-side { flex: 1 1 260px; min-width: 0; } .rs .ag-form { flex: 1 1 640px; min-width: 0; }
+.rs .smod .ag-side, .rs .smod .ag-form { flex: none; }
 .rs .stks { display: flex; flex-wrap: wrap; gap: 6px; } .rs .jackbtn.idle { cursor: default; }
 .rs .ops { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; border: 0; } .rs .ops legend { padding: 0 0 8px; }
 .rs .op-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; } .rs .op-grid .rk-name, .rs .op-grid .rk-state { white-space: normal; }

@@ -104,6 +104,8 @@ These screens cover account sign-in and agent review. [auth.md](../../auth.md) a
 | `MS-desk-library-proposal` | The Library editor with an agent's values as suggestions | `/library/:id` |
 | `MS-phone-library-inbox` | The phone Library with the Inbox cap and four tabs | `/library` |
 
+On phones, the connection cards and the Connect form on Status expand and shrink to fit their contents.
+
 The second-pass screens also load `slide.css`, `gear.css` and `tips.css`, and two small scripts, `slide-demo.js` and `tips.js`, that make the slide, the key switch and the notes respond.
 
 ### Album History
