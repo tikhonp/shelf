@@ -59,13 +59,13 @@ jobs:
       # bring new findings unasked.
       - name: golangci-lint
         timeout-minutes: 20
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.16.0
 
       # Fails on every vulnerability shelf's code reaches.
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   web:
     runs-on: ubuntu-latest

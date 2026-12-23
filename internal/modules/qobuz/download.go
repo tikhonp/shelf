@@ -46,7 +46,7 @@ const (
 	portModule = "github.com/tikhonp/qobuz-dl-go"
 	// portedVersion is the qobuz-dl release the port follows, from its
 	// UPSTREAM.md. The port has no exported version.
-	portedVersion = "2.5.9"
+	portedVersion = "2.7.4"
 )
 
 // tool is the line shelf.txt records.
@@ -74,7 +74,7 @@ var (
 // the database, because Queue has asked it already and a job that gets here
 // must run. Asked again, it would find the row of a copy queued next to it,
 // or its own row after a restart, and skip with no tracks to report. The
-// check for files on disk still skips what is complete.
+// check for files on disk still skips existing tracks.
 func (s *Source) Download(ctx context.Context, req source.DownloadRequest, rep source.Reporter) (source.DownloadResult, error) {
 	res := source.DownloadResult{Tool: tool()}
 	if _, ok := source.FindFormat(s.Formats(), req.Format); !ok {

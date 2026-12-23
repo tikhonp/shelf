@@ -1,6 +1,6 @@
 # Qobuz
 
-The `qobuz` module is an adapter over [qobuz-dl-go](https://github.com/tikhonp/qobuz-dl-go), the Go port of qobuz-dl 2.5.9. The port does the API calls, file names, tags and transfers; the module maps them onto shelf's source interfaces. How the port behaves is described in qobuz-dl-go's `docs/port-spec.md`.
+The `qobuz` module is an adapter over [qobuz-dl-go](https://github.com/tikhonp/qobuz-dl-go), the Go port of qobuz-dl 2.7.4. The port does the API calls, file names, tags and transfers; the module maps them onto shelf's source interfaces. How the port behaves is described in qobuz-dl-go's `docs/port-spec.md`.
 
 ## Settings
 
@@ -78,9 +78,10 @@ The UI shows an album or track only the lowest lossless format that covers its q
 ## Downloads
 
 - Album and track downloads call qobuz-dl-go's `DownloadFromID` with `IgnoreDB`. Playlists call `HandleID` with the kind `playlist`, which is `handle_url` without the URL parsing and writes the m3u8; `DownloadFromID` alone writes none.
+- Shelf enables `PreserveExistingFiles` on every instance, including forced downloads. The downloader skips an existing track at the requested path, even if the file is empty or has an unrecognized header. If Qobuz delivers a different format, it also checks the path with the delivered extension. The downloader validates new audio and uses a hard link to save the finished track without overwriting an existing file.
 - The port reports progress through its `Progress` interface, which the module turns into `Reporter` calls. A playlist sends one `ReleaseStart` with every track planned.
 - A track ends in the work folder, so `Reporter.Done` goes out twice for a track with a file: at `TrackEnd`, which moves the counts, and after the call returns, with the final path and size.
-- Each call returns a `*Result`: the final folder, the album metadata that was used, and per track the final path, the delivered format, bit depth and sampling rate, and whether it was done, skipped because the file existed, or failed. A skipped track's format is read from its file. The error is non-nil only when nothing could start, the context ended, or upstream would have crashed (`ErrUnhandled`).
+- Each call returns a `*Result`: the final folder, the album metadata that was used, and per track the final path, the delivered format, bit depth and sampling rate, and whether it was done, skipped because the file existed, or failed. The downloader reads a skipped track's quality from the file when possible. The error is non-nil only when nothing could start, the context ended, or upstream would have crashed (`ErrUnhandled`).
 - When Qobuz returns `UserUncredentialed` on a failed track, Shelf asks the user to check the account's streaming subscription. When every track fails with that restriction, the download shows the same message. Qobuz also returns this restriction for an expired subscription, but does not specify why access is missing.
 - Shelf marks tracks with `streamable: false` in Qobuz metadata as unavailable in catalog views. When downloading such a track fails with a demo, preview-only, or non-streamable error without a transfer or API error, or when a playlist track stops with `SkipDemo`, Shelf records the track as `unavailable` instead of `failed`. Authentication, subscription, transfer, and API failures stay real errors, and a streamable playlist track skipped as `SkipDemo` fails with `errDemo`.
 - Cancelling the context starts no new tracks, stops transfers, removes temp files and renames `[IN PROGRESS]` to `[INCOMPLETE]`.
@@ -88,14 +89,14 @@ The UI shows an album or track only the lowest lossless format that covers its q
 - Folder states come from qobuz-dl: an album downloads into `[IN PROGRESS] <folder>` and is renamed to `<folder>` when every track succeeded, or to `[INCOMPLETE] <folder>` when some failed. Playlists download into a flat folder named after the playlist and get `<name>.m3u8`.
 - Multi-disc albums put tracks in `CD 01`, `CD 02` subfolders.
 - Extras: `cover.jpg`, `<album> - Tracklist.txt`, and booklet PDFs named `<album> (<id>).pdf`.
-- Tags follow qobuz-dl 2.5.9's `metadata.py`. In MP3 files the ID3 frame order and padding differ from mutagen's; players show neither. The frame order also changes between runs, because `bogem/id3v2` keeps frames in a map, so two downloads of one MP3 differ byte for byte. The audio and the tags are the same.
+- Tags follow qobuz-dl 2.7.4's `metadata.py`. In MP3 files the ID3 frame order and padding differ from mutagen's; players show neither. The frame order also changes between runs, because `bogem/id3v2` keeps frames in a map, so two downloads of one MP3 differ byte for byte. The audio and the tags are the same.
 - `shelf.txt` goes into the final folder after qobuz-dl-go returns.
 
 ## Already downloaded
 
 `Queue` looks in `downloaded_items` before a download gets a job, and a hit gives a `skipped` download unless the request has force. qobuz-dl-go asks a `DownloadsDB` the same question, and the module implements it over the same table, so the check is the same for the web, the bot and imported history.
 
-Album and track downloads pass `IgnoreDB`, because `Queue` has asked already and a job that reaches `Download` must run. Asked again, the database would find the row of a copy queued next to it, or the job's own row after a restart, and the release would skip with no tracks to report. The check for files on disk still skips what is complete. So only a playlist's tracks reach `Has`.
+Album and track downloads pass `IgnoreDB`, because `Queue` has asked already and a job that reaches `Download` must run. Asked again, the database would find the row of a copy queued next to it, or the job's own row after a restart, and the release would skip with no tracks to report. Only a playlist's tracks reach `Has`.
 
 A forced download uses an instance with no database, since `HandleID` has no `IgnoreDB`.
 

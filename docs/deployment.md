@@ -109,7 +109,7 @@ Downloads, catalog search, Qobuz, Apple Music, and the Telegram bot are off by d
 To enable downloads:
 
 1. Set `SHELF_DOWNLOADS_ENABLED=true`.
-2. **Qobuz:** set `SHELF_QOBUZ_TOKEN` to your Qobuz user auth token. See [sources/qobuz.md](sources/qobuz.md).
+2. For **Qobuz**, set `SHELF_QOBUZ_TOKEN` to your Qobuz user auth token. The filesystem under `SHELF_QOBUZ_DIR` must support hard links to save new tracks. See [sources/qobuz.md](sources/qobuz.md).
 3. **Apple Music:** mount your base `amdl` YAML config read-only at `/config/amdl.yaml` (or set `SHELF_AMDL_CONFIG`), generate a shared secret (`openssl rand -base64 32`) for `SHELF_WRAPPER_TOKEN`, uncomment `shelf-wrapper` in `compose.yaml`, and sign the wrapper in from the Status page. See [sources/apple-music.md](sources/apple-music.md).
 4. **Telegram bot:** set `SHELF_TELEGRAM_TOKEN` and comma-separated numeric IDs in `SHELF_TELEGRAM_USERS`. See [telegram.md](telegram.md).
 5. **Legacy Qobuz history import (optional):** mount a directory containing `qobuz_dl.db` at `/import:ro` and run `docker exec shelf shelf manage import-qobuz-db /import/qobuz_dl.db`. Running it twice is safe. Remove the mount afterwards.

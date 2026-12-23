@@ -176,6 +176,8 @@ func (s *Source) Folder() string { return s.folder }
 
 func (s *Source) options(v variant) qobuzdl.Options {
 	o := qobuzdl.DefaultOptions()
+	// Even a forced download may only fill in missing tracks.
+	o.PreserveExistingFiles = true
 	o.Directory, o.Quality, o.QualityFallback = s.dir, v.quality, s.cfg.Fallback
 	o.Settings.MaxWorkers, o.Settings.Delay, o.Settings.UserAuthToken = s.cfg.Workers, s.cfg.Delay, s.cfg.Token.Reveal()
 	o.HTTPClient, o.Logger = s.http, s.log

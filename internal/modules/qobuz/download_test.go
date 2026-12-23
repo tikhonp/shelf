@@ -70,7 +70,7 @@ func TestDownloadReportsResultsAndFormats(t *testing.T) {
 		wantWork := []string{"qobuz/[IN PROGRESS] " + folder[6:], folder, "qobuz/[INCOMPLETE] " + folder[6:]}
 		if !slices.Equal(res.Folders, []string{folder}) || !slices.Equal(rec.working, wantWork) ||
 			len(res.Files) != 7 || res.Files[0] != folder+"/01 - My Heart Is Full.flac" ||
-			res.Tool != "qobuz-dl-go v0.1.4 porting qobuz-dl 2.5.9" || res.TrackNoun != "" {
+			res.Tool != "qobuz-dl-go v0.1.6 porting qobuz-dl 2.7.4" || res.TrackNoun != "" {
 			t.Fatalf("res=%+v working=%q", res, rec.working)
 		}
 		for _, f := range res.Files {
@@ -107,6 +107,40 @@ func TestDownloadReportsResultsAndFormats(t *testing.T) {
 			t.Errorf("unknown album: %v", err)
 		}
 	})
+}
+
+func TestForcePreservesUnrecognizedAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name, ext, original string
+	}{
+		{"unrecognized header", ".flac", "unrecognized audio"},
+		{"empty file", ".flac", ""},
+		{"fallback to MP3", ".mp3", "unrecognized MP3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t).up()
+			if tc.ext == ".mp3" {
+				r.srv.Deliver(qobuzdltest.TrackSingle, 5)
+			}
+			_, res, err := r.download(source.KindTrack, qobuzdltest.TrackSingle, formatMax, false)
+			if err != nil || len(res.Files) != 1 || filepath.Ext(res.Files[0]) != tc.ext {
+				t.Fatalf("first download: %+v, %v", res, err)
+			}
+			path := filepath.Join(r.cfg.MusicDir, res.Files[0])
+			if err := os.WriteFile(path, []byte(tc.original), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, force := range []bool{false, true} {
+				rec, _, err := r.download(source.KindTrack, qobuzdltest.TrackSingle, formatMax, force)
+				if got := rec.last(1); err != nil || !got.Skipped || got.Path != res.Files[0] || got.Size != int64(len(tc.original)) {
+					t.Fatalf("force=%t: track=%+v, err=%v", force, got, err)
+				}
+				if got, err := os.ReadFile(path); err != nil || string(got) != tc.original {
+					t.Fatalf("force=%t: existing file changed: size=%d, err=%v", force, len(got), err)
+				}
+			}
+		})
+	}
 }
 
 func TestPlaylistHistoryAndForce(t *testing.T) {

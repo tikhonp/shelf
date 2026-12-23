@@ -49,9 +49,10 @@ The decisions in force and why. When one changes, edit its row and the docs it t
 
 | Decision | Why |
 | --- | --- |
-| Qobuz goes through qobuz-dl-go, a Go port of qobuz-dl 2.5.9 with one Go file per Python file, in its own repo on GitHub. | Go can't import the Python library, and matching files turn each upstream release into a diff to port. |
+| Qobuz goes through qobuz-dl-go, a Go port of qobuz-dl 2.7.4 with one Go file per Python file, in its own repo on GitHub. | Go can't import the Python library, and matching files turn each upstream release into a diff to port. |
 | One qobuz-dl-go instance per format, and one per format without a database for forced downloads, all sharing the startup client through `Options.Client`. | Quality and `DownloadsDB` are fixed per instance, and `HandleID` can't override them; sharing the client avoids re-fetching the bundle and re-logging in on format switches. |
 | Album and track downloads pass `IgnoreDB`, so only a playlist's tracks reach `Has`, which ignores the quality. | `Queue` has checked already, and asking again would skip a resumed job with no tracks. |
+| Enable `PreserveExistingFiles` for every Qobuz download. | Bypassing history must leave existing tracks intact, even if the downloader cannot read them. A hard link lets it save a new track without replacing a file another writer created. |
 | Playlists go through `HandleID`. | Only `handle_url` writes the m3u8. |
 | The module's HTTP client has no `Timeout`, and qobuz-dl-go times each call. | A client timeout cuts long transfers. |
 | Interactive catalog calls wait up to 15 seconds for the first login attempt; download jobs pass `source.WaitForStart` and wait until it ends or the job is canceled. | The player script has a five-minute download deadline; resumed downloads must not fail with "starting", while browser search requests must not hang behind startup. |

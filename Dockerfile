@@ -16,7 +16,7 @@ FROM golang:${GO_VERSION}-alpine AS base
 # dev: the compose stack's hot-reload container. goose matches the version
 # in go.mod.
 FROM base AS dev
-RUN go install github.com/air-verse/air@v1.67.5 && \
+RUN go install github.com/air-verse/air@v1.68.0 && \
     go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=type=cache,target=/root/.cache \
     --mount=type=bind,target=. \
     golangci-lint run && \
-    go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+    go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 # build: one static binary from a bind-mounted source that never lands in an
 # image, with the web stage's build mounted over the committed placeholder.
