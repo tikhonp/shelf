@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music Shelf · Smart playlists · Design proposal</title>
+<link rel="stylesheet" href="../tokens.css">
+<link rel="stylesheet" href="../components.css">
+<style>
+@font-face { font-family: "IBM Plex Sans"; src: url(../../../../web/public/fonts/ibm-plex-sans-latin-400-normal.woff2); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 600 800; src: url(../../../../web/public/fonts/ibm-plex-sans-latin-600-normal.woff2); }
+@font-face { font-family: "IBM Plex Sans Condensed"; font-weight: 600 800; src: url(../../../../web/public/fonts/ibm-plex-sans-condensed-latin-700-normal.woff2); }
+body:has(.rs), body:has(.rs.day) { margin: 0; background: transparent; }
+#board { background: transparent; max-width: 1100px; margin: auto; container: board / inline-size; }
+#board [hidden] { display: none; }
+.controls, .line, .actions, .status { display: flex; align-items: center; gap: 8px; }
+.controls { flex-wrap: wrap; margin: 0 0 12px; color: var(--foreground, #50555d); font: 13px system-ui, sans-serif; }
+.controls select { font: inherit; padding: 5px; border-radius: 5px; }
+.controls span { margin-right: auto; }
+#panes { display: grid; grid-template-columns: minmax(194px, 28%) 1fr; gap: 14px; align-items: start; }
+#board.phone #panes { max-width: 390px; margin: auto; display: block; }
+#board.phone:not(.listing) #list, #board.phone.listing #editor, #board:not(.phone) .back { display: none; }
+#board .tb { gap: 8px; }
+#board .tb h1 { margin-right: auto; }
+#board .stripes { min-width: 0; }
+#board #editor { overflow: clip; }
+#board .files { display: grid; }
+#board .file { display: grid; gap: 2px; padding: 12px 14px; background: none; text-align: left; border: 0; border-bottom: 1px solid var(--ink); cursor: pointer; }
+#board .file[aria-current=page] { background: var(--sel); box-shadow: inset 4px 0 var(--sun); }
+#board dialog { background: var(--win); color: var(--text); border: 1px solid var(--ink); border-radius: 6px; }
+#board dialog::backdrop { background: var(--scrim); }
+#board dialog .actions { justify-content: flex-end; margin-top: 16px; }
+#board .file span, .note { font-size: 13px; color: var(--text-2); }
+#board .file strong { font-size: 15px; }
+#board .file:last-child { border-bottom: 0; }
+#board .folder { padding: 10px 14px; background: var(--win-2); border-top: 1px solid var(--ink); }
+#board .main { padding: 14px; display: grid; gap: 14px; min-width: 0; }
+#board .filehead { display: grid; gap: 4px; min-width: 0; }
+#board .filehead label { display: grid; gap: 4px; min-width: 0; }
+#board .filehead label span { font: 12px var(--label); }
+#board .filehead details { font-size: 13px; }
+#board summary { cursor: pointer; color: var(--sun-text); }
+#board.phone summary { min-height: 44px; line-height: 44px; }
+#board .filehead h2 { font-size: 19px; }
+#board .filehead span { font: 12px var(--mono); overflow-wrap: anywhere; }
+#board .line { flex-wrap: wrap; }
+#board .segk button { height: 30px; padding: 0 12px; font-size: 13px; }
+#board .rule, #board .sort { display: grid; gap: 8px; min-width: 0; }
+#board .group { display: grid; gap: 9px; }
+#board .nested { background: var(--win-2); border-left: 3px solid var(--lamp); border-radius: 0 5px 5px 0; padding: 10px 12px 12px; margin-left: 12px; }
+#board .group .px { font-size: 12px; }
+#board .main select, #board input { font: inherit; min-width: 0; width: 100%; height: 36px; border: 1px solid var(--ink); color: var(--text); background: var(--field); border-radius: 5px; padding: 0 8px; box-shadow: inset 1px 2px 3px rgba(0,0,0,.32); }
+#board .sort { border-top: 1px solid var(--ink); padding-top: 12px; grid-template-columns: 1.2fr 1fr .8fr; }
+#board .sort label { min-width: 0; display: grid; gap: 5px; }
+#board .sort span { font-size: 12px; }
+#board .status { position: sticky; bottom: 0; border-top: 1px solid var(--ink); background: var(--win-2); padding: 12px 14px 14px; flex-wrap: wrap; }
+#board .main :focus { scroll-margin-bottom: 110px; }
+#board .message { flex: 1; min-width: 100px; font-size: 13px; }
+#board .actions { margin-left: auto; }
+#board .staged { --c: var(--sun); }
+#board pre { padding: 14px; margin: 0; background: var(--field); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 5px; font: 13px/1.6 var(--mono); }
+#board.phone .rule { grid-template-columns: 1fr auto; }
+#board.phone .rule b { font-weight: 500; text-align: left; }
+#board.phone .rule .toggle { display: flex; justify-content: space-between; align-items: center; grid-column: 1/-1; background: var(--field); border: 1px solid var(--ink); border-radius: 5px; padding: 8px 10px; min-height: 46px; cursor: pointer; }
+#board.phone .rule.open { grid-template-columns: 1fr; }
+#board.phone .main select, #board.phone .main input, #board.phone .segk button { height: 44px; font-size: 16px; }
+#board.phone .sort { grid-template-columns: 1fr 1fr; }
+#board.phone .sort label:last-child { grid-column: 1/-1; grid-template-columns: 1fr 1fr; align-items: center; }
+#board.phone .nested { padding: 8px; margin-left: 3px; }
+#board.phone .main { padding: 12px; gap: 12px; }
+#board.phone .status { padding: 10px 12px 12px; }
+#board.phone .tb::before, #board.phone .tb::after { display: none; }
+#board.phone .tb { gap: 14px; }
+#board.phone .key.sm { height: 44px; }
+@container board (max-width: 350px) {
+  #board.phone .tb h1 { font-size: 13px; letter-spacing: .06em; }
+  #board.phone .tb .stripes { display: none; }
+  #board.phone .segk button { padding: 0 9px; }
+}
+@container board (max-width: 840px) {
+  #board:not(.phone) #list .tb::before, #board:not(.phone) #list .tb::after { display:none; }
+  #board:not(.phone) #list .tb h1 { font-size: 13px; letter-spacing: .06em; }
+}
+#board .add { display: flex; flex-wrap: wrap; gap: 8px; }
+#board .add button { border: 0; background: none; color: var(--sun-text); cursor: pointer; min-height: 32px; font-size: 13px; font-weight: 600; padding: 0 6px; }
+#board .add button:hover { text-decoration: underline; }
+#board.phone .add button { min-height: 44px; }
+#board .group { min-width: 0; }
+#board .group .group .group { padding-left: 8px; margin-left: 0; }
+#board .rule { grid-template-columns: 1fr 1.15fr .9fr 32px; align-items: center; }
+#board .rule .remove, #board .line .remove { margin-left: auto; font-size: 18px; padding: 0; width: 32px; }
+#board.phone .remove { width: 44px; }
+#board.phone .rule.open .toggle { grid-column: 1; grid-row: 4; justify-content: center; }
+#board.phone .rule.open .remove { grid-column: 2; grid-row: 4; width: 44px; }
+#board.phone .rule.open:has(.remove) { grid-template-columns: 1fr 44px; }
+#board.phone .rule.open select { grid-column: 1/-1; }
+#board.phone .rule.open .toggle span[aria-hidden] { display: none; }
+#board.day :focus-visible { box-shadow: 0 0 0 2px var(--ink) !important; }
+#board .nested .group .group { padding-right: 4px; }
+#board .file { min-width: 0; }
+#board .file strong, #board .filehead h2 { overflow-wrap: anywhere; }
+#board .filehead input { margin-bottom: 5px; }
+</style>
+</head>
+<body>
+<div class="controls">
+  <span>Design study · Sample files only</span>
+  <select id="device" aria-label="Layout"><option>Auto layout</option><option>Phone</option></select>
+  <select id="state" aria-label="Save scenario"><option>Normal save</option><option>Scan queue failed</option><option>File changed</option><option>No Navidrome</option></select>
+  <select id="theme" aria-label="Theme"><option>Night</option><option>Day</option></select>
+</div>
+<main class="rs" id="board">
+  <div id="panes">
+    <section class="win" id="list">
+      <div class="tb"><h1>Playlists</h1><span class="stripes"></span><button class="wbtn txt" id="new">New</button></div>
+      <div class="files" id="files"></div>
+      <div class="folder mono">playlists/</div>
+    </section>
+    <section class="win" id="editor">
+      <div class="tb">
+        <button class="wbtn back" aria-label="Back to playlists" id="back">‹</button>
+        <h1>Smart playlist</h1><span class="stripes"></span>
+        <button class="wbtn txt" id="view">.nsp</button>
+      </div>
+      <div class="main">
+        <div class="filehead" id="name"></div>
+        <div class="group" id="rules"></div>
+        <p class="note" id="owner">Navidrome uses the playlist owner’s ratings, favorites and listening history.</p>
+        <div class="sort" id="ordering">
+          <label><span class="px">Sort by</span><select id="sort"><option value="lastPlayed">Last played</option><option value="rating">Rating</option><option value="random">Random</option></select></label>
+          <label><span class="px">Order</span><select id="order"><option value="asc">Ascending</option><option value="desc">Descending</option></select></label>
+          <label><span class="px">Track limit</span><select id="limit"><option>25</option><option>50</option><option>100</option></select></label>
+        </div>
+        <pre id="source" hidden></pre>
+      </div>
+      <footer class="status">
+        <span class="led staged" id="lamp"></span><span class="message" role="status" id="message"></span>
+        <div class="actions">
+          <button class="key sm" id="reset">Revert</button>
+          <button class="key sun" id="save">Save</button>
+          <button class="key sun" id="retry" hidden>Retry scan</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+  <dialog id="confirm" aria-labelledby="question">
+    <p id="question"></p>
+    <form method="dialog" class="actions">
+      <button value="cancel" class="key sm" autofocus>Cancel</button>
+      <button value="accept" class="key sun" id="accept">Remove</button>
+    </form>
+  </dialog>
+</main>
+<script>
+const $ = id => document.getElementById(id)
+const fields = {
+  lastPlayed: ['Last played',{notInTheLast:'not in the last',inTheLast:'in the last'},[30,60,90,180]],
+  rating: ['Rating',{gt:'above',lt:'below',is:'is'},[1,2,3,4,5]],
+  loved: ['Loved',{is:'is'},[true,false]],
+  genre: ['Genre',{is:'is',isNot:'is not'},['Jazz','Soul','Rock','Pop']],
+  playCount: ['Play count',{gt:'above',lt:'below',is:'is'},[0,1,5,10]],
+}
+const sample = (name, rules, sort, limit) => ({
+  name, filename: name.toLowerCase().replaceAll(' ', '-') + '.nsp', public:false, rules, sort, order:'asc', limit
+})
+const samples = [
+  sample('Forgotten favorites', {all:[{notInTheLast:{lastPlayed:90}},{any:[{gt:{rating:3}},{is:{loved:true}}]}]}, 'lastPlayed',50),
+  sample('Jazz after dark', {all:[{is:{genre:'Jazz'}},{gt:{rating:2}}]}, 'random',25),
+  sample('Old discoveries', {all:[{notInTheLast:{lastPlayed:180}},{gt:{playCount:5}}]}, 'rating',100),
+]
+let active = 0, draft = structuredClone(samples[0]), raw = false, open = null, phone, saved = false
+let previous = null
+draft.rules.all[0].notInTheLast.lastPlayed = 60
+const fresh = () => active === samples.length
+const changed = () => fresh() || JSON.stringify(samples[active]) !== JSON.stringify(draft)
+const choices = (values, selected) => values.map(v => '<option' + (v === selected ? ' selected' : '') + '>' + v + '</option>').join('')
+const escapeText = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')
+const title = file => file.name.trim() || file.filename.slice(0,-4)
+function json() {
+  const {name,rules,sort,order,limit} = draft
+  return JSON.stringify({name:name.trim() || undefined,public:draft.public,...rules,sort,order:sort === 'random' ? undefined : order,limit},null,2)
+}
+let nodes = []
+function tree(node, parent, depth = 0, path = '1') {
+  const id = nodes.push({node,parent}) - 1
+  const [op, value] = Object.entries(node)[0]
+  const remove = parent?.length > 1 ? '<button class="key sm remove" aria-label="Remove ' +
+    (Array.isArray(value) ? 'group ' : 'rule ') + path + '" data-remove="' + id + '">×</button>' : ''
+  if (Array.isArray(value)) {
+    const switches = ['all','any'].map(label =>
+      '<button role="radio" data-mode="' + label + '" data-id="' + id + '" tabindex="' + (label === op ? 0 : -1) + '" aria-checked="' + (label === op) + '">' + label + '</button>'
+    ).join('')
+    const add = '<button aria-label="Add rule to group ' + path + '" data-add="' + id + '">+ Rule</button>' +
+      (depth < 2 ? '<button aria-label="Add group to group ' + path + '" data-group="' + id + '">+ Group</button>' : '')
+    return '<div class="group' + (parent ? ' nested' : '') + '"><div class="line"><span class="px">Match</span>' +
+      '<div class="segk" role="radiogroup" aria-label="Match rules in group ' + path + '">' + switches + '</div>' + remove + '</div>' +
+      value.map((child,i) => tree(child,value,depth+1,path + '.' + (i+1))).join('') + '<div class="add">' + add + '</div></div>'
+  }
+  const [field,v] = Object.entries(value)[0]
+  const [label,operators,values] = fields[field]
+  const operator = operators[op]
+  const format = x => field === 'lastPlayed' ? x + ' days' : String(x)
+  const expanded = open === node
+  const toggle = '<button class="toggle" data-open="' + id + '" aria-expanded="' + expanded + '"><span class="sr">Rule ' + path + ' </span><b>' +
+    (expanded ? 'Done' : label + ' ' + operator + ' ' + format(v)) + '</b><span aria-hidden="true">' + (expanded ? '⌃' : '›') + '</span></button>'
+  const controls = '<select aria-label="Field for rule ' + path + '" data-field="' + id + '">' +
+    choices(Object.values(fields).map(f=>f[0]),label) + '</select>' +
+    '<select aria-label="' + label + ' comparison for rule ' + path + '" data-op="' + id + '">' +
+    choices(Object.values(operators),operator) + '</select>' +
+    '<select aria-label="' + label + ' value for rule ' + path + '" data-value="' + id + '">' + choices(values.map(format),format(v)) + '</select>' + remove
+  return '<div class="rule' + (expanded ? ' open' : '') + '">' +
+    (phone ? toggle + (expanded ? controls : '') : controls) + '</div>'
+}
+function status() {
+  const state = $('state').selectedIndex
+  const conflict = state === 2 && !fresh()
+  const retry = saved && state === 1
+  $('retry').hidden = !retry
+  $('reset').hidden = $('save').hidden = retry
+  $('lamp').className = 'led ' + (conflict || retry || (saved && state === 3) ? 'warn' : saved ? 'ok' : changed() ? 'staged' : 'off')
+  $('message').textContent = conflict ? 'Changed on disk. Reload or save a copy.' :
+    retry ? 'File saved. Could not queue a scan.' :
+    saved && state === 3 ? 'File saved. Scan in Navidrome to import it.' :
+    saved ? 'File saved. Scan queued.' :
+    changed() ? 'Unsaved changes' : 'No changes'
+  $('reset').textContent = conflict ? 'Reload' : fresh() ? 'Cancel' : 'Revert'
+  $('save').textContent = conflict ? 'Save a copy' : 'Save'
+  $('save').disabled = !changed() && !conflict
+  $('reset').disabled = !changed() && !conflict
+}
+function draw() {
+  const rows = fresh() ? [...samples, {...draft,name:'Unsaved draft'}] : samples
+  $('files').innerHTML = rows.map((file,i) =>
+    '<button class="file" data-id="' + i + '" aria-current="' + (i === active ? 'page' : 'false') + '"><strong>' + escapeText(title(file)) +
+    '</strong><span class="ell">' + file.filename + '</span></button>').join('')
+  const visibility = draft.public ? 'Public' : 'Private'
+  $('name').innerHTML = fresh() && !raw ?
+    '<label><span class="px">Playlist name (optional)</span><input placeholder="' + draft.filename.slice(0,-4) + '" maxlength="60" value="' + escapeText(draft.name) + '"></label>' +
+    '<span>' + draft.filename + '</span><label><span class="px">Visibility on first import</span>' +
+    '<select>' + choices(['Private','Public'],visibility) + '</select></label>' +
+    '<p class="note">Navidrome assigns new files to the first admin.</p>' :
+    '<h2>' + escapeText(title(draft)) + '</h2><span>' + draft.filename + '</span>' +
+    (raw ? '' : '<details><summary>First import · ' + visibility + '</summary>' +
+      'These are the file settings. To change the current name, comment, owner or visibility, use Navidrome.</details>')
+  nodes = []
+  $('rules').innerHTML = tree(draft.rules)
+  $('sort').value = draft.sort
+  $('order').value = draft.order
+  $('order').disabled = draft.sort === 'random'
+  $('limit').value = draft.limit
+  $('source').textContent = json()
+  $('view').textContent = raw ? 'Rules' : '.nsp'
+  $('source').hidden = !raw
+  $('rules').hidden = $('ordering').hidden = raw
+  const personal = ['rating','loved','lastPlayed','playCount']
+  $('owner').hidden = raw || !personal.includes(draft.sort) && !nodes.some(({node}) => {
+    const field = Object.keys(Object.values(node)[0])[0]
+    return personal.includes(field)
+  })
+  status()
+}
+function choose(index) {
+  previous = null
+  active = index
+  draft = structuredClone(samples[index])
+  open = null
+  saved = raw = false
+  $('board').classList.remove('listing')
+  draw()
+}
+function startDraft(copy) {
+  if (!fresh()) previous = {active,draft,raw,open,state:$('state').selectedIndex}
+  draft = copy ? structuredClone(draft) : sample('',{all:[{is:{genre:'Jazz'}}]},'random',50)
+  draft.public = false
+  open = null
+  if ($('state').selectedIndex === 2) $('state').selectedIndex = 0
+  active = samples.length
+  draft.name = draft.name ? draft.name + ' copy' : 'Playlist ' + (active + 1)
+  draft.filename = 'playlist-' + (active + 1) + '.nsp'
+  $('board').classList.remove('listing')
+  saved = raw = false
+  draw()
+  $('name').querySelector('input').select()
+}
+$('files').onclick = e => {
+  const file = e.target.closest('[data-id]')
+  if (!file) return
+  if (+file.dataset.id === active) $('board').classList.remove('listing')
+  else choose(+file.dataset.id)
+}
+$('new').onclick = () => startDraft(false)
+$('back').onclick = () => {
+  $('board').classList.add('listing')
+  if (fresh()) draw()
+}
+$('view').onclick = () => { raw = !raw; draw() }
+$('name').oninput = e => {
+  if (e.target.tagName === 'INPUT') draft.name = e.target.value
+  else draft.public = e.target.selectedIndex === 1
+  status()
+}
+function ask(question, action, accept) {
+  const dialog = $('confirm')
+  $('question').textContent = question
+  $('accept').textContent = action
+  dialog.returnValue = 'cancel'
+  dialog.onclose = () => { if (dialog.returnValue === 'accept') accept() }
+  dialog.showModal()
+}
+$('rules').onkeydown = e => {
+  if (!e.target.dataset.mode || !['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) return
+  e.preventDefault()
+  e.target.parentNode.querySelector('[aria-checked="false"]').click()
+}
+$('rules').onclick = e => {
+  const b = e.target.closest('button')
+  if (!b) return
+  const d = b.dataset
+  const {node,parent} = nodes[d.id ?? d.open ?? d.add ?? d.group ?? d.remove]
+  const [op,value] = Object.entries(node)[0]
+  if (d.remove && Array.isArray(value) && !b.dataset.confirmed) {
+    ask('Remove this group and all its rules?', 'Remove', () => {
+      b.dataset.confirmed = 'yes'
+      b.click()
+    })
+    return
+  }
+  if (d.open) open = open === node ? null : node
+  else {
+    saved = false
+    if (d.mode) { delete node[op]; node[d.mode] = value }
+    if (d.remove) {
+      parent.splice(parent.indexOf(node),1)
+      open = null
+    }
+    if (d.add || d.group) {
+      open = {is:{genre:'Jazz'}}
+      value.push(d.group ? {any:[open]} : open)
+    }
+  }
+  draw()
+  const parentId = nodes.findIndex(n => Object.values(n.node)[0] === parent)
+  const focus = d.remove ? document.querySelector('[data-add="' + parentId + '"]') :
+    d.mode ? document.querySelector('[data-id="' + d.id + '"][data-mode="' + d.mode + '"]') :
+    document.querySelector('[data-field="' + nodes.findIndex(n => n.node === open) + '"]') ||
+    document.querySelector('[data-open="' + d.open + '"]')
+  focus?.focus({preventScroll:true})
+}
+$('rules').onchange = e => {
+  const d = e.target.dataset
+  const id = d.field ?? d.op ?? d.value
+  const {node} = nodes[id]
+  const [op,value] = Object.entries(node)[0]
+  const field = Object.keys(value)[0]
+  if (d.field) {
+    const key = Object.keys(fields)[e.target.selectedIndex]
+    delete node[op]
+    node[Object.keys(fields[key][1])[0]] = {[key]:fields[key][2][0]}
+  } else if (d.op) {
+    delete node[op]
+    node[Object.keys(fields[field][1])[e.target.selectedIndex]] = value
+  } else value[field] = fields[field][2][e.target.selectedIndex]
+  saved = false
+  draw()
+  const next = d.field ? 'field' : d.op ? 'op' : 'value'
+  document.querySelector('[data-' + next + '="' + id + '"]').focus({preventScroll:true})
+}
+$('ordering').onchange = () => {
+  Object.assign(draft,{sort:$('sort').value, order:$('order').value, limit:+$('limit').value})
+  saved = false
+  draw()
+}
+$('reset').onclick = () => {
+  if (fresh() && previous) {
+    active = previous.active
+    draft = previous.draft
+    raw = previous.raw
+    open = previous.open
+    $('state').selectedIndex = previous.state
+    previous = null
+    draw()
+    return
+  }
+  const reload = () => { $('state').selectedIndex = 0; choose(active) }
+  if ($('state').selectedIndex === 2 && changed()) ask('Discard your changes and reload the file?', 'Reload', reload)
+  else reload()
+}
+$('retry').onclick = () => { $('state').selectedIndex = 0; status() }
+$('save').onclick = () => {
+  if ($('state').selectedIndex === 2 && !fresh()) { startDraft(true); return }
+  previous = null
+  samples[active] = structuredClone(draft)
+  saved = true
+  draw()
+}
+function layout() {
+  const narrow = $('device').selectedIndex === 1 || window.innerWidth < 720
+  $('board').classList.toggle('day',$('theme').selectedIndex === 1)
+  if (phone === narrow) return
+  phone = narrow
+  for (const cls of ['phone','ph']) $('board').classList.toggle(cls,phone)
+  draw()
+}
+$('device').onchange = $('theme').onchange = layout
+$('state').onchange = () => { saved = false; status() }
+window.addEventListener('resize',layout)
+layout()
+</script>
+</body>
+</html>

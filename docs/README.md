@@ -19,3 +19,7 @@ Current documentation for Music Shelf.
 | [issues.md](issues.md) | Known unfixed bugs, limitations, and dependency constraints. |
 | [manual-checklist.md](manual-checklist.md) | End-to-end checks on a live deployment. |
 | [ui/design/README.md](ui/design/README.md) | UI screens, stylesheets, and layout rules. |
+
+## Proposals
+
+- [Smart playlists from .nsp files](proposals/smart-playlists.md) includes the implementation plan and an interactive editor design.

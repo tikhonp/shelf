@@ -9,6 +9,7 @@ The screens and styles for the Studio redesign and Library pages. The app's CSS 
 - `library.css` holds the parts of the Library tab and sits on top of the other two. It is the canvas's `project/library.css`, unchanged.
 - `slide.css`, `gear.css` and `tips.css` hold the parts of the second-pass screens: the Passkey slide and the red and amber displays, the floppy, lamp, jack and key switch keys, and the Inbox notes.
 - `screens/MS-*.html` has one static page per screen. Open one in a browser to see it, and add `?theme=day` to the address for the Day theme.
+- [Smart playlist editor](boards/smart-playlists.html) is an interactive desktop and phone [proposal](../../proposals/smart-playlists.md). It edits sample files in memory.
 
 The two CSS files are the canvas stylesheet `project/retro.css`, cut in two. Each screen is a canvas board rendered once with its sample data. The board's script fills the template, and links between boards point at the exported files.
 
