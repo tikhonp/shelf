@@ -414,6 +414,25 @@ func TestGoldenNavidrome(t *testing.T) {
 	}
 }
 
+func TestMusicBrainzUUIDs(t *testing.T) {
+	const id = "8d2338a8-5e0e-4e3b-9f3e-6b1e4b8f6c11"
+	for _, c := range []struct{ value, want string }{
+		{id, id},
+		{"8D2338A85E0E4E3B9F3E6B1E4B8F6C11", id},
+		{"{" + id + "}", id},
+		{"[" + id + "]", id},
+		{"URN:UUID:" + id, id},
+		{"urn:uuid:" + id, id},
+		{"urn:mbid:" + id, ""},
+		{"[" + id[:35] + "z]", ""},
+	} {
+		f := File{Tags: map[string][]string{"MUSICBRAINZ_ALBUMID": {c.value}}}
+		if got := DefaultRules().View(f, "a.flac").First("musicbrainz_albumid"); got != c.want {
+			t.Errorf("MusicBrainz album ID %q: got %q, want %q", c.value, got, c.want)
+		}
+	}
+}
+
 func TestNavidromeRulesAndDisagreements(t *testing.T) {
 	f := File{Format: FormatOf("a.flac"), Tags: map[string][]string{
 		"ALBUMARTIST": {"One"}, "ALBUM ARTIST": {"Two"}, "GENRE": {"Jazz; Bop", "Jazz"},

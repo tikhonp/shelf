@@ -17,8 +17,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 type NavidromeConfig struct {
@@ -293,6 +292,16 @@ func sanitize(ru *rule, v string) string {
 			return ""
 		}
 	case "uuid":
+		// Keep album grouping stable for tags accepted by the previous parser.
+		const urn = "urn:uuid:"
+		switch len(v) {
+		case 38:
+			v = v[1:37]
+		case len(urn) + 36:
+			if strings.EqualFold(v[:len(urn)], urn) {
+				v = v[len(urn):]
+			}
+		}
 		u, err := uuid.Parse(v)
 		if err != nil {
 			return ""
