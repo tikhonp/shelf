@@ -1,6 +1,6 @@
 # Example production stack for Music Shelf.
 #
-# 1. Copy to compose.yaml and copy .env.example to .env for secret values
+# 1. Copy to compose.yaml in a separate directory. Put secrets in .env
 #    (${SHELF_*} variables below are read from .env beside compose.yaml).
 # 2. Create the data folder owned by Shelf's UID:GID so Docker does not create
 #    it as root:
@@ -9,7 +9,7 @@
 #    Navidrome address/network, then run:
 #      docker compose up -d
 # 4. With SHELF_AUTH_PROVIDER=simple, create your first account via CLI:
-#      docker exec -it shelf shelf manage users add <username>
+#      docker exec -it shelf shelf manage users add Alice
 #
 # See docs/deployment.md for reverse proxy, permissions, and optional features.
 
@@ -38,7 +38,7 @@ services:
       SHELF_PUBLIC_URL: https://shelf.example.com
       SHELF_AUTH_PROVIDER: simple
       # Disabled so nobody can claim the first account on a public URL before
-      # you do. Create accounts with `docker exec -it shelf shelf manage users add <user>`.
+      # you do. Create accounts with `docker exec -it shelf shelf manage users add Alice`.
       SHELF_AUTH_SETUP_UI: "false"
       SHELF_TIMEZONE: UTC
       # Point at Navidrome on a shared Docker network (see networks below) or
@@ -46,6 +46,8 @@ services:
       SHELF_NAVIDROME_URL: http://navidrome:4533
       SHELF_NAVIDROME_USER: ${SHELF_NAVIDROME_USER:-}
       SHELF_NAVIDROME_PASSWORD: ${SHELF_NAVIDROME_PASSWORD:-}
+      # Folder for smart playlists under /music.
+      # SHELF_PLAYLIST_DIR: playlists
       # Optional: AcoustID fingerprinting for tag suggestions.
       # SHELF_ACOUSTID_KEY: ${SHELF_ACOUSTID_KEY:-}
       # Optional: enable external library agents and the review inbox.

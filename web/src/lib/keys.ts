@@ -20,7 +20,7 @@ export interface KeyGroup {
   keys: KeyRow[]
 }
 
-export type KeyPage = 'library' | 'inbox' | 'search' | 'downloads' | 'memory' | 'status'
+export type KeyPage = 'playlists' | 'library' | 'inbox' | 'search' | 'downloads' | 'memory' | 'status'
 
 export const hasOpenModal = () => !!document.querySelector('[aria-modal="true"], dialog[open]')
 
@@ -168,6 +168,10 @@ const g = (name: string, ...rows: [string, ...(string | string[])[]][]): KeyGrou
 const helpGroup = g('Help', ['Tagging guide', 'G'], ['This sheet', '?'])
 
 export const keyGroupsByPage: Record<KeyPage, KeyGroup[]> = {
+  playlists: [
+    g('Playlists', ['Search', '/'], ['Move in list', '↑', '↓'], ['Open playlist', 'Enter'], ['Save', ['Ctrl', 'S'], ['Cmd', 'S']], ['Close or go back', 'Esc']),
+    helpGroup,
+  ],
   library: [
     g(
       'List',
@@ -243,6 +247,7 @@ export const keyGroupsByPage: Record<KeyPage, KeyGroup[]> = {
 
 export function keyPageForRoute(name: unknown): KeyPage {
   if (name === 'inbox' || name === 'proposal') return 'inbox'
+  if (name === 'playlist' || name === 'playlist-new' || name === 'playlists') return 'playlists'
   if (name === 'memory') return 'memory'
   if (name === 'search') return 'search'
   if (name === 'downloads' || name === 'download') return 'downloads'

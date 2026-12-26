@@ -1,6 +1,15 @@
-# Tags
+# Library
 
-How shelf reads and writes the tags in audio files, and how it indexes, checks and saves the library and deletes from it. Navidrome is the test of every write. shelf follows its mappings, and a write that reads back right but shows wrong in Navidrome has failed. The code is the library module, `internal/modules/library`, with tag IO in its `tagio` package.
+Open **Library** to browse the albums in your music folder. Select an album to play a track, review issues or change tags. Shelf reads tags using Navidrome's field mappings and grouping rules.
+
+- [Upload an album](#uploading) as a folder, a set of files or a single ZIP archive.
+- [Edit tags](#the-editor) for the whole album or select a track first. Review [suggestions](#suggestions) and [checks](#checks), then choose **Save**. Reloading the page discards unsaved edits.
+- [Replace a cover](#covers) with the next Save or save it separately.
+- Open [History](#history) to undo or redo a Save. Uploads and [deletions](#deleting) have no undo.
+- On desktop, select several albums to [run fixes](#bulk-runs) or measure [ReplayGain](#replaygain).
+- Open [Playlists](smart-playlists.md) to edit Navidrome smart playlists.
+
+The [Library module](../internal/modules/library) maintains the [index](#index). Its [tagio package](../internal/modules/library/tagio) reads and writes audio tags. [Contract tests](#navidrome-contract) check what Navidrome shows after a write.
 
 ## Fields
 
@@ -83,7 +92,7 @@ A cover edit is part of a Save: `"cover": {"upload"}` puts an uploaded image in 
 - **Embedded.** A track that has a front cover gets the new one. With `every_track`, tracks without one get it too, though Navidrome shows the album's cover for them anyway, so the editor never sets it. The embedded copy stops at 1000 pixels on its longest side: a bigger upload is scaled down in its own format, each pixel the average of the pixels it covers. Other pictures stay, and Delete removes only the front cover.
 - **Folder.** The release folder keeps one cover file, `cover.jpg` or `cover.png` after the upload's format, at full size, because Navidrome shows `cover.*` before embedded art. The write replaces the file of that name and then removes every other `cover.*`, so a failure never leaves the folder without a cover. Delete removes every `cover.*`. Other images, such as `folder.jpg`, stay, and Navidrome shows them when no `cover.*` is left.
 - **Disc folders.** Navidrome looks for an album's cover in the release folder, then in its disc folders by name, and it serves a disc folder's `cover.*` as that disc's art. A replace leaves those files, because the release folder's cover outranks them for the album. It removes one only when ffmpeg can't decode it, so `bad_cover` clears. Delete removes all of them, or Navidrome would fall back to them.
-- **Shared folders.** Navidrome shows a folder's cover for every album in the folder, such as a playlist folder or a folder of singles. A Save that changes a cover file asks `shared_cover` first when the index has another album in the release folder. An edit that changes only embedded art asks nothing. An undo or redo asks nothing either, because it repeats or puts back what the owner confirmed.
+- **Shared folders.** Navidrome shows a folder's cover for every album in the folder, such as a playlist folder or a folder of singles. A Save that changes a cover file asks `shared_cover` first when the index has another album in the release folder. An edit that changes only embedded art asks nothing. An undo or redo asks nothing either, because it repeats or puts back what you confirmed.
 - **Checks.** A cover file is replaced through a temp copy and a rename, as audio files are, and needs the same owner, a writable folder and no download in it. A cover file another tool changed since the Save is a conflict. The audio files go first, and the cover files only after all of them were replaced.
 - **History.** Each audio file's row holds its front cover's hash before and after, and each cover file has its own row of kind `cover`. Undo and redo put a picture back only while the file holds what the change wrote, as with keys, and report a conflict on the key `cover` otherwise. Each row also holds the front cover's description before and after, so an undo of a Delete brings the cover back with its description. An undo of a replace keeps the description the file still has, which is the old one. A change's `cover` is true when it writes a cover, and `tags` counts keys alone, so a cover edit with no tag edits has `tags: 0`.
 - **Save cover alone.** The editor sends a Save with every track, no edits and the cover, so the cover is its own undo step. That write moves the revision of each track with embedded art. Once the change ends, the editor takes each written file's `revision` from `GET /api/library/changes/{id}` for the edits it still holds, and the next Save goes out with those. Reopening the album instead would accept a change another tool made in between.
@@ -93,7 +102,12 @@ A cover edit is part of a Save: `"cover": {"upload"}` puts an uploaded image in 
 
 ## History
 
-The history lists the saves, uploads, and deletes newest first, `GET /api/library/history?before=&limit=&album=`, each with its `undone` and `cover` flags. A change's `tracks` counts the audio files it writes; an upload counts its audio files. An undo or redo leaves out the files that conflict. A delete and a run's own row have 0. With `album`, it lists one album's saves, uploads, and deletes: the ones recorded for the album, the uploads into its folder, the runs that wrote to it, and any change whose files the index now puts in it. On a run, `GET /api/library/changes/{id}?album=` lists only that album's files. A delete or an upload has no undo or redo. `POST /api/library/changes/{id}/undo` and `/redo` work on a save, in any order, as often as the owner likes.
+History lists saves, uploads and deletions, newest first. You can undo and redo a Save as often as needed, in any order. Undoing a run affects every album in it, even when you open it through one album.
+
+- `GET /api/library/history?before=&limit=&album=` returns changes with `undone` and `cover` flags. The `album` filter includes changes recorded for that album, uploads to its folder, runs that wrote to it and changes to files that now belong to it.
+- `tracks` counts audio files written or uploaded. It excludes conflicts during undo or redo. Deletions and the parent row of a run have a count of zero.
+- `GET /api/library/changes/{id}?album=` limits a run's details to the selected album's files.
+- `POST /api/library/changes/{id}/undo` and `/redo` apply to saves. Uploads and deletions have neither action.
 
 - **What goes back.** shelf reads each file the save replaced. A key the save changed goes back to its old value only while it holds the value the save wrote. A redo works the other way. A key that already holds the value it would go back to is left as it is. Any other value is a conflict, which stays and is listed on the undo or redo as `{"path", "key"}`.
 - **Release IDs.** The MusicBrainz album, release group, album artist, release track and disc IDs go back together or not at all. A conflict on one of them, in any file, leaves all of them in every file and lists them as conflicts, so a file never ends with IDs from two releases.
@@ -129,7 +143,7 @@ The change's `deleted` holds `{"files", "bytes", "albums", "forgot", "navidrome"
 
 ## Bulk runs
 
-A run applies chosen fixes, or ReplayGain, to many albums as one undo step. Only the owner starts one, on the desktop. Select in the list's title bar shows a push button on each row, and `X` picks the row under the cursor. The panel opens with the first album picked, and `B` opens or closes it.
+A run applies chosen fixes, or ReplayGain, to many albums as one undo step. Start a run on the desktop. Select in the list's title bar shows a push button on each row, and `X` picks the row under the cursor. The panel opens with the first album picked, and `B` opens or closes it.
 
 **Selection.** A body names albums as `{"albums": [ids]}`, or as `{"all": true, "q", "filter", "folder", "source", "type", "except": [ids]}`. Select all uses the second form, because the list holds only the pages already loaded. The selection is stored in `library_run_albums`, since a job's payload stops at 64 KiB.
 
@@ -161,7 +175,7 @@ A run asks no service, because nobody reads each album before it writes. So a Fi
 
 **History.** A run is one row, `Run: No RELEASEDATE` or `Run: 2 fixes`, with its albums and files. Its `tags` add up all its albums, its answer has `run`, `{"fixes", "albums", "files", "skipped", "failed"}`, and its detail lists its first 40 files. Each album's write is a change of its own under the run, and retention and Clear history treat the whole run as one save. An album's change can't be undone alone.
 
-**Undo.** Undo and Redo on a run queue a run of the same shape, with the same progress and the same cancel. They work on every album's save that needs it, follow the rules of [History](#history), and keep up to 200 conflicts on the row. They ask nothing, because the owner pressed Undo on the whole run. A cancelled undo leaves the run as not undone, and pressing Undo again finishes the rest.
+**Undo.** Undo and Redo on a run queue a run of the same shape, with the same progress and the same cancel. They work on every album's save that needs it, follow the rules of [History](#history), and keep up to 200 conflicts on the row. They ask nothing, because you chose Undo on the whole run. A cancelled undo leaves the run as not undone, and pressing Undo again finishes the rest.
 
 ## ReplayGain
 
@@ -176,7 +190,7 @@ A run's ReplayGain measures each track with one ffmpeg `ebur128` decode, on the 
 
 ## Suggestions
 
-A suggestion is a value for a field, shown beside it with its source and a confidence. `GET /api/library/albums/{id}/suggestions` answers an album's suggestions. The editor asks for them after it opens the album, so a slow service never holds the album up. Nothing is written until the owner accepts a suggestion and saves it.
+A suggestion is a value for a field, shown beside it with its source and a confidence. `GET /api/library/albums/{id}/suggestions` answers an album's suggestions. The editor asks for them after it opens the album, so a slow service never holds the album up. Nothing is written until you accept a suggestion and save it.
 
 The answer is `{"anchor", "album", "tracks", "covers", "notes", "unavailable", "fingerprinting"}`:
 
@@ -202,7 +216,7 @@ Before Save the editor folds from the stage. After Save the files hold the taken
 | File name | Track, disc and title from names such as `01 - Title`, `01. Title` and `1-02 Title`, and the artist from `01 Artist - Title` when the track has none. A disc folder such as `CD 2` gives the disc. Only where the track lacks the field. | track 60%, disc 50%, title 45%, artist 35% |
 | Folder | Album and album artist from names such as `Artist - Album (1959) [24B-96kHz]`, or the album from the folder and the artist from the folder above it. Only where no track has the field. | album 50%, album artist 40% |
 | Other tracks | Where the tracks differ on a field they should share, each value some of them hold. | 40%, plus up to 50% by the share of tracks that hold it |
-| Navidrome's split | Artists for a track with no `ARTISTS`, as Navidrome splits its `ARTIST`, when the split gives two or more. Taking it changes no artist Navidrome shows. It lets the owner see a wrong split, such as a band name the split exceptions miss, and correct it. It suggests nothing for Album artists. | 50% |
+| Navidrome's split | Artists for a track with no `ARTISTS`, as Navidrome splits its `ARTIST`, when the split gives two or more. Taking it changes no artist Navidrome shows. You can spot a wrong split, such as a band name the split exceptions miss, and correct it. It suggests nothing for Album artists. | 50% |
 | `shelf.txt` | The latest album block's title, artist, label, release date and UPC, and each track's ISRC by its file name. | 85% |
 | MusicBrainz | Every field of the anchor release: titles, artists with sort names and IDs, dates, label, catalogue number, barcode, country, status, type, script, genre, and the compilation flag on a Various Artists release. A classical album also gets each track's composer and work. | the anchor's |
 | Cover Art Archive | The anchor release's front cover. | the anchor's |
@@ -221,7 +235,7 @@ File and folder names are cut and cleaned copies of the tags, so they only fill 
 
 Every MusicBrainz suggestion comes from one release, the anchor. Accepting fields one at a time could otherwise mix IDs from two releases. The answer's `anchor` is `{"id", "by", "title", "artist", "date", "country", "tracks", "url", "matched", "reason"}`, and shelf looks for it in this order:
 
-1. `staged`: an ID or a MusicBrainz link the owner pasted into the album ID field, sent as `?anchor=`. 97%.
+1. `staged`: an ID or a MusicBrainz link you pasted into the album ID field, sent as `?anchor=`. 97%.
 2. `files`: the MusicBrainz album ID most of the tracks hold. 95%.
 3. `barcode`: a search for the album's barcode. 90%.
 4. `isrc`: a recording search for up to three of the album's ISRCs, with the release most of them share first. 60%, plus up to 30% by the share of codes that agree.
@@ -231,7 +245,7 @@ Every MusicBrainz suggestion comes from one release, the anchor. Accepting field
 
 **AcoustID.** It works with `SHELF_ACOUSTID_KEY` set, and the album's suggestions don't wait for it. The first asking answers `"fingerprinting": true` and queues a `library.fingerprint` job on the `analysis` queue. The job runs `fpcalc` on up to four tracks spread over the album, and asks AcoustID for the releases of matches scoring 70% or more. shelf stores the releases with the share of tracks on each, and a `suggestions` event `{"album"}` tells the editor to ask again. The search then reads up to three of them, and a release must pass the threshold below. Finding nothing is stored as a miss for a day. A failure stores nothing, so the next opening tries again. shelf calls AcoustID at most three times a second, and the key travels in the body of a POST.
 
-**Matching.** A release must have the album's number of tracks. The tracks pair by disc and track number, else in order, and each length must be within 10 seconds of the release's, with 3 seconds or less on average. A release that passes is `matched`, and the average difference scales its p from 100% down to 85% at 3 seconds. A release found by search, barcode or ISRC must pass, and shelf reads up to three of each kind, skipping hits whose track count differs. A release named by ID, staged or in the files, stays the anchor even when it fails, since the owner or the files chose it. It then suggests nothing, and `reason` says why, such as "The release has 12 tracks and the album 10."
+**Matching.** A release must have the album's number of tracks. The tracks pair by disc and track number, else in order, and each length must be within 10 seconds of the release's, with 3 seconds or less on average. A release that passes is `matched`, and the average difference scales its p from 100% down to 85% at 3 seconds. A release found by search, barcode or ISRC must pass, and shelf reads up to three of each kind, skipping hits whose track count differs. A release named by ID, staged or in the files, stays the anchor even when it fails, because you or the files supplied that ID. It then suggests nothing, and `reason` says why, such as "The release has 12 tracks and the album 10."
 
 **Strategies.** shelf searches for a compilation without its album artist, since MusicBrainz credits each track's artists instead. A compilation has the album artist Various Artists or the compilation flag. It searches for a classical album without its album artist too, since MusicBrainz credits the performers. A classical album has "classical" in a genre or its top folder, and shelf reads its release with the works, for composers. An album with the word "live" in its title or folder, or a `live` release type, is searched only among live releases.
 
@@ -268,7 +282,7 @@ The Library tab holds staged edits in the browser, per album, so opening another
 | `tags_disagree` | Each field's best suggestion, else the value the file's first key holds, written as a field so every key that feeds it agrees. A track whose keys agree stages nothing. |
 | `various_artists` | The compilation flag on every track. |
 | `missing_tag`, `two_releases`, `artist_split` | Each field's best suggestion. |
-| `reissue_year`, `split_album` | No Fix. No rule can tell which the owner wants. |
+| `reissue_year`, `split_album` | No Fix. Choose the year or album grouping manually. |
 | `no_cover`, `bad_cover` | No Fix. The issue opens the cover dialog, and `bad_cover` offers Repair there. |
 
 - **After a Save.** A finished Save clears the stage and reads the album again. A Save or an undo that changes the Navidrome album ID gives the album a new row at the next walk. When the walk ends the editor asks the change for its `album_id`, moves there with any staged edits, and the address follows.
@@ -281,7 +295,7 @@ The Library tab holds staged edits in the browser, per album, so opening another
 
 ## Navidrome's view
 
-`tagio.Rules` reads a file the way Navidrome 0.64.2's scanner does, and every check and every album uses that view. The rules start from `mappings.yaml` and apply the owner's Navidrome settings, which the navidrome module reads from `GET /api/config/` with the admin login: the `Tags` changes, `Scanner.ArtistSplitExceptions`, `Scanner.ArtistJoiner`, the old `Scanner.GenreSeparators`, `PID.Album` and `CoverArtPriority`. shelf keeps the last answer, so a start while Navidrome is down uses it, and with none it uses Navidrome's defaults. The rules have an ID, and the index reads a file again when it read the file under other rules.
+`tagio.Rules` reads a file the way Navidrome 0.64.2's scanner does, and every check and every album uses that view. The rules start from `mappings.yaml` and apply the configured Navidrome settings, which the navidrome module reads from `GET /api/config/` with the admin login: the `Tags` changes, `Scanner.ArtistSplitExceptions`, `Scanner.ArtistJoiner`, the old `Scanner.GenreSeparators`, `PID.Album` and `CoverArtPriority`. shelf keeps the last answer, so a start while Navidrome is down uses it, and with none it uses Navidrome's defaults. The rules have an ID, and the index reads a file again when it read the file under other rules.
 
 - **Fields.** Each field takes the values of its aliases in order, split by its separators, with duplicates and empty values dropped. Navidrome cuts a value at the field's length limit, 1024 bytes unless the mapping says otherwise. Dates keep `YYYY-MM-DD` or `YYYY-MM`, else the first year. Navidrome drops a MusicBrainz ID that isn't a UUID, and writes one in braces without them.
 - **Artists.** A multi-value `ARTISTS` wins. Otherwise Navidrome splits a single `ARTIST` by the field's separators, or by the mappings' artist separators, skipping the split exceptions. Album artists work the same way, and without any they are the track's artists, or Various Artists on a compilation. The display name joins the tag's values with the joiner.
@@ -346,191 +360,40 @@ Each check is a kind that the filter menu offers. Guide kinds are style only and
 
 ## Navidrome contract
 
-`make contract` runs shelf's writes against a scratch Navidrome (`deluan/navidrome:latest`, or `SHELF_CONTRACT_IMAGE`). Newer Navidrome releases can change tag rules, and this run shows when they do. The script starts Navidrome and the compiled test in Linux containers that share a Docker volume. On a Mac, Docker Desktop's file sharing showed Navidrome stale mtimes, and its quick scan missed some writes, so the test can't read a folder shared from macOS.
+Run `make contract` with Docker. The [script](../scripts/contract.sh) builds a Linux test binary and shares a Docker volume with a fresh Navidrome instance. This keeps file timestamps visible to quick scans on Docker Desktop. The test container uses the same Alpine ffmpeg package as Shelf.
 
-After each step the test runs a quick scan and holds every album's Navidrome ID, year and songs against shelf's index:
+The [library test](../internal/modules/library/contract_test.go) uses `deluan/navidrome:latest` unless you set `SHELF_CONTRACT_IMAGE`. After each quick scan it compares album IDs, years and tracks with Shelf's index. It checks tag settings, ignore rules, stars after edits and undo, release dates and types, covers, ReplayGain, uploads and deletion.
 
-1. At start, shelf reads Navidrome's live tag settings from `GET /api/config/`, album IDs and years match, Navidrome skips a `.shelf-tmp-` file, and both follow patterned `.ndignore` rules with negation.
-2. A retag in place keeps a track's ID and star.
-3. A whole-album rename gets a new album ID, and the star follows it.
-4. Its undo brings the old ID back, with the star.
-5. Moving one track to a new album takes the album's star with it, as the Save's warning says.
-6. The `RELEASEDATE` fix's pair on an album under the legacy date rule keeps the year shown.
-7. A new cover is the one Navidrome serves.
-8. A run's date fix keeps the album's year and star, Navidrome reports the run's ReplayGain on each song, and the run's undo brings the old gain and the album ID back.
-9. A delete removes its folder, and Navidrome forgets its tracks and the album, with no missing track left under the folder.
-10. Album uploads keep `.shelf-upload-*` staging folders invisible to Navidrome and shelf while in progress; finishing a multi-disc (`CD 1`/`CD 2`) folder upload and a `.zip` archive upload promotes non-`cover.*` root JPEG and PNG artwork to `cover.jpg` and `cover.png`, publishes exclusively into `SHELF_UPLOAD_DIR`, records the `Upload` source and non-undoable History rows, and lets Navidrome index the albums, tracks, and promoted covers. Deleting the uploaded albums removes their folders from `SHELF_UPLOAD_DIR` and drops them from Navidrome with no missing tracks left.
+The test counts tracks in the response to `getAlbum` because `songCount` can stay stale after a quick scan removes a track. It waits up to 30 seconds for Navidrome to replace its placeholder cover.
 
-Between steps 6 and 7, a Save of `single` and `soundtrack` as the release type of a FLAC, an MP3 and an M4A album gives each album both types in `getAlbum`'s `releaseTypes`, and shelf lists all three under soundtrack.
-
-Navidrome keeps the old `songCount` of an album that lost a track in a quick scan, though `getAlbum` lists the right songs. The test counts the songs.
-
-Navidrome serves its placeholder for a few seconds after a scan ends, then the new cover, with no other scan. The test waits for a cover up to 30 seconds. Reading it once failed about one run in three.
-
-The test's container installs Alpine's ffmpeg, matching the runtime image, because a run reads that ffmpeg's output.
+The [playlist test](../internal/modules/library/playlist_contract_test.go) runs separately on Navidrome 0.64.2 and 0.66.0. Each version runs once with auto-import on and once with it off. The test checks track selection, order, limits, reimport and the playlist's own Auto-import switch. The image override applies only to the library test.
 
 ## Edge cases and their tests
 
-| Case | Test |
-| --- | --- |
-| Every format keeps the tags and pictures it wasn't asked to change, multi-value order, its mode and its audio | `TestWriteEveryFormat` |
-| A stale `ALBUM ARTIST` and `DISC` change with their field | `TestWriteUpdatesEveryAlias` |
-| Removing a field removes every alias; a new `musicbrainz_trackid` is `MUSICBRAINZ_RELEASETRACKID` | `TestWriteAddsAndRemoves` |
-| A change to nothing rewrites nothing; a file listed twice is refused | `TestWriteNothingToChange` |
-| Conflicts, bad paths, bad edits, bad values, two edits of one key, a cover that isn't an image | `TestWriteRefuses` |
-| Another owner, another group, a read-only folder, a busy folder, a hard link, a symlink | `TestWriteLockedAndBusy` |
-| WMA: multi-value, custom field, a dropped key, two pictures | `TestWriteWMALimits` |
-| M4A's read-only atoms and its shared `DATE` | `TestResolveM4AReadOnly` |
-| Covers added, replaced and removed in FLAC and M4A; outside M4A, a replaced cover keeps its description and an added one gets the one asked for; a back cover keeps its own | `TestWriteCovers` |
-| A failure at the copy, tags, cover, read-back, audio, sync or re-stat stage | `TestWriteFailsAtEachStage`, `TestWriteFailsAtCoverStage` |
-| A copy with an extra tag, a lost tag, a lost picture or other audio | `TestWriteCatchesDamage` |
-| A file or folder that changes before the renames | `TestWriteRestatSeesAChange` |
-| The first rename fails; the second of three fails | `TestWriteRenameFails` |
-| The folder fsync fails | `TestWriteDirSyncFails` |
-| Cancellation before the renames (multi-track, final single track, and non-FLAC ffmpeg audio verification); a journal that refuses to begin | `TestWriteCanceled`, `TestWriteJournalBeginFails` |
-| The returned revision lets the next write run | `TestWriteResultFeedsTheNextWrite` |
-| Every key shelf adds feeds its own field; the alias traps | `TestFieldKeyFeedsItsField`, `TestFieldTraps` |
-| FLAC audio hash across tags, an ID3v2 prefix and an ID3v1 trailer; broken headers | `TestFLACHashSkipsTags` |
-| ffmpeg's hash ignores tags and sees changed samples | `TestFFmpegHash` |
-| Empty, garbage and half files read without a panic | `TestReadBadFiles` |
-| The revision moves with tags, pictures, and a retag that keeps the mtime | `TestRevisionMoves` |
-| The sweep's names, owners, dot folders, symlinks and unreadable folders | `TestSweep`, `TestSweepSkipsUnreadableFolders`, `TestRunSweepsWalksAndHearsDownloads` |
-| Album IDs, album artists, dates and years as a real Navidrome 0.64.2 computed them | `TestGoldenNavidrome` |
-| Aliases merged, splits, a bad UUID dropped, `3/9` track numbers, a bad day keeping the year | `TestViewMergesAliasesAndSplits` |
-| The owner's split exceptions and separators, an ignored tag, genre separators, a folder album spec, cover priority | `TestRulesFollowNavidromeSettings` |
-| Disagreeing aliases; lyrics in two languages are no disagreement; M4A's `DATE` against `RELEASEDATE`; a year or a year and month agrees with a longer date that starts with it; a year beside another year's date, two dates of one year, and a year beside two dates that differ disagree, in any key order | `TestDisagreements` |
-| A run's Fix leaves a track whose keys agree alone | `TestRunFixLeavesAgreeingTracksAlone` |
-| Navidrome's settings read with an admin login; a user who isn't an admin; a wrong password kept out of the error | `TestConfigReadsTheTagSettings`, `TestConfigRefusals` |
-| Each file check and a split that matches its IDs | `TestFactsChecksAndGrouping` |
-| Album-level reissue year check, flagging whole-album reissue years while keeping the legacy date rule, Special Editions with later bonus tracks, and conflicting original years clear | `TestReissueYearAlbumCheck` |
-| Disc folders merging; discs that disagree splitting; two releases in a folder; a playlist folder that is no split | `TestGroupMergesDiscFolders`, `TestGroupFindsSplits` |
-| Shared values differing, Various Artists without the flag, two release groups | `TestAlbumChecks` |
-| Cover files, embedded pictures and the owner's cover priority | `TestCovers` |
-| Unreadable files left out; the most common quality | `TestGroupSkipsUnreadableAndSummarizes` |
-| Dot entries, an ellipsis folder, system folders, an `.ndignore` with only a comment, `.mp4` artwork, a broken file; only changed files read again; a row ID kept; a restart that reads nothing | `TestWalkIndexesTheLibrary` |
-| Patterned `.ndignore` rules (globs, trailing slash vs. bare folder, negation, cascading and sibling isolation, empty root or child `.ndignore`, invalid regex, dynamic changes), cover image ignores on walk, album open, `bad_cover`, repair, cover endpoint and disc folders, `shelf.txt` kept despite `*.txt`, symlinks, case-insensitive `.NDIGNORE`, oversized lines, unreadable `.ndignore` and folders | `TestPatternedNdignoreWalk`, `TestNdignoreEmptyAtRoot`, `TestNdignoreCoversAndProvenance`, `TestNdignoreSymlinksAndCase`, `TestNdignoreLongLinesMatchNavidrome`, `TestNdignoreErrorsAndUnreadable`, `TestIgnoreForDir` |
-| A walk with nothing new writes nothing | `TestWalkWithNothingNewWritesNothing` |
-| New Navidrome settings read every file again; Navidrome down keeps the settings last read | `TestNavidromeSettingsChangeTheIndex` |
-| List filters, sorts, search, paging and refusals; the filter menu's counts | `TestListFiltersSortsAndSearches` |
-| Release types from every track, lower case and split on commas; `type=` alone and with a folder, a search and a filter; no type; a type no album has; an empty or malformed type; the counts; a run by type | `TestReleaseTypeFilter` |
-| Library genres indexed with Navidrome splitting and preserved casing, album deduplication, count and name ordering, active separators, `ready` flag before walk and during upgrade, and counts cache invalidation after a genre-only retag | `TestLibraryGenres` |
-| Genre autocomplete ranking, combined-tag splitting, IME composition guard, exact, case, punctuation, conjunction, Unicode, word-order, and edit-distance typo checks, short-word false-positive guards, dropdown keyboard handling, and Inbox and Library integration | `web/src/lib/genres.test.ts`, `web/src/components/genreInput.test.ts`, `web/src/components/library.test.ts`, `web/src/components/inbox.test.ts`, `web/src/stores/events.store.test.ts` |
-| Shared keyboard module (`useKeys`, `stepList`, `Escape` order, and Help modal across desktop pages) | `web/src/lib/keys.test.ts`, `web/src/components/library.test.ts`, `web/src/components/inbox.test.ts`, `web/src/components/shell.test.ts` |
-| An opened album read again after another tool's retag, and its split seen from the folder's other album | `TestOpenedAlbumIsReadAgain`, `TestOpenedAlbumSeesItsSplit` |
-| Audio with its type and ranges; a file swapped for a symlink; an unknown track | `TestAudio` |
-| Run sweeps, walks at start, after a download and on request | `TestRunSweepsWalksAndHearsDownloads` |
-| A delete asks, removes the folder with its disc folder, cover and `shelf.txt`, leaves the folder beside it, has the downloads forget it, waits for Navidrome's scan and has it forget the tracks; History shows it, and it has no undo or redo | `TestDeleteRemovesTheFolder` |
-| Other albums in the folder and under it are named and asked for, and a folder whose name starts the same stays; without Navidrome | `TestDeleteAsksForTheAlbumsItTakes` |
-| An unknown album, a top folder, a busy folder, a folder shelf can't write and one above it, a second delete, a folder gone before the job | `TestDeleteRefuses` |
-| Navidrome that purges by itself, never marks the tracks missing, or doesn't answer | `TestDeleteNavidromeOutcomes` |
-| A delete cut off part way is left alone at start and finished by its job | `TestDeleteCutOffGoesOn` |
-| The migration that adds deletes keeps every change, file, run and undo, the foreign keys and the ID sequence, and its down migration drops only the deletes | `TestDeleteMigrationKeepsTheHistory` |
-| Navidrome's missing tracks under a folder removed, a `LIKE` match beside it kept, nothing missing yet, `PurgeMissing` set to `always`, Navidrome not set up; native admin token cached, refreshed from `X-Nd-Authorization`, concurrent and delayed 401 re-authentication deduplicated across successes and failures, and fresh-request recovery | `TestConfigAndRemoveMissing` in `navidrome` |
-| A deleted folder's downloaded items and those under it forgotten, a folder whose name starts the same kept, the music folder itself refused | `TestForgetADeletedFolder` in `downloads` |
-| A delete's History lines | `web/src/lib/history.test.ts` |
-| Delete's confirm and its kinds, another change's event, leaving the album, a refusal, a partial delete | `web/src/stores/editor.store.test.ts` |
-| Delete's dialog, its progress and the list after it | `web/src/components/library.test.ts` |
-| Album sources: a download, an import without a date, the album over its single, a moved folder, a folder name two albums or two records share, a record whose folder still holds an album, `shelf.txt` alone or adding its link, `shelf.txt` of another item or of an unknown source, a source's folder, a nested one, a folder that only starts like one, a source no longer registered, nothing | `TestTellSources` |
-| A walk tells sources; the list, an opened album, the filter counts and a run select by them; an unknown source is refused; a failed read of the records keeps the last | `TestWalkTellsSources` |
-| The records of downloads and imports, and a row with no folder left out | `downloads`: `TestFinishDone`, `TestRecordsNameTheirFolders` |
-| The source in the list, its words in a row's title, the Sources group and No known source in the filter menu, the editor's links, a moved album, an import with no link | `web/src/components/library.test.ts`, `web/src/lib/source.test.ts` |
-| A Save writes every track, stores before and after, asks for a scan and a walk, and follows the album's new ID | `TestSaveWritesTheAlbum` |
-| Bad bodies, another album's track, a conflict, an unknown field and its name, nothing to change, too many edits, a busy folder, a locked folder | `TestSaveRefuses` |
-| Split, merge, album artist renames and their confirmations; an `ALBUMARTIST` edit under `ALBUMARTISTS`; a whole-album change that asks nothing | `TestSaveAsksBeforeNavidromeMovesAStar` |
-| Album artists equal to Navidrome's split of Album Artist ask nothing, and another list asks | `TestSaveAlbumArtistsAsSplit` |
-| Two values in a WMA file are refused, naming the field and the track | `TestSaveRefusesSeveralValuesInWMA` |
-| A file another tool changes between the check and the job | `TestSaveSeesAChangeBeforeItsJob` |
-| Interrupted changes settled as done, partial and failed, at start and by a resumed job, and only once | `TestInterruptedChangeIsSettled` |
-| Shutdown cancelling a write before any rename resets it to queued and resumes alongside startup cleanup; explicit job cancel marks queued and mid-staging writes failed with reason `cancelled`, publishes on `change`, and leaves hard-stopped `writing` rows for reconciliation; pre-begin and cover-only cancellations leave disk untouched; cancel reason mapping | `TestWriteCancelResumesAndCancels`, `TestReasonOf` |
-| The probe in each top folder, a folder shelf can't write, files another UID owns | `TestProbeAndLockedFiles` |
-| Undo and redo in turn restore every key, added and removed ones too, and move the save's flag; the refusals | `TestUndoAndRedo` |
-| A key another tool changed since stays as a conflict; a redo with nothing left to redo | `TestUndoLeavesWhatChangedSince` |
-| A conflict on one release ID keeps every release ID in every file | `TestUndoKeepsReleaseIDsTogether` |
-| An undo that merges tracks back asks first | `TestUndoAsksBeforeNavidromeMovesAStar` |
-| History pages, retention, a second undo while one waits, Clear history keeping a save whose undo waits | `TestHistory` |
-| An album's history: no changes and an unknown album answer an empty list, a Save shows for its album only with its tracks, an unknown author, `album=0` and `album=x` answer 400, `album` on a plain change changes nothing | `TestAlbumHistory` |
-| A run shows in each album's history with 0 tracks, its detail lists only that album's files, and its files find it when its album IDs are stale | `TestAlbumHistoryRun` |
-| An album's history pages with `before` and `limit`, and the last page has `next` null | `TestAlbumHistoryPages` |
-| An undone Save with conflicts stays in the album's history as undone, and its undo counts only the tracks it wrote | `TestAlbumHistoryShowsUndoneSaveWithConflicts` |
-| The files of a Save with a stale album ID still put it in the album's history | `TestAlbumHistoryFollowsFilesToTheirAlbum` |
-| A delete shows in its album's history with 0 tracks | `TestAlbumHistoryShowsADelete` |
-| Uploads taken and refused; covers by ID; the embedded copy scaled to 1000 in its format, and kept when small | `TestCoverUploads` |
-| A cover replaces the front cover only where there is one, writes `cover.jpg` and removes `cover.png`; undo and redo; every track; Delete | `TestSaveCover` |
-| A replaced cover keeps its description, such as "Cover"; the undo leaves the tags and pictures hashing as before; an undo of a Delete brings the description back | `TestSaveCoverKeepsDescription` |
-| A cover edit without every track, with both or neither, with an unknown upload, with nothing to delete; a cover file changed before the job | `TestSaveCoverRefuses` |
-| An album with no embedded art: only the cover file changes, the audio files keep their revisions, undo and redo | `TestSaveCoverOfTheFolderOnly` |
-| Edits staged before Save cover alone: a conflict with the old revisions, a Save with the change's revisions, the cover undone on its own, another tool's change still a conflict; `cover` and `tags` in the history | `TestStagedEditsAfterSaveCoverAlone` |
-| Disc folders: the cover shown, a replace leaving each disc's art, a busy disc folder, Delete and its undo, `folder.jpg` staying | `TestDiscFolderCovers` |
-| A damaged disc cover found, repaired, removed by the replace alone, and put back by an undo | `TestDamagedDiscCover` |
-| A shared folder asks for a new cover and a Delete, with and without a cover file there; the undo and an embedded-only edit ask nothing | `TestSaveCoverAsksInASharedFolder` |
-| A damaged cover file found by ffmpeg; repair from a good embedded cover, by re-encoding, and nothing to repair | `TestBadCoverAndRepair` |
-| An interrupted change's cover files settled by their hash | `TestInterruptedCoverIsSettled` |
-| The store keeps covers the history needs and young uploads | `TestCoverStoreSweep` |
-| A route's own body limit, and the 1 MiB limit everywhere else | `TestRouteBodyLimit` |
-| Navidrome's view after a retag, a rename, an undo, a split, the date fix and a cover; a disc album's cover, disc art and Delete; a cover reaching the album that shares its folder; a deleted album; staged upload invisibility, folder and `.zip` album uploads with disc subfolders and cover promotion into `SHELF_UPLOAD_DIR`, `Upload` source and History, and deleting uploaded albums | `TestNavidromeContract`, with `make contract` |
-| A download's folders are busy while its source writes, and folders inside them; folders outside the music folder are ignored | `TestBusyWhileTheSourceWrites`, `TestWorkingFolderOutsideTheMusicFolder` |
-| Qobuz's work folder and both names it ends with; Apple Music's whole folder | `TestDownloadResult` in `qobuz`, `TestDownloadAlbum` in `applemusic` |
-| A cached MP3 transcode with byte ranges, ETag revalidation, cache invalidation, unreadable audio, missing ffmpeg, symlinks, shared concurrent encodes and cancel, active temp protection, LRU eviction and sweeps | `TestAudioTranscode`, `TestTranscodeCacheHitAndInvalidation`, `TestTranscodeCacheSingleflightAndCancel`, `TestTranscodeCacheEvictionAndSweep` |
-| The fields Navidrome reads, their usual keys, and which are lists | `TestKeysNavidromeReads`, `TestFieldMulti` in `tagio` |
-| A request the client left is logged as info, and a canceled context with the client still there as an error | `TestAClientThatLeftIsNoError` in `httpx` |
-| Mixed values, a staged edit and what it was, a track that holds the value, retyping the old value, Revert, multi-value adds, a one-value suggestion replacing Artists, Album artists and Release type, the filter menu's type names, fills, the Save body, a cover's tracks | `web/src/lib/tags.test.ts` |
-| Each Fix: the date pair, a key that feeds the release date, `DATE` alone, a file with no date, differing values, disagreeing tags and the tracks it leaves alone, the flag, and the issues with no Fix | `web/src/lib/tags.test.ts` |
-| All fields: each key once, a row and a main field on one tag, a second key's own row, where a new key goes, a new key without the known fields, a list field's row, a row staged with two values, a staged field's usual key, a staged main field no file holds, an empty Add field row | `web/src/lib/tags.test.ts` |
-| `ARTISTS` added by hand leaves the Artist row as it was, before and after Save | `web/src/stores/editor.store.test.ts` |
-| A Save's confirm and Cancel, each refusal keeping the stage, a reload taking new revisions, a finished and a failed write, Save cover alone, following a new album ID, staged edits across albums, a reconnect | `web/src/stores/editor.store.test.ts` |
-| The list, its lamp, no match, a search in the address, the first index, a locked tag, a selected track, Revert, a suggestion, a note, a silent service, Fix, each refusal's state, an undo's confirm, custom fields, Add field with a field's usual key, Add field with no value, Add field without the known keys, a deleted tag, keys, keys behind a dialog, a pasted release, a failed anchor, the long editor, the transcode retry, Open in Library | `web/src/components/library.test.ts` |
-| Album History: the cap and back to the Editor, the titles, authors, tracks, Tags and pills, the date note, Undo run and a run's own files and Tags, the download row, no download, a failed downloads call, no Saves, Load more, the global History after it | `web/src/components/library.test.ts` |
-| Artists and Album artists on the desktop and the phone with their suggestions, a one-value suggestion replacing the list, Mixed artists, a refusal on its row | `web/src/components/library.test.ts` |
-| Release type after Compilation with MusicBrainz's types offered, its suggestion staging both values, a typed unknown value, a typed comma kept, the phone's page; the Release type group in the filter menu and leaving it for another entry | `web/src/components/library.test.ts` |
-| A run's Select all sends the release type with the other filters | `web/src/stores/bulk.store.test.ts` |
-| Album History on the phone: the cap before Delete and the back button, rows without keys, stacked lines, Undo, Redo and Undo run in the slot, no slot with nothing open or a delete open, a Save still writing, the download last, no Saves, the `?` note | `web/src/components/library.test.ts` |
-| The Inbox on the phone: an accepted change links to its album's History, or is named without a link when the album left the index | `web/src/components/inbox.test.ts` |
-| A change's pill words, a queued change as Saving, the album row titles, the Tags column and its phone words, the keys, a run's note, the phone's slot and its display | `web/src/lib/history.test.ts` |
-| The files' release: release fields with one value and the anchor, catalogs that agree, track ID fills, held values left out, covers, the `.lrc` note, stored answers | `TestSuggestionsFromTheFilesRelease` |
-| Anchors by barcode, ISRC and search, with a compilation and a live album; a staged link; a files ID that fails the threshold or names no release; a bad anchor | `TestAnchorWays` |
-| A classical album searched without its artist, read with works, with composers | `TestClassicalSuggestsComposers` |
-| File and folder names, other tracks, `shelf.txt` and the catalog it names | `TestLocalSuggestions`, `TestParseNames` |
-| Navidrome's split suggests Artists for two or more artists, and nothing for one artist, a set `ARTISTS` or a split exception | `TestSplitSuggestions` |
-| Services that fail, a source's own reason, nothing stored | `TestSuggestionsWhenServicesFail` |
-| A deferred job with a follow-up waiting, and the stream carrying a run | `jobs`: `TestDeferTakesInACoalescedFollowUp`; `downloads`: `TestEventsStreamCarriesARun` |
-| Lyrics per track, held lyrics, LRCLIB down | `TestLyrics` |
-| Cover previews and uploads through shelf, an unknown or broken image, retention | `TestRemoteCovers` |
-| Two anchors in a Save; an anchor beside another release's album ID, also on a track left out | `TestSaveRefusesTwoReleases` |
-| Agreement, one count per source, release fields held to one value, three per field | `TestMerge` |
-| Rivals of a held value marked, on the album and on one track; nothing marked when no source offers the held value or on a list field | `TestMergeMarksRivals` |
-| The fold: a taken suggestion folds the others, a typed value or a server mark, proposal tapes and list fields | `web/src/lib/tags.test.ts` |
-| Rivals folded on the desktop and the phone, the chip opening them, Revert and typing unfolding them, the fold kept after a Save | `web/src/components/library.test.ts` |
-| A run's fixes, one undo step, redo, one scan per run, an album of a run refused alone | `TestRunFixesAlbumsAsOneUndoStep` |
-| Fixes in order on each other's results; a tie; each date case; M4A's date | `TestRunFixesBuildOnEachOther`, `TestCommonValues`, `TestReleaseDateEdits` |
-| Preview counts, samples, each selection form, bad fixes and filters | `TestRunPreview` |
-| No fix, nothing to fix, a second run at once, the working run | `TestStartRunRefuses` |
-| A busy folder, a split a Save would ask about, nothing to change, an album gone from the index | `TestRunSkipsWhatItCantDecide`, `TestRunWithNothingToChangeEndsWell`, `TestRunSkipsAnAlbumThatLeftTheIndex` |
-| A Save between two slices | `TestSaveGoesBetweenSlices` |
-| A restart mid-run, a restart mid-write, a cancelled run restarted mid-write, a write cut off, a start leaving the head alone | `TestRunSurvivesARestart`, `TestRunShutdownMidWriteResumes`, `TestRunCancelMidWriteAndAfterRestart`, `TestRunSettlesAWriteAStopCutOff`, `TestStartLeavesARunningRunAlone` |
-| Cancel of a write, of a waiting analysis, of an undo, and a job that fails | `TestCancelRun`, `TestCancelStopsTheAnalysis`, `TestCancelledUndoFinishesOnTheNextPress`, `TestFailedAnalysisClosesTheRun` |
-| An undo that meets a tag changed since | `TestRunUndoLeavesWhatChangedSince` |
-| Retention and Clear history keep a run whole | `TestHistoryRetentionKeepsARunWhole` |
-| Clear history keeps a proposal's change for 10 minutes after it ends, and after its undo ends | `TestPortHistoryAfterTrim`, `TestPortTrimKeepsProposalChangeAfterRecentUndo` |
-| A proposal for a field no file holds, such as Album artists, gets an All fields row for its tape; a staged field gets one too; a held field never gets two | `web/src/lib/tags.test.ts` |
-| ReplayGain in FLAC and M4A, audio not decoded twice, a file ffmpeg can't read | `TestRunWritesReplayGain`, `TestRunMeasureFailureSkipsTheAlbum` |
-| Gates, pooled blocks against one decode, no signal, a stopped decode, tag formats | `loudness`: `TestIntegratedGates`, `TestPoolMatchesOneDecode`, `TestParseKeepsThePeakAndSkipsNoSignal`, `TestAnalyzeStopsWithItsContext`, `TestFormats` |
-| AcoustID as the last resort, a miss, a failure, no key, MusicBrainz down, candidate lookup busy | `TestAudioFindsTheAnchorWhenTextFindsNothing`, `TestAudioThatFindsNothingIsKeptAsAMiss`, `TestFailedFingerprintStoresNothing`, `TestNoKeyNoFingerprint`, `TestAudioDoesNothingWhenMusicBrainzFails`, `TestAudioWaitsForTextLookups`, `TestAudioReportsMusicBrainzErrorWhenCandidateLookupFails` |
-| The key out of the address, the service's errors, fpcalc failing | `acoustid`: `TestLookupKeepsTheKeyOutOfTheAddress`, `TestLookupReportsTheServiceError`, `TestFingerprint` |
-| The client's cache, retries, `Retry-After` and jitter, Cover Art Archive retries, contended limiter retries, and decoding; links; the limiter's spacing and the editor going first | `TestReleaseAndCache`, `TestRetryAfterAndJitter`, `TestCoverRetrySeparateFromMusicBrainz`, `TestRetryWithContendedLimiter`, `TestShapes`, `TestParseRelease`, `TestLimiterSpacesCalls`, `TestLimiterLetsTheEditorGoFirst` in `musicbrainz`, `TestGet` in `lrclib` |
-| The Status probe: no cache, transient 503 recovery, deadline while retrying a 503, busy, errors, down, 30-second healthy and 10-second failed caching | `TestPing` in `musicbrainz`, `TestMusicBrainzStatus` |
-| Clear and retention keep a matching Save until the agents module reads it, and skip the catch-up with agents disabled | `TestHistoryRemovalCatchesUpMatchingSave` |
-| Clear stops at the reader's cursor and below unfinished changes, keeps a Save that finishes during the catch-up, and deletes nothing when the reader fails or times out | `TestHistoryReaderTrimBoundary` |
-| Album folder and ZIP uploads, chunking, offset mismatch, cover auto-promotion, subfolder covers, 1-level subfolders, skipped system files, CUE warning, corrupt audio/cover/ZIP refusal, ZIP central-directory bounds, overflow checks, `.ndignore`, pending-delete and busy folder refusal, active-chunk expiry and idle takeover, source attribution, Upload history, staging sweep, custom `SHELF_UPLOAD_DIR`, concurrency, Unicode folders, session caps, exclusive rename, and stale-index guard | `TestUploadAlbumFolderEndToEnd`, `TestUploadZipArchivesAndSubfolders`, `TestUploadValidationAndNdignore`, `TestUploadCovers`, `TestUploadCollisionsConcurrencyAndRetry`, `TestUploadLimitsDiskSpaceAndTimeouts`, `TestUploadPendingDeleteGuard`, `TestUploadSourceAttributionAndIndexDir`, `TestUploadStartupSweepAndSymlinkBoundaries`, `web/src/lib/upload.test.ts`, `web/src/stores/upload.store.test.ts`, `web/src/components/upload.test.ts` |
+Run `make check` for Go tests and `make web-check` for browser component tests. Use the [manual checklist](manual-checklist.md) for a live deployment.
 
-The fixtures in `tagio/testdata` are half a second of a sine per format, written by `testdata/make.sh`. Tests that need ffmpeg skip where it isn't installed. `musicbrainz/testdata` holds answers in MusicBrainz's and the Cover Art Archive's shapes, written by hand with made-up IDs.
+| Area | Tests |
+| --- | --- |
+| File formats, tag aliases, grouping and Navidrome rules | [Tag reads](../internal/modules/library/tagio/tagio_test.go) |
+| Conflicts, permissions, cancellation, verification and failed renames | [Tag writes](../internal/modules/library/tagio/write_test.go) |
+| Index walks, search, filters, playback and transcoding | [Library](../internal/modules/library/library_test.go) |
+| Save, confirmations, artwork and thumbnails | [Save and covers](../internal/modules/library/save_covers_test.go), [thumbnails](../internal/modules/library/thumbs_test.go) |
+| Album history, undo, redo, retention and deletion | [History](../internal/modules/library/history_test.go) |
+| Suggestions, anchors, lyrics and ignore rules | [Suggestions](../internal/modules/library/suggest_ignore_test.go), [MusicBrainz](../internal/modules/library/musicbrainz/musicbrainz_test.go), [AcoustID](../internal/modules/library/acoustid/acoustid_test.go), [LRCLIB](../internal/modules/library/lrclib/lrclib_test.go) |
+| Bulk fixes, cancellation and ReplayGain | [Runs](../internal/modules/library/runs_test.go), [loudness](../internal/modules/library/loudness/loudness_test.go), [bulk controls](../web/src/stores/bulk.store.test.ts) |
+| Album folders, archives, collisions and staging cleanup | [Upload handling](../internal/modules/library/upload_test.go), [upload controls](../web/src/components/upload.test.ts) |
+| Staged edits, field values, shortcuts and navigation | [Editor](../web/src/stores/editor.store.test.ts), [tag values](../web/src/lib/tags.test.ts), [Library page](../web/src/components/library.test.ts) |
+| Agent proposals, confirmations and cover retention | [Library port](../internal/modules/library/port_test.go), [Inbox](../web/src/components/inbox.test.ts) |
+| Smart playlist rules, file writes, API and editor | [Rules](../internal/modules/library/nsp/nsp_test.go), [files](../internal/modules/library/playlist_store_test.go), [HTTP](../internal/modules/library/playlist_http_test.go), [editor](../web/src/components/playlists.test.ts) |
+
+[The fixture script](../internal/modules/library/tagio/testdata/make.sh) generates a half-second sine wave in each audio format. Tests that need ffmpeg skip when it is missing. [MusicBrainz fixtures](../internal/modules/library/musicbrainz/testdata/README.md) use sample responses with invented IDs.
 
 ## History authors
 
-Library saves, undo, redo, album uploads, album deletion, and bulk runs record the requesting author. Run children inherit their head's author. History shows that name beside the existing album or run text. Undo records its own author and preserves the original save's author. Account deletion does not erase names. Older records show Unknown; new unauthenticated web records show Anonymous. [auth.md](auth.md) describes account access. History retention and clearing keep their existing behavior.
-
+Library saves, undo, redo, album uploads, album deletion, and bulk runs record the requesting author. Run children inherit their head's author. History shows that name beside the existing album or run text. Undo records its own author and preserves the original save's author. Account deletion does not erase names. Older records show Unknown. Web requests without an account show Anonymous. See [accounts and authors](auth.md).
 
 ## Agent proposals
 
-With agent support enabled, external agents can prepare tag and artwork proposals through `internal/libraryport`. The port uses the same Save preparation, format rules, confirmation checks, verified writer, history and undo as the editor. It enqueues no write until a user accepts selected operations in the Inbox. Existing browser staging remains unchanged.
+With agent support enabled, external agents can prepare tag and artwork proposals through `internal/libraryport`. The port uses the same Save preparation, format rules, confirmation checks, verified writer, history and undo as the editor. It enqueues no write until a user accepts selected operations in the Inbox.
 
-A Save's optional `origin` links it to its proposal and acceptance; History shows the proposal link. Review preparation preserves image bytes and pins artwork needed by pending proposals and retained previews. The ordinary cover sweep honors those pins. [agents.md](agents.md) describes partial acceptance, feedback, and shared memory.
+A Save's optional `origin` links it to its proposal and acceptance. History shows the proposal link. Review preparation preserves image bytes and pins artwork needed by pending proposals and retained previews. The ordinary cover sweep honors those pins. [agents.md](agents.md) describes partial acceptance, feedback, and shared memory.

@@ -35,9 +35,9 @@ func keepGroup(f *os.File, gid int) error {
 	return f.Chown(-1, gid)
 }
 
-// canKeepGroup reports whether this process may give a file group gid:
+// CanKeepGroup reports whether this process may give a file group gid:
 // root may give any, and others only their own groups.
-func canKeepGroup(gid int) bool {
+func CanKeepGroup(gid int) bool {
 	if os.Geteuid() == 0 || gid == os.Getegid() {
 		return true
 	}
@@ -49,5 +49,5 @@ func canKeepGroup(gid int) bool {
 // another user owns it, or its group isn't one of shelf's.
 func Locked(fi os.FileInfo, uid int) bool {
 	u, gid, _, ok := owner(fi)
-	return ok && (u != uid || !canKeepGroup(gid))
+	return ok && (u != uid || !CanKeepGroup(gid))
 }

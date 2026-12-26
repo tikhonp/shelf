@@ -14,6 +14,7 @@ export function libraryQuery(routeQuery: LocationQuery, fallback = '', extra: Re
 }
 
 export const useLibrary = defineStore('library', () => {
+  const listScroll = ref(0), listCursor = ref(-1)
   const albums = shallowRef<LibraryAlbum[]>([]), total = ref(0), loading = ref(false), error = ref('')
   const query = ref(''), appliedQuery = ref(''), filter = ref('all'), folder = ref(''), source = ref(''), type = ref(''), sort = ref<LibrarySort>('album')
   const filters = ref<LibraryFilters | null>(null), index = ref<LibraryIndex | null>(null), knownKeys = shallowRef<KnownField[] | null>([])
@@ -118,5 +119,5 @@ export const useLibrary = defineStore('library', () => {
     return ended
   }
 
-  return { albums, total, loading, error, query, appliedQuery, filter, folder, source, type, sort, filters, genres, genreSeparators, genresReady, index, knownKeys, hasMore, filtering, load, more, search, clearSearch, cancelSearch, setSort, setFilter, clear, loadFilters, loadGenres, ensureGenres, refreshGenres, loadIndex, loadKeys, ensureLoaded, applyIndex }
+  return { listScroll, listCursor, albums, total, loading, error, query, appliedQuery, filter, folder, source, type, sort, filters, genres, genreSeparators, genresReady, index, knownKeys, hasMore, filtering, load, more, search, clearSearch, cancelSearch, setSort, setFilter, clear, loadFilters, loadGenres, ensureGenres, refreshGenres, loadIndex, loadKeys, ensureLoaded, applyIndex }
 })

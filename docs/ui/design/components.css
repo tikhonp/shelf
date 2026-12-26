@@ -1,11 +1,4 @@
-/* Music Shelf parts, split from the canvas stylesheet project/retro.css on 2026-11-04. The rules use the variables
-   in tokens.css and apply under the class rs on the root element. The class ph marks the phone layout, and console
-   gives the desktop its wooden sides and wider gutter.
-   Windows are console modules, buttons are ivory push buttons, quality labels are masking tape, the queue is a shelf
-   of tape boxes, and the detail view of a download shows a disc being cut. UI text never names any of this.
-   Body text is IBM Plex Sans at 14px and secondary text 13px, labels are IBM Plex Sans Condensed, displays are
-   Pixelify Sans. Text passes WCAG AA in both themes, phone targets are 44px or more, and the light falls from the
-   top left. */
+/* The sample screens use tokens.css under .rs. The .ph class selects the phone layout. The .console class adds desktop rails and a wider gutter. */
 
 body:has(.rs) { background: #14171C; }
 body:has(.rs.day) { background: #CBC6BC; }

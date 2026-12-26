@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { sourceLamp, useNow, usePhone } from '../lib/async'
 import { ago, clock } from '../lib/format'
-import { useChord, useKeys } from '../lib/keys'
+import { keyPageForRoute, useChord, useKeys } from '../lib/keys'
 import { useBulk } from '../stores/bulk'
 import { useDownloads } from '../stores/downloads'
 import { useEvents } from '../stores/events'
@@ -117,7 +117,7 @@ onBeforeUnmount(() => {
         <template v-if="section === '/downloads' && lastScan"><span class="vfd small mb-scan">{{ lastScan }}</span><button type="button" class="key sm" :disabled="status.scan?.scanning" :title="lastScan" @click="status.startScan()"><Icon name="scan" size="s" />Scan now</button></template>
         <template v-if="section === '/status'"><span class="checked sm">{{ checked }}</span><button type="button" class="key sm" :title="checked || 'Check again'" @click="status.check({ musicbrainz: true })">Check again</button></template>
         <span v-if="lamps.length" class="leds" role="img" :aria-label="lampWords"><span v-for="l in lamps" :key="l.id" class="led" :class="l.cls" :title="l.title"></span></span>
-        <button type="button" class="key sm icon" aria-label="Help" title="Help" @click="help.sheet = section === '/library' ? 'guide' : 'keys'">?</button>
+        <button type="button" class="key sm icon" aria-label="Help" title="Help" @click="help.sheet = keyPageForRoute(route.name) === 'library' ? 'guide' : 'keys'">?</button>
         <button type="button" class="key sm icon" :aria-label="theme.day ? 'Switch to Night' : 'Switch to Day'" :title="theme.day ? 'Switch to Night' : 'Switch to Day'" @click="theme.day = !theme.day"><Icon :name="theme.day ? 'moon' : 'sun'" /></button>
         <span class="vfd num mb-clock">{{ clock(now) }}</span>
       </div>

@@ -180,14 +180,21 @@ func (nd *navidrome) scan() {
 			LastScan string `json:"lastScan"`
 		} `json:"scanStatus"`
 	}
-	nd.call("getScanStatus", nil, &st)
-	before := st.ScanStatus.LastScan
-	nd.call("startScan", nil, nil)
+	var before string
+	var retryAt time.Time
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		nd.call("getScanStatus", nil, &st)
-		if !st.ScanStatus.Scanning && st.ScanStatus.LastScan != before {
-			return
+		if !st.ScanStatus.Scanning {
+			if !retryAt.IsZero() && st.ScanStatus.LastScan != before {
+				return
+			}
+			// Navidrome can report idle before the previous scan releases its lock.
+			if time.Now().After(retryAt) {
+				before = st.ScanStatus.LastScan
+				nd.call("startScan", nil, nil)
+				retryAt = time.Now().Add(time.Second)
+			}
 		}
 		if time.Now().After(deadline) {
 			nd.t.Fatal("the scan didn't end")

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -649,6 +650,17 @@ func ignoreForDir(root, relDir string) (*ignoreChecker, bool) {
 	return &c, false
 }
 
+func scanIgnoreLines(r io.Reader) ([]string, error) {
+	var patterns []string
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		if line := strings.TrimSpace(sc.Text()); line != "" && !strings.HasPrefix(line, "#") {
+			patterns = append(patterns, line)
+		}
+	}
+	return patterns, sc.Err()
+}
+
 func loadIgnorePatterns(dir string, log interface{ Warn(string, ...any) }) (patterns []string, skipAll bool) {
 	p := filepath.Join(dir, ".ndignore")
 	st, err := os.Lstat(p)
@@ -676,13 +688,8 @@ func loadIgnorePatterns(dir string, log interface{ Warn(string, ...any) }) (patt
 		return nil, false
 	}
 
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); line != "" && !strings.HasPrefix(line, "#") {
-			patterns = append(patterns, line)
-		}
-	}
-	if err := sc.Err(); err != nil {
+	patterns, err = scanIgnoreLines(f)
+	if err != nil {
 		if log != nil {
 			log.Warn("library: skip an unreadable .ndignore", "path", p, "error", err)
 		}

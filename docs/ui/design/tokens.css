@@ -1,6 +1,4 @@
-/* Music Shelf design tokens, split from the canvas stylesheet project/retro.css on 2026-11-04. Every rule applies
-   under the class rs on the root element. Night is the default theme, and adding the class day switches to Day.
-   components.css writes the type scale, spacing, radii and shadows as plain values; README.md lists them. */
+/* The sample screens use Night by default. Add .day to the .rs root for Day. */
 
 .rs {
   --label: "IBM Plex Sans Condensed", "IBM Plex Sans", ui-sans-serif, sans-serif;

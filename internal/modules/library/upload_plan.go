@@ -1,7 +1,6 @@
 package library
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"errors"
@@ -189,13 +188,8 @@ func loadIgnorePatternsFromRoot(r *os.Root) (patterns []string, skipAll bool) {
 	if err != nil || !fst.Mode().IsRegular() {
 		return nil, false
 	}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); line != "" && !strings.HasPrefix(line, "#") {
-			patterns = append(patterns, line)
-		}
-	}
-	if sc.Err() != nil {
+	patterns, err = scanIgnoreLines(f)
+	if err != nil {
 		return patterns, false
 	}
 	return patterns, len(patterns) == 0

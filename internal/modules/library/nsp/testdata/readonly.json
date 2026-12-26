@@ -1,0 +1,14 @@
+[
+  {"status":"unsupported","raw":"{\"all\":[{\"contains\":{\"artist\":\" \"}}]}"},
+  {"status":"unsupported","raw":"{\"all\":[{\"is\":{\"year\":2000}}],\"sort\":\"\"}"},
+  {"status":"unsupported","raw":"{\"all\":[{\"is\":{\"year\":2000}}],\"order\":\"\"}"},
+  {"status":"invalid","raw":"{\"name\":\"https://a\",\"all\":[}"},
+  {"status":"unsupported","raw":"// saved by hand\n{\"all\":[]}"},
+  {"status":"unsupported","raw":"{\"public\":true,\"public\":false}"},
+  {"status":"unsupported","raw":"{\"all\":[{\"is\":{\"genre\":\"\"}}]}"},
+  {"status":"invalid","raw":"{\"all\":[{\"is\":{\"rating\":-0}}]}"},
+  {"status":"invalid","raw":"{\"all\":[{}]}"},
+  {"status":"invalid","raw":"{\"public\":\"yes\",\"all\":[]}"},
+  {"status":"unsupported","raw":"{\"all\":[{\"is\":{\"year\":2000}}],\"limit\":0}"},
+  {"status":"unsupported","raw":"{\"all\":[{\"is\":{\"rating\":1,\"year\":2000}}]}"}
+]

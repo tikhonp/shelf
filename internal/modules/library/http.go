@@ -21,6 +21,7 @@ import (
 )
 
 func (m *Module) routes(api *echo.Group) {
+	m.playlistRoutes(api)
 	api.GET("/library/index", m.getIndex)
 	api.POST("/library/index", m.postIndex)
 	api.GET("/library/musicbrainz", m.getMusicBrainz)

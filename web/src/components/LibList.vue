@@ -12,6 +12,7 @@ import { isGuide, issueName, releaseTypeName } from '../lib/tags'
 import { useBulk } from '../stores/bulk'
 import { useDownloads } from '../stores/downloads'
 import { useLibrary, type LibrarySort } from '../stores/library'
+import LibraryTabs from './LibraryTabs.vue'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
 import Rotary from './Rotary.vue'
@@ -24,7 +25,7 @@ const props = defineProps<{ current?: number }>()
 const emit = defineEmits<{ upload: [] }>()
 const phone = usePhone(), library = useLibrary(), bulk = useBulk(), downloads = useDownloads(), route = useRoute(), router = useRouter()
 const showSource = computed(() => !!downloads.enabled || (library.filters?.sources.length ?? 0) > 0 || library.albums.some((a) => !!a.source.id))
-const menu = ref(false), pop = ref<HTMLElement>(), root = ref<HTMLElement>(), searchEl = ref<InstanceType<typeof SearchField>>(), row = ref(-1), lastOpen = ref(0)
+const menu = ref(false), pop = ref<HTMLElement>(), root = ref<HTMLElement>(), searchEl = ref<InstanceType<typeof SearchField>>(), row = ref(library.listCursor), lastOpen = ref(0)
 const sorts: { id: LibrarySort; label: string }[] = [{ id: 'album', label: 'Album' }, { id: 'artist', label: 'Artist' }, { id: 'year', label: 'Year' }, { id: 'added', label: 'Added' }]
 
 const filterName = computed(() =>
@@ -105,17 +106,23 @@ watch(asked, (q) => {
   library.query = q
   void library.load()
 })
+const albumList = () => root.value?.querySelector<HTMLElement>('.lib-list, .list-phone')
 onMounted(() => {
   const q = asked()
   if (q !== undefined && queryDiffers(q)) {
     library.query = q
     void Promise.allSettled([library.load(), library.loadFilters(), library.loadIndex()])
-    return
+  } else {
+    if (q === undefined && library.appliedQuery) syncRouteQuery(library.appliedQuery)
+    void library.ensureLoaded()
   }
-  if (q === undefined && library.appliedQuery) syncRouteQuery(library.appliedQuery)
-  void library.ensureLoaded()
+  void nextTick(() => { const el = albumList(); if (el) el.scrollTop = library.listScroll })
 })
-onBeforeUnmount(() => library.cancelSearch())
+onBeforeUnmount(() => {
+  library.listScroll = albumList()?.scrollTop ?? 0
+  library.listCursor = row.value
+  library.cancelSearch()
+})
 </script>
 
 <template>
@@ -126,6 +133,7 @@ onBeforeUnmount(() => library.cancelSearch())
       <button v-if="phone" type="button" class="wbtn txt srcbtn" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell name">{{ filterName }}</span><Icon name="chevron" class="chev" /></button>
       <slot name="caps" />
     </div>
+    <LibraryTabs />
     <div class="top pad">
       <SearchField ref="searchEl" :model-value="library.query" label="Search the library" :placeholder="phone ? 'Album or artist' : 'Search'" @update:model-value="library.search($event)" @submit="submitSearch" @clear="clearSearch">
         <template #after>

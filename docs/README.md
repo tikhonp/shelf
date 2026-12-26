@@ -1,21 +1,24 @@
-# Docs
+# Music Shelf documentation
 
-Current documentation for Music Shelf.
+Start with the [quick start](../README.md#quick-start) or follow the [deployment guide](deployment.md) for permissions, reverse proxy settings and backups.
 
-| Doc | Contents |
+## Use Shelf
+
+| Task | Guide |
 | --- | --- |
-| [vision.md](vision.md) | What Music Shelf is for and what it does. |
-| [deployment.md](deployment.md) | Docker Compose, images, reverse proxy, permissions, backups, and optional features. |
-| [architecture.md](architecture.md) | Containers, modules, source interfaces, downloads, events, HTTP API, and configuration. |
-| [data-model.md](data-model.md) | SQLite tables and rules. |
-| [tags.md](tags.md) | Tag reading, writing, history, covers, bulk runs, suggestions, checks, and Navidrome rules. |
-| [auth.md](auth.md) | Optional accounts, passkeys, sessions, CLI commands, and record authors. |
-| [agents.md](agents.md) | Optional external agents, review inbox, and shared memory. |
-| [sources/qobuz.md](sources/qobuz.md) | Qobuz module and legacy `qobuz-dl` history import. |
-| [sources/apple-music.md](sources/apple-music.md) | Apple Music module, `amdl`, and `shelf-wrapper`. |
-| [telegram.md](telegram.md) | Telegram bot flow and texts. |
-| [provenance.md](provenance.md) | `shelf.txt` format. |
-| [decisions.md](decisions.md) | Active decisions and why they were made. |
-| [issues.md](issues.md) | Known unfixed bugs, limitations, and dependency constraints. |
-| [manual-checklist.md](manual-checklist.md) | End-to-end checks on a live deployment. |
-| [ui/design/README.md](ui/design/README.md) | UI screens, stylesheets, and layout rules. |
+| Upload albums, edit tags and covers, check albums or undo changes | [Library](tags.md) |
+| Create, import and edit Navidrome playlists | [Smart playlists](smart-playlists.md) |
+| Set up accounts and passkeys | [Accounts](auth.md) |
+| Connect an agent and review its proposals | [Agents and Inbox](agents.md) |
+| Configure downloads or import download history | [Qobuz](sources/qobuz.md) and [Apple Music](sources/apple-music.md) |
+| Search and download through the bot | [Telegram](telegram.md) |
+| Find out where a download came from | [Provenance files](provenance.md) |
+| Check format limits and dependency constraints | [Known issues](issues.md) |
+
+## Develop and test Shelf
+
+- [Architecture](architecture.md) covers modules, events, the [HTTP API](architecture.md#http-api) and [configuration](architecture.md#configuration).
+- [Data model](data-model.md) describes the SQLite tables and their migrations.
+- [Decisions](decisions.md) explains the design choices behind the code.
+- [UI design](ui/design/README.md) lists the screens and layout rules.
+- [Manual checklist](manual-checklist.md) covers checks that need a live deployment.

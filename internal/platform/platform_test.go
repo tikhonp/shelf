@@ -297,7 +297,7 @@ func TestSimpleAuthenticationProtectsPlatformAndModuleRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := a.HTTP()
-	for _, path := range []string{"/api/version", "/api/fake", "/api/library/tracks/1/audio", "/api/downloads/1/log", "/api/events"} {
+	for _, path := range []string{"/api/version", "/api/fake", "/api/library/tracks/1/audio", "/api/library/playlists", "/api/downloads/1/log", "/api/events"} {
 		rec := httptest.NewRecorder()
 		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != 401 || rec.Header().Get("WWW-Authenticate") != "" {
@@ -375,7 +375,7 @@ func TestAgentBearerIsRefusedOnOrdinaryRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := a.HTTP()
-			for _, path := range []string{"/api/fake", "/api/version", "/api/auth", "/api/library/albums/1/save", "/api/inbox", "/api/downloads"} {
+			for _, path := range []string{"/api/fake", "/api/version", "/api/auth", "/api/library/albums/1/save", "/api/library/playlists/preview", "/api/inbox", "/api/downloads"} {
 				req := httptest.NewRequest(http.MethodGet, path, nil)
 				req.Header.Set("Authorization", "Bearer shelf_agent_token")
 				rec := httptest.NewRecorder()

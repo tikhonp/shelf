@@ -1,16 +1,13 @@
 # Design
 
-The screens and styles for the Studio redesign and Library pages. The app's CSS is the source of record. A small visual change goes straight into the app, and a bigger one goes through the design screens first.
+Use the [app styles](../../../web/src/styles) for changes to the interface. The [screens](screens) show sample data at fixed sizes. Open a screen in a browser and add `?theme=day` for the Day theme.
 
-## Files
+## Screen files
 
-- `tokens.css` holds the color and font variables for both themes, and the side gutter.
-- `components.css` holds the parts outside the Library tab and reads the variables in `tokens.css`.
-- `library.css` holds the parts of the Library tab and sits on top of the other two. It is the canvas's `project/library.css`, unchanged.
-- `slide.css`, `gear.css` and `tips.css` hold the parts of the second-pass screens: the Passkey slide and the red and amber displays, the floppy, lamp, jack and key switch keys, and the Inbox notes.
-- `screens/MS-*.html` has one static page per screen. Open one in a browser to see it, and add `?theme=day` to the address for the Day theme.
-
-The two CSS files are the canvas stylesheet `project/retro.css`, cut in two. Each screen is a canvas board rendered once with its sample data. The board's script fills the template, and links between boards point at the exported files.
+- [tokens.css](tokens.css) defines the colors, fonts and side gutter.
+- [components.css](components.css) styles shared controls. [library.css](library.css) adds Library layouts.
+- [slide.css](slide.css), [gear.css](gear.css) and [tips.css](tips.css) style passkeys, switches and Inbox notes.
+- The [playlist editor](../../../web/src/pages/PlaylistsPage.vue) and its [styles](../../../web/src/styles/playlists.css) show the current desktop and phone layouts.
 
 ### Phone screens, 390 by 844
 
@@ -49,6 +46,7 @@ The two CSS files are the canvas stylesheet `project/retro.css`, cut in two. Eac
 
 | Screen | Shows | Route |
 | --- | --- | --- |
+| [Playlist editor](#smart-playlists) on a phone | Playlist files, a focused group and a rule expanded for editing | `/library/playlists/:id` |
 | `MS-phone-library` | The album list | `/library` |
 | `MS-phone-library-filter` | The list with the filter menu open | `/library` |
 | `MS-phone-library-album` | An album at All tracks, with its fields and tracks | `/library/:id` |
@@ -64,6 +62,7 @@ The two CSS files are the canvas stylesheet `project/retro.css`, cut in two. Eac
 
 | Screen | Shows | Route |
 | --- | --- | --- |
+| [Playlist editor](#smart-playlists) | File list beside the editor with rules and .nsp preview | `/library/playlists`, `/library/playlists/new`, `/library/playlists/:id` |
 | `MS-desk-library` | The list, the Editor and the track list at All tracks | `/library/:id` |
 | `MS-desk-library-list` | The wide list with no album open. The app adds a Source column after Quality, and `/` opens this tab. | `/library` |
 | `MS-desk-library-all` | All fields | `/library/:id` |
@@ -106,7 +105,7 @@ These screens cover account sign-in and agent review. [auth.md](../../auth.md) a
 
 On phones, the connection cards and the Connect form on Status expand and shrink to fit their contents.
 
-The second-pass screens also load `slide.css`, `gear.css` and `tips.css`, and two small scripts, `slide-demo.js` and `tips.js`, that make the slide, the key switch and the notes respond.
+[slide-demo.js](slide-demo.js) and [tips.js](tips.js) handle the passkey slide, key switch and notes in these screens.
 
 ### Album History
 
@@ -120,11 +119,15 @@ These screens cover album history. [tags.md](../../tags.md#the-editor) describes
 | `MS-phone-library-history`, `-open`, `-run` | The album's History, a Save open, and a run open | `/library/:id` |
 | `MS-library-history-states` | Eight album History states at phone width | `/library/:id` |
 
-The canvas boards are copied into [boards/album-history](boards/album-history). To change a screen, edit its board, then run `NODE_PATH=web/node_modules node scripts/export-album-history.js docs/ui/design/boards/album-history docs/ui/design/screens` from the repo root. Copy the edited board back to the canvas so the two stay the same.
+To change an Album History screen, edit its [source board](boards/album-history). Install the web dependencies and run the export at the repository root.
+
+```sh
+NODE_PATH=web/node_modules node scripts/export-album-history.js docs/ui/design/boards/album-history docs/ui/design/screens
+```
 
 ## Direction
 
-The look is a recording studio built around a British mixing console: blue-grey modules, ivory push buttons, red and blue knobs, lamps, small displays and a little wood. The look is only visual. UI text uses the glossary words in `AGENTS.md` and never names the studio, so there is no "tape machine", "rack", "lathe" or "master" on screen.
+The interface uses blue-grey panels, ivory buttons, red and blue knobs, lamps and wooden side rails. Use the [project glossary](../../../AGENTS.md#glossary) for on-screen text.
 
 - The phone comes first for search and download. The desktop uses the same parts with more room.
 - Night is the default theme. Day is a switch, and the app keeps the choice in `localStorage`.
@@ -144,11 +147,13 @@ The app's root element carries `rs` and these classes:
 | `console` | Desktop only. Adds the wooden sides and widens the side gutter from 24px to 38px. |
 | `compact` | Desktop only. The Compact density: 40px rows instead of 58px, 36px track rows instead of 44px, and 30px covers instead of 46px. Without it the rows are Comfortable. |
 
-The canvas sets `ph` per board. The app applies the same rules through a media query below 720px of width. The canvas draws only 390px and 1440px frames. 720px holds up in the app. The menubar stays on one row by hiding secondary readouts, the brand wordmark, and the status LEDs and clock as width narrows, and between 720px and about 950px the grids drop columns.
+The sample screens use `ph` for phones. The app switches to the phone layout below 720px. At narrow desktop widths the menu hides secondary items and lists drop columns.
 
 ## Layout
 
-On the phone, `.stack` holds the modules between the top edge and the tab bar (`.dock`). The main window takes the free height. A slot module (`.win.slot`), such as Queued or a confirm, takes its own height and the main window shrinks. The tab bar has Search, Downloads, Library and Status, and the current tab is backlit peach.
+On a phone, `.stack` holds the panels above the tab bar. Notifications and confirmations take a slot and reduce the height available to the main panel.
+
+[Shell](../../../web/src/components/Shell.vue) always shows Library and Status. Downloads add Search and Downloads. Agents add an Inbox tab on desktop. On a phone, open the Inbox through Library.
 
 On the desktop, the menubar stays fixed at the top and every page fits the viewport height (`100dvh`) so scrolling stays inside each window or panel rather than the whole page. Below the menubar, the results window and a side column share the row and wrap below 1100px with internal scrollbars inside the console rails. A pasted link replaces the results with that item and keeps the current download beside it. The menubar and the content line up on one side gutter.
 
@@ -233,7 +238,7 @@ Quality labels look like masking tape. The words always name the quality, and th
 
 ## Library
 
-The canvas boards are `project/Lib-*.dc.html`, styled by `project/retro.css` and `project/library.css`. `Lib-Phone` holds the whole phone flow and `Lib-Desk` the whole desktop flow. The other boards import one of the two with a prop, and the exported screens are their first states.
+See the [Library guide](../../tags.md) for the checks, suggestions and actions each screen supports.
 
 - A suggestion is a strip of masking tape (`.sug`) beside its field, or under it in a narrow panel. One press stages its value. Once a one-value field holds one suggestion's value, the others fold into one tape (`.sug.fold`) that says "2 other" in regular weight, and pressing it shows them.
 - The grey knob sorts the album list by Album, Artist, Year or Added. It uses the type knob's pointer angles.
@@ -253,6 +258,10 @@ The canvas boards are `project/Lib-*.dc.html`, styled by `project/retro.css` and
 - The filter menu shows how many albums each entry holds. Its groups are Show, Issues, Guide, Sources, Release type and Folders, each shown when it has entries.
 - A phone confirm, such as the split warning, is a slot. A desktop confirm is a dialog.
 
+### Smart playlists
+
+The [editor](../../../web/src/pages/PlaylistsPage.vue) shows the file list beside the draft on wide screens. Close the editor with the button on the right. Below 950px, opening a file hides the list. Use the back arrow to return to it. On phones, open one group at a time and expand a rule to edit it. Keep Save and Retry scan reachable with long filenames and long lists of rules. The [playlist guide](../../smart-playlists.md) explains the preview, file conflicts and scan messages.
+
 ### Help
 
 Help never shows on a screen at rest, and the design adds no helper text beside a control. The text follows [Navidrome's tagging guidelines](https://www.navidrome.org/docs/usage/library/tagging/) and the measurements in `docs/decisions.md`.
@@ -270,41 +279,14 @@ Help never shows on a screen at rest, and the design adds no helper text beside 
 - Lamps and icons carry text for screen readers. The type and format pickers are radio groups, the source rockers are switches, the results are a grid, and notifications are status regions.
 - With reduced motion, nothing blinks, spins or slides.
 
-## Where the app differs from the screens
+## Reading the sample screens
 
-- The screens outside the Library still show three tabs. The Library screens show all four, with 12px legends so Downloads clears its key.
-- `MS-desk-library-note` shows its note at a fixed place. The canvas and the app place a note under the name it explains.
-- The screens use inline styles for layout. The app keeps layout rules in scoped stylesheets and sets changing values, such as the knob angle `--a`, the progress `--p`, and the size `--s`, as CSS variables from script. The CSP still allows `'unsafe-inline'` in `style-src` for Vue style bindings and injected stylesheets.
-- The app switches to the phone layout with a media query at 720px, not with the `ph` class.
-- The app serves its own font files.
-- The covers are made-up CSS art (the `a-*` classes). The app shows the real artwork.
-- Names, numbers and dates are sample data.
-- Each screen shows its board's first state. On the canvas the boards are interactive: knobs turn, rows open panels, Download all asks and confirms, and the Sources switch opens.
-- The phone's theme switch is on Status, because the phone has no menubar.
-- Notices when a download ends are new. They use the Queued slot with a green, yellow or red lamp, and a Notices switch on Status sets which ones show.
-- The Density preview can't be clicked in the app, and its table says Title and Web, the words of the real History.
-- Compact rows also cover the lists in the app's download panel.
-- Error text on a module is a pale red at night and a dark red by day, not `--red`, which is about 2:1 there. Lamps and pills keep `--red`.
-- Status has no Rate limits module, and the Qobuz card has no last request time, because the API has neither.
-- A running track says Downloading, without a percentage, because the API has no per-track progress.
-- Between 720 and about 950 pixels the results and the history drop columns, and the menubar wraps.
-- The screens end long lists with Load more. The app reads the next page as the end of a list scrolls into view and says "Loading more..." meanwhile. Load more shows only when the browser has no `IntersectionObserver` or a page adds no rows, as a failed read does, so the owner can try again.
-- The screens' rockers have no I and O marks and no peach light when on.
-- A tag struck through for deletion uses `.lib-in.struck`, not the canvas's `.gone`, which `components.css` already uses to hide things.
-- The app consolidates all shared styles from the design's `components.css`, `library.css`, `slide.css`, `gear.css`, and `tips.css`, along with shell, layout, rotary, rocker, menu, and Inbox rules, into `web/src/styles/parts.css`, beside `tokens.css` and `fonts.css`.
-- Below 1100 pixels each stacked panel stops at the window's height and scrolls by itself, so the Save bar stays in view.
-- A lossy file shows its codec, such as MP3, because the index has no bitrate. A lossless one that is neither CD nor Hi-Res says Lossless.
-- The list has no version beside the album's name, because the list API has none.
-- The bulk preview's rockers all start off, where the screen shows one on, so a run does only what the owner chose. A rocker whose fix reaches no selected album is disabled.
-- A fix in the bank has its issue's name, such as Various Artists without the compilation flag.
-- After a run ends, the panel says how it went in place of the note about Saves, and the title bar has a close button in place of the lamp.
-- The meter shows one lamp per album up to 40, and lamps share albums past that.
-- The cover dialog shows no size for the current cover, because the API has none.
-- On the phone the cover dialog is the desktop's dialog in a narrower window. The canvas has no phone board for it.
-- Status's Library part keeps the index's two lines and gives MusicBrainz a third, with its answer time when it answers. The note under it while MusicBrainz is down says "Suggestions from MusicBrainz" where the canvas says "Its suggestions".
-- The Shelf part is new and has no canvas board. It comes last on Status. Its display shows the version from `GET /api/version`, such as `VERSION V1.0.1` or `VERSION MAIN-3DFF85A`.
-- Delete is new, with no canvas board. It is a text cap in the Editor's title bar on the desktop and in the album's title bar on the phone. It opens the confirm dialog, or the phone's slot, with Delete as its key. The title is "Delete this album?", or "Delete these albums?" when other albums share the folder. While the delete runs, the Save bar's place shows DELETING and the file count. A refusal uses the Not saved panel, titled Not deleted. In History a delete reads "Deleted: Blue", has a Deleted pill and no Undo, and opens to the folder, the files and size, the other albums, the downloads and Navidrome. In an album's History it reads "Delete".
-- Album upload is new, with no canvas board. On the desktop, an Upload cap sits before Select and History in Library's title bar, with the `U` shortcut. It opens a centered modal dialog like Cover and accepts folders, files, or `.zip` archives dropped onto Library. An empty Library also shows an Upload album key. Closing the dialog keeps an active upload running, with a cyan lamp on the cap and an amber lamp on the Library tab. On the phone, an Upload cap in Library's title bar opens `/library?upload=1` with a Back cap and action keys in the slot above the tab bar. Library's phone filter cap shrinks and ellipsizes instead of pushing Upload or Inbox off the title bar. At 540px or less, the Upload cap drops its word and keeps its icon, 44px touch target, and accessible label. With Inbox enabled, Library's title bar drops its stripes and uses 6px gaps at 480px or less (360px or less without Inbox) and hides the word Library visually at 340px or less while screen readers still read it. Review shows the editable folder name under `SHELF_UPLOAD_DIR/`, three LCD summary tiles, the cover preview with any renamed cover note, the file list, and collapsible skipped files. Progress uses the LCD display and Meter lamps. When one album finishes indexing with no warnings and Upload is still open, Library opens that album in the Editor. When warnings exist, Upload stays on the done panel with an Open album key. In History, an upload reads "Uploaded: <title>", or "Upload" in album History, has an Uploaded pill and no Undo, and opens to Folder, Files, Archive, Cover, and Skipped lines.
+Use the screens to check spacing, colors and control sizes. The app gets its tabs and actions from the enabled modules. Album covers, dates and counts in the screens are examples.
+
+- The phone theme switch lives on Status. The desktop switch lives in the menu.
+- A download shows track progress by count. The API has no percentage for an individual track.
+- A run starts with every fix off. The progress meter shows one lamp per album up to 40 albums, then groups albums by lamp.
+- Upload and Delete act on a whole release folder. See the [manual checklist](../../manual-checklist.md) for desktop and phone checks.
 
 ## Account access
 

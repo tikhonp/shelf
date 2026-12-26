@@ -207,3 +207,30 @@ func TestAgentLimits(t *testing.T) {
 		t.Fatalf("WithDefaults = %+v, want %+v", got, def)
 	}
 }
+
+func TestPlaylistFolder(t *testing.T) {
+	if _, err := Load(env(map[string]string{"SHELF_DOWNLOADS_ENABLED": "true", "SHELF_DEV_FAKE_SOURCE": "true", "SHELF_PLAYLIST_DIR": "Fake"})); err == nil {
+		t.Fatal("fake source collision")
+	}
+	if c, err := Load(env(nil)); err != nil || c.PlaylistDir != "playlists" {
+		t.Fatal(c, err)
+	}
+	for _, key := range []string{"SHELF_UPLOAD_DIR", "SHELF_APPLE_DIR", "SHELF_QOBUZ_DIR"} {
+		m := map[string]string{key: "PlayLists"}
+		if key != "SHELF_UPLOAD_DIR" {
+			m[key] += "/child"
+		}
+		if c, err := Load(env(m)); err != nil || c.PlaylistDir != "" || !strings.Contains(strings.Join(c.Warnings(), " "), "SHELF_PLAYLIST_DIR") {
+			t.Fatal(key, c, err)
+		}
+		m["SHELF_PLAYLIST_DIR"] = "playlists"
+		if _, err := Load(env(m)); err == nil {
+			t.Fatal(key)
+		}
+	}
+	for _, name := range []string{"", "..", ".secret", "a/b", "uploads", "qobuz", "apple-music"} {
+		if _, err := Load(env(map[string]string{"SHELF_PLAYLIST_DIR": name})); err == nil {
+			t.Fatal(name)
+		}
+	}
+}

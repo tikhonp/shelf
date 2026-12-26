@@ -56,6 +56,7 @@ type Module struct {
 	historyReader libraryport.HistoryReader
 	root          string
 	uploadDir     string
+	playlists     playlistStore
 	uploads       *uploadManager
 	log           *slog.Logger
 	store         store
@@ -138,6 +139,7 @@ func (m *Module) currentRules() *tagio.Rules {
 // whole library, so it waits for Run, which only serve calls.
 func (m *Module) Init(d module.Deps) error {
 	m.root, m.log, m.jobs, m.hub = d.Cfg.MusicDir, d.Log, d.Jobs, d.Hub
+	m.playlists.root, m.playlists.folder = m.root, d.Cfg.PlaylistDir
 	m.uploadDir = cmp.Or(d.Cfg.UploadDir, "uploads")
 	m.uploads = newUploadManager(m.root)
 	m.store = store{db: d.DB, historyReader: m.historyReader, countsCache: &countsCache{}}

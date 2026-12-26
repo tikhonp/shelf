@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -42,6 +45,7 @@ type Config struct {
 	DataDir          string
 	MusicDir         string
 	UploadDir        string
+	PlaylistDir      string
 	HTTPAddr         string
 	IPHeader         string
 	PublicURL        *url.URL
@@ -155,6 +159,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 		AuthSetupUI:  p.strictBool("SHELF_AUTH_SETUP_UI", true),
 		DataDir:      p.required("SHELF_DATA_DIR", "/data"),
 		MusicDir:     p.required("SHELF_MUSIC_DIR", "/music"),
+		PlaylistDir:  p.singleFolder("SHELF_PLAYLIST_DIR", "playlists"),
 		UploadDir:    p.singleFolder("SHELF_UPLOAD_DIR", "uploads"),
 		HTTPAddr:     p.required("SHELF_HTTP_ADDR", ":8080"),
 		IPHeader:     p.ipHeader("SHELF_IP_HEADER", IPHeaderXFF),
@@ -214,6 +219,19 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 			p.fail("SHELF_TELEGRAM_USE_PROXY is true but SHELF_PROXY_URL is empty")
 		}
 	}
+	if c.PlaylistDir != "" {
+		reserved := []string{c.UploadDir, topSegment(c.Qobuz.Dir), topSegment(c.Apple.Dir)}
+		if c.DownloadsEnabled && c.DevFakeSource {
+			reserved = append(reserved, "fake")
+		}
+		fold := func(s string) string { return cases.Fold().String(norm.NFC.String(s)) }
+		if pl := fold(c.PlaylistDir); slices.ContainsFunc(reserved, func(f string) bool { return pl == fold(f) }) {
+			if _, set := lookup("SHELF_PLAYLIST_DIR"); set {
+				p.fail("SHELF_PLAYLIST_DIR must differ from upload and source folders")
+			}
+			c.PlaylistDir = ""
+		}
+	}
 	if c.UploadDir != "" {
 		if top := topSegment(c.Qobuz.Dir); top != "" && strings.EqualFold(c.UploadDir, top) {
 			p.fail("SHELF_UPLOAD_DIR: %q must not match SHELF_QOBUZ_DIR", c.UploadDir)
@@ -230,6 +248,9 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 
 func (c *Config) Warnings() []string {
 	var w []string
+	if c.PlaylistDir == "" {
+		w = append(w, "Playlist folder access disabled because playlists is already in use. Set SHELF_PLAYLIST_DIR to another folder.")
+	}
 	if c.DownloadsEnabled && c.Telegram.Enabled() && len(c.Telegram.Users) == 0 {
 		w = append(w, "SHELF_TELEGRAM_TOKEN is set but SHELF_TELEGRAM_USERS is empty: the bot answers nobody")
 	}

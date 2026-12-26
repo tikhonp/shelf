@@ -239,7 +239,7 @@ func (w *Writer) keepsGroup(gid int) bool {
 	if w.groups != nil {
 		return w.groups(gid)
 	}
-	return canKeepGroup(gid)
+	return CanKeepGroup(gid)
 }
 
 func (w *Writer) at(stage, path string) error {
@@ -751,7 +751,7 @@ func checkReplace(path string, uid int) (os.FileInfo, error) {
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: not a regular file", ErrRefused)
 	}
-	if _, err := checkOwnership(st, uid, canKeepGroup); err != nil {
+	if _, err := checkOwnership(st, uid, CanKeepGroup); err != nil {
 		return nil, err
 	}
 	return st, nil

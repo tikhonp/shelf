@@ -2,17 +2,17 @@
 
 ## Containers
 
-A typical deployment runs beside Navidrome behind a TLS reverse proxy (see [compose.example.yaml](../compose.example.yaml)):
+The [Compose example](../compose.example.yaml) runs Shelf on a host with access to Navidrome. Configure the [reverse proxy](deployment.md#reverse-proxy) separately.
 
-- `shelf` is the Go binary. It serves the web UI and the JSON API on port 8080, keeps its SQLite file and backups in `/data`, writes music into `/music`, and, when downloads are enabled, runs the Telegram bot and starts `amdl` and `ffmpeg` as child processes.
-- `shelf-wrapper` (optional, required only for Apple Music downloads) runs `wrapper-lite` on port 12340 and its supervisor's control API on port 12341. It is privileged and `linux/amd64`-only.
-- `navidrome` reads the music folder through a read-only mount. shelf asks it to scan over the Subsonic API and reads its tag settings over its admin API.
+- `shelf` serves the web app and JSON API on port 8080. It keeps SQLite and backups in `/data` and edits files under `/music`. It runs ffmpeg for audio and cover work even when downloads are off.
+- Navidrome reads the same music folder. It can mount the folder read-only. Shelf requests scans through the Subsonic API and reads tag settings through the Navidrome admin API.
+- Apple Music downloads also need `shelf-wrapper`, a privileged `linux/amd64` container. It runs `wrapper-lite` on port 12340 and the sign-in supervisor on port 12341. Shelf runs `amdl` in the main container.
 
-Outside services: the Qobuz API and CDN, the Apple Music catalog API at `amp-api.music.apple.com`, and the Telegram Bot API. Each source can send its traffic through `SHELF_PROXY_URL`. The tag editor's suggestions also reach MusicBrainz, the Cover Art Archive, LRCLIB and the hosts of the covers they offer, without the proxy.
+Download sources and the Telegram bot can use `SHELF_PROXY_URL`. Tag suggestions contact MusicBrainz, the Cover Art Archive, LRCLIB, AcoustID and artwork hosts directly.
 
-## Inside shelf
+## Inside Shelf
 
-`cmd/shelf/main.go` builds the platform and the list of modules. The platform packages are:
+[The entry point](../cmd/shelf/main.go) builds the platform and connects the modules.
 
 | Package | Job |
 | --- | --- |
@@ -26,23 +26,34 @@ Outside services: the Qobuz API and CDN, the Apple Music catalog API at `amp-api
 | `hub` | In-process publish and subscribe, feeding the event streams and the bot. A subscriber that falls 64 events behind misses the next ones; publishers never wait. |
 | `httpx`, `web` | Echo v5, middleware, JSON helpers, server-sent events. |
 | `ui` | The embedded Vue build. |
+| `auth`, `identity` | Account access, sessions, passkeys and request authors. |
 
-Modules. `downloads`, `catalog`, `qobuz`, `applemusic` and `telegram` require `SHELF_DOWNLOADS_ENABLED=true`, and `fakesource` also requires `SHELF_DEV_FAKE_SOURCE=true`:
+### Modules
+
+Shelf registers modules even when their routes are off so their migrations can run. The exception is `fakesource`, which requires both `SHELF_DOWNLOADS_ENABLED=true` and `SHELF_DEV_FAKE_SOURCE=true`.
 
 | Module | Job |
 | --- | --- |
-| `downloads` | Always registered so migrations run and records survive toggling off. Owns downloads, their tracks and the downloaded-items registry, the download job types, `shelf.txt`, and `/api/downloads`. |
+| `downloads` | Owns download records, tracks, jobs, `shelf.txt` and `/api/downloads`. |
 | `catalog` | Serves `/api/sources`, `/api/search`, `/api/resolve`, and `/api/items` over every registered source. |
 | `qobuz` | The Qobuz source, an adapter over qobuz-dl-go. |
-| `applemusic` | The Apple Music source: catalog client, amdl runner, wrapper control client, and `/api/applemusic/wrapper`. |
-| `navidrome` | The library port: scans and their state. It also reads Navidrome's tag settings for the library module, and has Navidrome forget the tracks of a deleted folder. |
+| `applemusic` | Searches Apple Music, runs amdl and manages the wrapper through `/api/applemusic/wrapper`. |
+| `navidrome` | Requests scans, tracks scan status, reads tag settings and removes missing tracks from Navidrome. |
 | `telegram` | The bot and `/api/telegram`. Implements the downloads module's notifier port. |
 | `fakesource` | A source with canned data for tests and UI work. |
-| `library` | The tag editor. Its `tagio` package reads tags as Navidrome does and writes them through verified temp copies. The module sweeps leftover temp files at start, keeps an index of the music folder with its albums, their sources and their checks, saves edits through the `library.write` job, deletes release folders through the `library.delete` job, suggests values from names, `shelf.txt`, MusicBrainz, the catalogs, LRCLIB and AcoustID, runs fixes and ReplayGain over many albums, and serves `/api/library` and the audio for the player. Its `musicbrainz` package also reads the Cover Art Archive, `lrclib` reads lyrics, `loudness` measures tracks with ffmpeg, and `acoustid` fingerprints audio. [tags.md](tags.md) describes it. |
+| `library` | Maintains the album index, serves audio, handles uploads and edits [tags and covers](tags.md) and [smart playlists](smart-playlists.md). |
+| `agents` | Manages connections, proposals, review decisions and shared memory. |
 
-A module implements `Name()` and `Migrations()` and declares the rest through optional interfaces in `internal/platform/module`, found by type assertion: `Initializer`, `Migrated`, `RouteDeclarer`, `BodyLimiter`, `JobDeclarer`, `SourceDeclarer` and `Runner`. Only serve calls a `Runner`'s `Run`, which holds work that lasts as long as the server, such as the bot's long polling. `manage` opens the platform too, so `Init` never logs in or reaches the network. The platform logs a `Run` that fails, and the server goes on without it. `module.Deps` gives a module the config, the logger, the database, the jobs system, the hub, the source registry, and a `Closing` channel that long-lived responses end on. The platform registers job types, schedules and sources after every `Init`. Adding a source means one new module and one line in `main`.
+Every module implements `Name` and `Migrations`. The [module interfaces](../internal/platform/module/module.go) let modules add routes, body limits, jobs, sources and startup work. Both `serve` and `manage` call `Init`, so it starts no goroutines and makes no network requests. Only `serve` calls `Run` for long-running work such as Telegram polling. A failed runner logs an error and the server keeps running.
 
-Modules reach each other through ports that `main` wires. The catalog module's `Statuses` port is the downloads module. The downloads module's `Notifier` port is the bot, its `Scanner` port is the navidrome module and the library module together, so a finished download asks for a scan and a walk of the index, and its `MissingRemover` port is the navidrome module's `RemoveMissing`, which drops missing tracks when a retry or re-download replaces a release folder. The library module reads the source registry for suggestions, as the catalog module does. Its `ConfigReader` port is the navidrome module's `Config`, converted in `main` to `tagio`'s types. Its busy port is the downloads service's `Busy`, its records port the downloads service's `Records`, which tells each album's source, and its scan port is the navidrome module's `RequestScanFor` with the label `library`. A delete reaches the downloads service's `Forget` and the navidrome module's `ScanNow` and `RemoveMissing`. The bot reaches the downloads module through its own `Downloads` port, which the downloads service implements. The downloads service exists from `downloads.New`, so `main` wires these before `Init`.
+### Module connections
+
+[The entry point](../cmd/shelf/main.go) connects modules through small interfaces called ports. Each module owns its tables.
+
+- Catalog reads download status through the downloads service. The bot queues downloads through the same service and receives progress through the notifier port.
+- A completed download requests both a Navidrome scan and a walk of Shelf's index. Replacing a release folder can also queue removal of missing tracks in Navidrome.
+- Library reads download records for album sources. With downloads enabled it checks which folders are busy. Deleting a release folder clears its download records.
+- With Navidrome configured, Library reads tag settings and requests scans through the Navidrome module. Deletion also uses `ScanNow` and `RemoveMissing`. Saving a smart playlist requests a scan without an index walk.
 
 ## External library agents
 
@@ -126,7 +137,12 @@ type Library interface {
 
 ## Downloads
 
-Downloads, catalog search, sources, and the Telegram bot are off by default unless `SHELF_DOWNLOADS_ENABLED=true`. Their modules stay registered so migrations run and existing records survive toggling off. While downloads are off, `/api/downloads*`, `/api/sources`, `/api/search`, `/api/resolve`, `/api/items/*`, `/api/telegram`, and `/api/applemusic/wrapper*` answer 404. Source and Telegram runners stay idle, `shelf manage download` and `shelf manage import-qobuz-db` refuse to run, and leftover downloads run no new resolve, fetch, or Telegram notify steps. Queued downloads settle as `failed`, while interrupted downloads with already-written tracks settle in `finish` as `partial` or `done`.
+Set `SHELF_DOWNLOADS_ENABLED=true` to enable downloads, catalog search, sources and Telegram. With downloads off, Shelf keeps existing records and stops source and Telegram activity.
+
+- Download, source, search, link resolution, item, Telegram and wrapper routes return 404. The CLI disables `download` and `import-qobuz-db`.
+- Queued downloads end as `failed`. An interrupted download with files already written can finish as `partial` or `done`. Shelf skips new resolve, fetch and Telegram notification steps.
+
+### Download lifecycle
 
 - `POST /api/downloads`, the bot and `manage` commands all go through `downloads.Service.Queue`. A format without the source's prefix, such as `27`, is the source's; no format is the source's default.
 - Before queuing, the service looks up `downloaded_items`. A hit creates a `skipped` download unless the request has `force`. It has no job, and takes its title and cover from the item's last download, then its title and artist from the `downloaded_items` row. For anything still missing, `Queue` asks the source after the transaction, for up to 5 seconds. When that fails, the download stays `skipped` without it, and the next skip asks again.
@@ -135,7 +151,7 @@ Downloads, catalog search, sources, and the Telegram bot are off by default unle
 - The job's steps:
   1. `resolve` fetches the item and stores its title, artist, cover and tracks, and keeps the label, release date, UPC, ISRC and link for `shelf.txt` in the job's payload. An artist or label creates one child download per album of every section, once, and ends there.
   2. `fetch` calls the source's `Download`. Progress goes to `download_tracks` at most once a second and to the hub on every change.
-  3. `finish` writes `shelf.txt` into each release folder, removes any superseded prior release folder for the same item that landed under a different folder name (when the new run succeeded cleanly, every file is verified in the new folder, and the old folder passes ownership, single-release, and track-coverage checks), records `downloaded_items`, sets the result to `done`, `partial` or `failed`, updates the parent's counts, asks the `Scanner` port for a scan, and queues a `downloads.purge` job on `system` for each removed folder so Navidrome forgets its missing tracks.
+  3. `finish` writes `shelf.txt` and [checks whether it can remove a superseded release folder](data-model.md#replacing-a-release-folder). It updates `downloaded_items`, the download result and parent counts. It requests a scan and queues `downloads.purge` on `system` for each removed folder.
   4. `notify` calls the notifier port, which gives a Telegram status message its final text. The `notified` flag stops a repeat after a restart. shelf logs a failing call and doesn't retry it; the bot's send queue retries on its own.
 - A source's error in `resolve` or `fetch` fails the download, not the job. The step records it, `fetch` skips the source, and `finish` ends the download `failed`, or `partial` when the source wrote some tracks. Only shelf's own errors, such as a failed database write, fail the job.
 - The resource key `item:<source>:<kind>:<id>` keeps two downloads of one item from running at once.
@@ -146,15 +162,15 @@ Downloads, catalog search, sources, and the Telegram bot are off by default unle
 
 ## Library
 
-The navidrome module's `navidrome.Client` is the `Library`. It calls Navidrome's Subsonic API with token authentication, so the password never travels, and the URL, which carries the token, never reaches an error or the log.
+The [Library module](../internal/modules/library) walks the music folder to update [Shelf's index](data-model.md). A [Navidrome scan](../internal/modules/navidrome/navidrome.go) updates Navidrome's own library. The two operations run independently.
 
-- Each download that ends done or partial asks the `Scanner` port for a scan. That queues a `navidrome.scan` job on the `library` queue for `SHELF_NAVIDROME_SCAN_DELAY` from now, with the coalescing key `scan`. A request that comes while the scan waits merges into it and moves it later, so a burst of downloads gives one scan.
-- `POST /api/library/scan` queues a scan that runs now, or moves the waiting one to now.
-- The job reads `getScanStatus`. If Navidrome is scanning, the job defers for 30 seconds, so a scan that starts after the downloads that asked reads their files. Otherwise it calls `startScan`, a quick scan.
-- When Navidrome doesn't answer, the job defers for a minute without counting an attempt, so it stays the one queued scan that requests merge into. After ten failures in a row the job fails. A Subsonic error, such as a wrong password, fails it at once.
-- The hub gets a `scan` event when a scan starts, and when a poll sees it end. Polling runs every 10 seconds only while a scan is known to run: after the job started one, after the job found one running, or after `GET /api/library/scan` saw one. It stops after about five minutes without an answer.
-- With `SHELF_NAVIDROME_URL` empty the module is off: downloads queue no scan, and `POST /api/library/scan` answers 422.
-- `Config` logs in to Navidrome's own API with the same account, caches the admin session token across native API calls (adopting refreshed `X-Nd-Authorization` headers and re-authenticating once on 401), and reads `GET /api/config/`, with the trailing slash. shelf decodes only the tag settings and `Scanner.PurgeMissing`, because the rest may hold other services' keys. `Config` refuses a user who isn't an admin, and the library module then falls back to the settings it read last.
+- Completed and partial downloads, Library writes and playlist saves can request a scan. The `navidrome.scan` job waits for `SHELF_NAVIDROME_SCAN_DELAY` after the last request. Requests merge under the key `scan`.
+- `POST /api/library/scan` queues a scan immediately or moves a waiting scan forward. If `SHELF_NAVIDROME_URL` is empty, the route returns 422 and writes skip the scan.
+- The job calls `getScanStatus`. If a scan is running, the job waits 30 seconds before trying again. Otherwise it calls `startScan` for a quick scan.
+- If Navidrome does not answer, the job waits a minute and keeps accepting requests. Ten consecutive failures end the job. A Subsonic error ends it immediately.
+- While a scan is active, Shelf checks its status every 10 seconds. The hub publishes a `scan` event at the start and end. Polling stops after about five minutes without a response.
+
+The Subsonic client uses token authentication and keeps request URLs out of logs. For tag settings and missing files, the Navidrome module uses the native admin API. It caches the session, accepts `X-Nd-Authorization` refreshes and retries sign-in once on 401. From `GET /api/config/` it reads only tag settings and `Scanner.PurgeMissing`. Library keeps the last settings when the request fails.
 
 ## Events
 
@@ -175,7 +191,7 @@ Streams send `Cache-Control: no-store`, `X-Accel-Buffering: no` and a keepalive 
 
 ## HTTP API
 
-JSON in and out. Errors are `{"error": "<message>"}` with a 4xx or 5xx status.
+Most routes use JSON. Errors return a 4xx or 5xx status and an `error` message. See [accounts](auth.md) and [agents](agents.md) for their routes and access rules.
 
 | Route | Purpose |
 | --- | --- |
@@ -210,6 +226,11 @@ JSON in and out. Errors are `{"error": "<message>"}` with a 4xx or 5xx status.
 | `GET /api/library/tracks/{id}/suggestions` | One track's lyrics from LRCLIB: `{"suggestions", "unavailable"}`. |
 | `GET /api/library/remote/{id}` | The preview of a cover a suggestion offered, fetched through shelf. 404 for an image no suggestion offered, 502 when its host fails. |
 | `POST /api/library/remote/{id}/cover` | Fetch an offered cover in full and store it as an upload. Answers 201 as `POST /api/library/covers` does. |
+| `GET /api/library/playlists` | List files, write access, scan availability, fields and sorts. Search by `q`. Use `offset` and `limit` for pages of up to 100 files. |
+| `GET /api/library/playlists/{id}` | Read original bytes as base64, revision and supported draft or diagnostics. The ID is the exact filename in unpadded URL-safe base64. |
+| `POST /api/library/playlists/preview` | Supply either `original_base64` for import or `draft` for serialization. Preview never writes or queues a scan. |
+| `POST /api/library/playlists` | Supply `filename` and `draft` with an explicit `public` value. Creation fails if the name is taken. |
+| `POST /api/library/playlists/{id}/save` | Supply `revision` and `draft`. Updates preserve the filename and first-import properties. |
 | `GET /api/library/uploads/check?folder=` | Check whether an album upload folder name is valid and available under `SHELF_UPLOAD_DIR`. Answers `{"ok", "folder", "reason", "error"}`. |
 | `POST /api/library/uploads` | Start an album upload session from a folder or file manifest or a single `.zip` archive. Checks paths, file counts, destination availability, `.ndignore`, and busy folders. Creates a dot-prefixed staging folder inside `SHELF_UPLOAD_DIR` and answers 201 with the session, accepted files, skipped files, warnings, and chunk size. |
 | `PUT /api/library/uploads/{id}/files/{file}?offset=` | Append up to 16 MiB of raw bytes to a staged file at the acknowledged byte offset. Answers 200 with updated byte totals, or 409 with `reason: "offset"` and `received` on a mismatch. |
@@ -245,25 +266,30 @@ The API answers a download as `{"id", "parent_id", "source", "kind", "item_id", 
 
 - Enable built-in accounts with `SHELF_AUTH_PROVIDER=simple` (and an HTTPS `SHELF_PUBLIC_URL`), or place Shelf behind reverse-proxy authentication with `SHELF_AUTH_PROVIDER=none`. [auth.md](auth.md) describes protected routes and sessions.
 - shelf checks unsafe methods with `http.NewCrossOriginProtection` and also trusts `SHELF_PUBLIC_URL`'s origin, because a reverse proxy may rewrite `Host`. It limits request bodies to 1 MiB, except where a module's `BodyLimits` raises the limit of a route: 32 MiB for a cover upload, 16 MiB for an album upload chunk, and 8 MiB for a Save. It sends a CSP that allows `'self'`, inline styles (`style-src 'self' 'unsafe-inline'`), and images from `static.qobuz.com`, `*.mzstatic.com`, `data:`, and `blob:` URLs, with `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
-- Tokens and passwords live only in environment variables, never in the database, logs or `shelf.txt`. The Apple ID password passes through shelf to the supervisor, and neither stores it.
+- Shelf reads service credentials from environment variables. It keeps them out of logs and `shelf.txt`. The supervisor receives the Apple ID password during sign-in. Neither process stores it.
+- SQLite stores password hashes, session token hashes, passkey records and agent token hashes. Protect [database backups](deployment.md#backups) like the database itself.
 - The supervisor's control API requires `SHELF_WRAPPER_TOKEN` and should stay reachable only on the internal container network.
 
 ## Configuration
 
-`config.Load` parses environment variables directly. It reports every problem at once and never logs a value.
+[The config loader](../internal/platform/config/config.go) trims values and reports invalid settings together. An unset variable uses its default. An empty value can disable a service or fail validation, depending on the setting.
 
-An unset variable takes its default. A variable set to an empty value is empty. An empty `SHELF_AMDL_CONFIG` or `SHELF_NAVIDROME_URL` turns Apple Music or scans off despite the default, and an empty value is an error for a variable that needs one, such as `SHELF_TIMEZONE`. While `SHELF_DOWNLOADS_ENABLED` is `false`, `Load` ignores download-only settings except `SHELF_QOBUZ_DIR` and `SHELF_APPLE_DIR`, and never fails startup on them: `SHELF_PROXY_URL`, `SHELF_QOBUZ_*`, `SHELF_AMDL_*`, `SHELF_WRAPPER_*`, `SHELF_TELEGRAM_*`, and `SHELF_DEV_FAKE_SOURCE`. Valid `SHELF_QOBUZ_DIR` and `SHELF_APPLE_DIR` values still apply so library folder attribution matches existing downloads, while empty or invalid folder values fall back to their defaults. While `SHELF_AGENT_ENABLED` is `false`, `Load` ignores agent limit variables and never fails startup on them. While `SHELF_AGENT_ENABLED` is `true`, every `SHELF_AGENT_*` limit variable accepts a whole number of 1 or more; empty, zero, negative, or non-integer values fail startup. `Load` trims every value.
+- With downloads off, Shelf ignores download settings except valid Qobuz and Apple Music folder names. Library uses those names to identify existing albums. Empty or invalid names fall back to the defaults.
+- With agents off, Shelf ignores agent limits. With agents on, each limit must be a positive whole number.
+- If the default playlist folder conflicts with the upload folder or a source folder, Shelf warns and disables playlist access. An explicit conflict stops startup.
+- Shelf warns about a Navidrome connection without credentials. With downloads on, it also warns about a Telegram token without allowed users or Apple Music without a wrapper token.
 
-Tokens and passwords are `config.Secret`, which prints, logs and marshals as `[redacted]`. `Reveal()` gives the value to the one place that sends it. `Config` prints and logs as a placeholder whatever the verb, because `SHELF_PROXY_URL` may hold a password. `Warnings()` names valid settings that leave a part unable to work: Navidrome without a user or password, and, while `SHELF_DOWNLOADS_ENABLED` is `true`, a Telegram token without users and Apple Music without `SHELF_WRAPPER_TOKEN`.
+`config.Secret` prints and marshals as `[redacted]`. Call `Reveal()` only where the service needs the value. The whole configuration prints as a placeholder because the proxy URL can contain a password.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SHELF_DATA_DIR` | `/data` | Database, backups and the amdl work folder. |
 | `SHELF_MUSIC_DIR` | `/music` | The music library root. |
+| `SHELF_PLAYLIST_DIR` | `playlists` | One folder directly under the music folder, separate from uploads and source folders. |
 | `SHELF_UPLOAD_DIR` | `uploads` | Single top-level folder under `SHELF_MUSIC_DIR` where uploaded albums are saved. Must not match `SHELF_QOBUZ_DIR` or `SHELF_APPLE_DIR`. |
 | `SHELF_HTTP_ADDR` | `:8080` | Listen address. |
 | `SHELF_IP_HEADER` | `x-forwarded-for` | Where the client IP comes from behind a proxy: `x-forwarded-for`, `x-real-ip`, or `none` (the TCP peer). Headers are trusted only from loopback, link-local, or private peers. |
-| `SHELF_PUBLIC_URL` | | Base URL for links in Telegram messages and in `shelf.txt`. |
+| `SHELF_PUBLIC_URL` | | Public origin for account access, proxy checks and links. Required over HTTPS for `simple` authentication. |
 | `SHELF_TIMEZONE` | `UTC` | Display time zone for `shelf.txt`, the UI and the backup schedule. |
 | `SHELF_PROXY_URL` | | Proxy for modules that opt in. |
 | `SHELF_AGENT_ENABLED` | `false` | Enables external agent connections and the review inbox. Accepts only `true` or `false`. |
@@ -289,12 +315,12 @@ Tokens and passwords are `config.Secret`, which prints, logs and marshals as `[r
 | `SHELF_WRAPPER_TOKEN` | | Shared with shelf-wrapper. |
 | `SHELF_NAVIDROME_URL` | `http://navidrome:4533` | Empty disables scans. |
 | `SHELF_NAVIDROME_USER`, `SHELF_NAVIDROME_PASSWORD` | | An admin account. |
-| `SHELF_NAVIDROME_SCAN_DELAY` | `30s` | Wait after the last finished download. |
+| `SHELF_NAVIDROME_SCAN_DELAY` | `30s` | Wait after the last delayed scan request. |
 | `SHELF_TELEGRAM_TOKEN` | | Empty disables the bot. |
 | `SHELF_TELEGRAM_USERS` | | Comma-separated user IDs the bot answers. |
 | `SHELF_TELEGRAM_USE_PROXY` | `false` | Send Telegram traffic through the proxy. |
 | `SHELF_ACOUSTID_KEY` | empty | The AcoustID application key. Empty leaves AcoustID out of the suggestions. |
-| `SHELF_DEV_FAKE_SOURCE` | `false` | Register the fake source, for UI work without accounts. |
+| `SHELF_DEV_FAKE_SOURCE` | `false` | Register the fake source when downloads are enabled. |
 | `SHELF_LOG_LEVEL` | `info` | slog level. |
 
 The supervisor in shelf-wrapper reads `SHELF_WRAPPER_TOKEN`, plus optional `SHELF_WRAPPER_LITE_ARGS`: more wrapper-lite flags for service mode and sign-in, split on spaces, with quotes around a value that has spaces.
@@ -302,3 +328,17 @@ The supervisor in shelf-wrapper reads `SHELF_WRAPPER_TOKEN`, plus optional `SHEL
 ## Account authentication
 
 The platform owns accounts, sessions, passkeys, and their migrations. `internal/platform/auth` guards all module API routes and exposes account endpoints. Its initialization starts no goroutines. `Serve` starts session revalidation and purges sessions only when it starts in none mode. `internal/platform/identity` carries the author on request contexts without requiring modules to read account tables. Modules persist authors in their existing history. [auth.md](auth.md) describes the routes, CLI and rules.
+
+## Smart playlist files
+
+[Library](../internal/modules/library/playlist_http.go) serves [smart playlists](smart-playlists.md) under ordinary account access, even with downloads off. The [codec](../internal/modules/library/nsp/nsp.go) limits input and output to 100 KiB each, eight group levels and 200 rules. Unsupported files stay read-only. Oversized files return diagnostics without file contents.
+
+The [file store](../internal/modules/library/playlist_store.go) reads direct children of the configured folder. It rejects symlinks, hard links and nonregular files. It checks `.ndignore`, ownership, group and permissions before writing. New filenames must be unique after Unicode normalization and case folding.
+
+Shelf reads `.ndignore` line by line and reuses the rules during a listing. It reads them again before publishing a file. An unreadable ignore file blocks writes. The 100 KiB limit applies only to playlists.
+
+- Creation requires an explicit `public` value and an exclusive rename. Updates require the revision returned by the last read. A revision covers the directory, file identity, change time and content hash.
+- Shelf serializes writes, verifies and syncs a temporary file, rechecks the destination and renames the file atomically. An outside writer can still race the final rename. A directory sync warning means the new file is already in place.
+- An unchanged draft returns `scan: unchanged` and the existing revision. After a write, Shelf releases the lock and requests a scan. The response includes the new revision and `queued`, `unconfigured` or `queue_failed`. Retry through `POST /api/library/scan` without submitting the draft again.
+
+A missing read returns 404. A locked, changed, removed or colliding destination returns 409. Invalid drafts return 422. The response includes `reason` and `error`. Validation details in `errors` can identify the field and `node_id`. Oversized requests or serialized output return 413. If the client disconnects during upload, Shelf checks the request context before validating the body and passes any cancellation to the HTTP server.

@@ -1,5 +1,4 @@
-/* Music Shelf, the Library parts. These sit on top of retro.css and use its tokens. A suggestion is a strip of
-   masking tape beside its field, because it is a note and not yet part of the album. UI text never names any of this. */
+/* Library screens load these rules after tokens.css and components.css. */
 
 /* Panels. A divider is as wide as the 20px gap between desktop windows, so resizing keeps the page's spacing. */
 .rs .lib-main { position: relative; flex: 1; min-height: 0; display: flex; align-items: stretch; padding: 20px var(--gutter); }

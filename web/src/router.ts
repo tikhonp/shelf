@@ -5,6 +5,7 @@ import LibraryPage from './pages/LibraryPage.vue'
 // unknown paths too.
 export function createAppRouter(history: RouterHistory) {
   const downloads = () => import('./pages/DownloadsPage.vue')
+  const playlists = () => import('./pages/PlaylistsPage.vue')
   const inbox = () => import('./pages/InboxPage.vue')
   return createRouter({
     history,
@@ -13,6 +14,9 @@ export function createAppRouter(history: RouterHistory) {
       { path: '/search', name: 'search', component: () => import('./pages/SearchPage.vue') },
       { path: '/downloads', name: 'downloads', component: downloads },
       { path: '/downloads/:id(\\d+)', name: 'download', component: downloads },
+      { path: '/library/playlists', name: 'playlists', component: playlists },
+      { path: '/library/playlists/new', name: 'playlist-new', component: playlists },
+      { path: '/library/playlists/:id', name: 'playlist', component: playlists },
       { path: '/library', name: 'library', component: LibraryPage },
       { path: '/library/:id(\\d+)', name: 'album', component: LibraryPage },
       { path: '/inbox', name: 'inbox', component: inbox },

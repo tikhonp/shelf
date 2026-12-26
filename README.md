@@ -1,70 +1,45 @@
 # Music Shelf
 
-Music Shelf manages a Navidrome music library from a single Go binary with SQLite and an embedded web UI.
+Music Shelf manages your Navidrome library. Upload albums, play tracks, edit tags, replace covers and build [smart playlists](docs/smart-playlists.md) in the browser. Shelf runs as one Go binary with an embedded web app and a SQLite database.
 
-![Music Shelf with a tag change staged for “Reckoner” from Radiohead’s In Rainbows, alongside the album list and player](docs/ui/library-editor.png)
+![The tag editor shows a pending change to "Reckoner" by Radiohead beside the album list and player](docs/ui/library-editor.png)
 
-- Edit tags, covers, and lyrics in the browser with suggestions from file names, MusicBrainz, Cover Art Archive, LRCLIB, AcoustID, and optional sources or agents.
-- Upload albums into the library from folders, audio files, or `.zip` archives.
-- Check albums against Navidrome's tagging guide, run ReplayGain in bulk, and undo any save.
-- Trigger Navidrome scans after edits, and remove missing tracks after deleting a release folder.
-- Enable optional accounts and passkeys with `SHELF_AUTH_PROVIDER=simple`.
-- Enable optional Qobuz and Apple Music downloads, catalog search, and the Telegram bot with `SHELF_DOWNLOADS_ENABLED=true`.
-- Enable optional external library agents and the Inbox review workflow with `SHELF_AGENT_ENABLED=true`.
+The [Library](docs/tags.md) works with downloads off. You can check tags against Navidrome's rules, review suggestions, measure ReplayGain across albums and undo tag changes. Shelf asks Navidrome to scan after writes when connected.
 
 ## Quick start
 
-Copy [compose.example.yaml](compose.example.yaml) to `compose.yaml` (and [.env.example](.env.example) to `.env` for secrets), create `./data` owned by `10001:10001`, point the `/music` volume at your Navidrome music folder, set your Navidrome URL and credentials, and start the container:
+1. Copy [compose.example.yaml](compose.example.yaml) to `compose.yaml` in a separate deployment directory. The repository's [compose.yaml](compose.yaml) runs the development stack.
+2. Replace `/path/to/music` with the folder Navidrome reads. Give Shelf [write access](docs/deployment.md#music-folder-permissions). The container uses user and group IDs `10001:10001` by default.
+3. Set `SHELF_NAVIDROME_URL` in the Compose file. Put `SHELF_NAVIDROME_USER` and `SHELF_NAVIDROME_PASSWORD` in a nearby `.env` file. Shelf uses a Navidrome administrator account to read tag settings and request scans.
+4. Set `SHELF_PUBLIC_URL` to the HTTPS address of your [reverse proxy](docs/deployment.md#reverse-proxy). For a local trial on the loopback address, set `SHELF_AUTH_PROVIDER: none` and `SHELF_PUBLIC_URL: ""` in the Compose file.
+5. Create the data directory and start Shelf. If you changed the container user, use the same IDs here.
 
 ```sh
 sudo install -d -o 10001 -g 10001 -m 755 ./data
 docker compose up -d
 ```
 
-The container image runs as UID `10001` and GID `10001`. Either set `user: "<uid>:<gid>"` in `compose.yaml` to match both the UID and GID of your library and data folders, or change ownership of those folders to `10001:10001`.
-
-With `SHELF_AUTH_PROVIDER=simple` and an HTTPS `SHELF_PUBLIC_URL`, `compose.example.yaml` disables browser sign-up (`SHELF_AUTH_SETUP_UI=false`) so nobody else can claim the first account on a public URL. Create your first account from the CLI:
+The example enables [accounts](docs/auth.md) and disables browser registration. Create your first account with the command below, replacing `Alice` with your username. Skip this step for the local trial and open [localhost](http://127.0.0.1:8080).
 
 ```sh
-docker exec -it shelf shelf manage users add <username>
+docker exec -it shelf shelf manage users add Alice
 ```
 
-For a local HTTP trial without a reverse proxy, set `SHELF_AUTH_PROVIDER=none` and leave `SHELF_PUBLIC_URL` empty.
+## Optional tools
 
-See [docs/deployment.md](docs/deployment.md) for reverse proxy settings, folder permissions, backups, and optional modules.
+- Set `SHELF_DOWNLOADS_ENABLED=true` to search [Qobuz](docs/sources/qobuz.md) or [Apple Music](docs/sources/apple-music.md), download music and use the [Telegram bot](docs/telegram.md). Each release folder includes a [provenance file](docs/provenance.md).
+- Set `SHELF_AGENT_ENABLED=true` to connect [external agents](docs/agents.md). Review their tag and artwork proposals in the Inbox.
 
-## Packages
-
-Container images are published to GitHub Container Registry:
-
-- `ghcr.io/tikhonp/shelf` (`linux/amd64`, `linux/arm64`)
-- `ghcr.io/tikhonp/shelf-wrapper` (`linux/amd64`, optional, required only for Apple Music downloads)
-
-Each tagged release has notes and container image tags on [GitHub Releases](https://github.com/tikhonp/shelf/releases). To run Shelf natively instead of in Docker, build it from source with `npm --prefix web run build` and `go build ./cmd/shelf`, and install `ffmpeg` on `PATH` for ReplayGain, transcoding, and cover checks, plus `fpcalc` for `SHELF_ACOUSTID_KEY`.
-
-## Configuration
-
-Every setting is an optional `SHELF_*` environment variable. See [.env.example](.env.example) and [docs/architecture.md#configuration](docs/architecture.md#configuration) for the full list.
-
-- **Library tagging** is always on. Set `SHELF_NAVIDROME_URL`, `SHELF_NAVIDROME_USER`, and `SHELF_NAVIDROME_PASSWORD` (an admin account) so Shelf reads Navidrome's tag settings and triggers scans.
-- **Accounts** are off by default (`SHELF_AUTH_PROVIDER=none`). Set `SHELF_AUTH_PROVIDER=simple` and an HTTPS `SHELF_PUBLIC_URL` for built-in password and passkey sign-in.
-- **Downloads** are off by default (`SHELF_DOWNLOADS_ENABLED=false`). Set `SHELF_DOWNLOADS_ENABLED=true` to enable Qobuz, Apple Music, catalog search, and the Telegram bot.
-- **Agents** are off by default (`SHELF_AGENT_ENABLED=false`). Set `SHELF_AGENT_ENABLED=true` to connect external agents through scoped tokens and review their proposals in the Inbox.
+See [deployment](docs/deployment.md) for container images, standalone builds and backups. The [configuration reference](docs/architecture.md#configuration) lists the settings in [.env.example](.env.example).
 
 ## Development
 
 ```sh
-make dev          # Docker Compose with air hot reload on :8080
-make check        # gofmt, go vet, go test -race
-make lint         # golangci-lint and govulncheck in Docker
-make web-check    # npm ci, vue-tsc, Vitest, and Vite build
-make contract     # verify writes against a scratch Navidrome container
+make dev          # Run the development stack on port 8080
+make check        # Check Go formatting, run vet and test with the race detector
+make lint         # Run the Go linter and vulnerability checks in Docker
+make web-check    # Install dependencies, check types, run tests and build the web app
+make contract     # Test library writes and playlists against scratch Navidrome instances
 ```
 
-## Documentation
-
-Full documentation starts at [docs/README.md](docs/README.md).
-
-## License
-
-AGPL-3.0. See [LICENSE.md](LICENSE.md).
+[Documentation](docs/README.md) · [Releases](https://github.com/tikhonp/shelf/releases) · [AGPL-3.0 license](LICENSE.md)
