@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink, useRoute, useRouter } from 'vue-router'
 import { errorText } from '../api/client'
 import Icon from '../components/Icon.vue'
-import LibraryTabs from '../components/LibraryTabs.vue'
 import Modal from '../components/Modal.vue'
 import PlaylistText from '../components/PlaylistText.vue'
 import PlaylistGroup, { groupCtxKey } from '../components/PlaylistGroup.vue'
@@ -124,8 +123,11 @@ useKeys([
 <template>
   <main class="pl-main" :class="{ 'pl-open': id }">
     <section class="win pl-list" aria-labelledby="playlist-title">
-      <div class="tb"><h1 id="playlist-title">Library</h1><span class="stripes"></span></div>
-      <LibraryTabs />
+      <div class="tb">
+        <h1 id="playlist-title">Playlists</h1>
+        <RouterLink class="wbtn txt" :to="{ name: 'library', query: { q: library.appliedQuery || undefined } }">Albums</RouterLink>
+        <span class="stripes"></span>
+      </div>
       <div class="pl-tools">
         <div class="pl-line">
           <button type="button" class="key sun" :disabled="store.busy" @click="create()">New</button><button type="button" class="key" :disabled="store.busy" @click="picker?.click()">Import</button>

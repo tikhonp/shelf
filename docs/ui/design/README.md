@@ -260,6 +260,8 @@ See the [Library guide](../../tags.md) for the checks, suggestions and actions e
 
 ### Smart playlists
 
+On desktop, **Playlists** sits beside the Library title. In a narrow album panel, the title stays available to screen readers while the buttons use the full bar. On phones, **Playlists** sits beside the album search so the filter, Upload and Inbox can share the title bar. Choose **Albums** in the Playlists title bar to return to the same search and scroll position.
+
 The [editor](../../../web/src/pages/PlaylistsPage.vue) shows the file list beside the draft on wide screens. Close the editor with the button on the right. Below 950px, opening a file hides the list. Use the back arrow to return to it. On phones, open one group at a time and expand a rule to edit it. Keep Save and Retry scan reachable with long filenames and long lists of rules. The [playlist guide](../../smart-playlists.md) explains the preview, file conflicts and scan messages.
 
 ### Help

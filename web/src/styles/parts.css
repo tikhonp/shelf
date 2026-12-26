@@ -171,7 +171,6 @@ body:has(.rs) { background: #14171C; } body:has(.rs.day) { background: #CBC6BC; 
 .rs.compact .row .cv { width: 30px; height: 30px; } .rs.compact .row .two { gap: 0; line-height: 1.2; }
 .rs.compact .row .ttl { font-size: 14px; line-height: 1.2; } .rs.compact .row .sub, .rs.compact .row .sub .src { font-size: 12px; line-height: 1.2; }
 .rs.compact .row.g-trk:not(.thead) { min-height: 36px; padding-block: 1px; }
-.rs.compact .lib-list .row:not(.thead) { contain-intrinsic-size: auto 40px; }
 
 .rs .rotary { display: flex; justify-content: center; padding: 6px 12px; background: var(--win-2); border-top: 1px solid var(--ink); border-bottom: 1px solid var(--ink); box-shadow: inset 0 1px 3px rgba(0, 0, 0, .3); }
 .rs .tb + .rotary { border-top: 0; } .rs .rot-labels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto repeat(2, minmax(0, 1fr)); align-items: center; gap: 4px; width: 100%; max-width: 460px; }
@@ -260,8 +259,9 @@ body:has(.rs) { background: #14171C; } body:has(.rs.day) { background: #CBC6BC; 
 .rs.day .lib-open:focus-visible::after { box-shadow: inset 0 0 0 5px var(--focus-edge); } .rs .row:has(> .lib-open) { position: relative; }
 .rs .row > :is(.key, .lib-ck), .rs .row > [role="cell"] > .has-tip { position: relative; z-index: 1; }
 .rs .lib-list { container-type: inline-size; flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
-.rs .lib-list .row:not(.thead) { content-visibility: auto; contain-intrinsic-size: auto 58px; }
-.rs .list-phone .row { content-visibility: auto; contain-intrinsic-size: auto 88px; }
+/* Intrinsic size excludes padding and borders. Phone rows already reserve their full height with min-height. */
+.rs .lib-list .row:not(.thead) { content-visibility: auto; contain-intrinsic-block-size: auto var(--cv); }
+.rs .list-phone .row { content-visibility: auto; }
 .rs .g-lib { grid-template-columns: var(--cv) minmax(0, 1.5fr) minmax(0, 1fr) 46px 52px 132px 104px 12px; }
 .rs .g-lib.pick { grid-template-columns: 22px var(--cv) minmax(0, 1.5fr) minmax(0, 1fr) 46px 52px 132px 104px 12px; }
 .rs .g-lib.no-src { grid-template-columns: var(--cv) minmax(0, 1.5fr) minmax(0, 1fr) 46px 52px 132px 12px; }

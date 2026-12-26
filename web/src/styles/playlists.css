@@ -1,7 +1,7 @@
 /* Separate scrolling windows keep save controls reachable while a group grows. */
 .rs .pl-main { display: flex; flex: 1; min-height: 0; gap: 16px; padding: 20px var(--gutter); width: 100%; max-width: 1440px; margin-inline: auto; overflow-wrap: anywhere; }
 .rs .pl-main > .win { flex: 1; min-height: 0; } .rs .pl-main > .pl-list { overflow: auto; } .rs .pl-open .pl-list { flex: 0 0 clamp(255px, 28%, 390px); }
-.rs .pl-editor .tb { gap: 8px; } .rs .pl-editor .tb .stripes { min-width: 0; } .rs .pl-editor .pl-back { display: none; }
+.rs .pl-editor .tb { gap: 8px; } .rs .pl-main .tb .stripes { min-width: 0; } .rs .pl-editor .pl-back { display: none; }
 .rs .pl-tools, .rs .pl-body, .rs .pl-group, .rs .pl-form, .rs .pl-meta, .rs .pl-child { min-width: 0; display: grid; align-content: start; gap: 12px; grid-template-columns: minmax(0, 1fr); }
 .rs .pl-tools, .rs .pl-body { padding: 14px; }
 .rs .pl-files, .rs .pl-body { flex: 1; overflow: auto; min-height: 0; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }

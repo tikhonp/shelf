@@ -159,6 +159,28 @@ test('no match says what was searched, and Clear brings the list back', async ()
   w.unmount()
 })
 
+test.each(['desktop', 'phone'])('the %s Library keeps the album search and scroll position across a visit to Playlists', async layout => {
+  const { w, router } = await (layout === 'phone' ? phoneAt : at)('/library?q=blue%20joni', {
+    '/api/library/albums': { albums: Array.from({ length: 24 }, (_, i) => row({ id: i + 1 })), total: 24 },
+    '/api/library/playlists': { files: [], total: 0, folder: 'playlists', writable: true, fields: [], sorts: [] },
+  })
+  const albumList = () => w.get<HTMLElement>('[aria-label="Albums"]').element
+  albumList().scrollTop = 370
+  const link = w.get(`${layout === 'phone' ? '.search-bar' : '.tb'} a[href="/library/playlists"]`)
+  expect(link.text()).toBe('Playlists')
+  await link.trigger('click')
+  await vi.waitFor(() => expect(w.get('#playlist-title').text()).toBe('Playlists'))
+  const albums = w.get('.pl-list .tb a')
+  expect(albums.text()).toBe('Albums')
+  await albums.trigger('click')
+  await flushPromises()
+  expect(router.currentRoute.value.query.q).toBe('blue joni')
+  expect(w.get('#lib-t').text()).toBe('Library')
+  expect(w.get<HTMLInputElement>('input[type=search]').element.value).toBe('blue joni')
+  expect(albumList().scrollTop).toBe(370)
+  w.unmount()
+})
+
 test('an address with ?q= fills the search and asks for it', async () => {
   const { w, router, calls } = await at('/library?q=blue%20joni')
   expect((w.find('input[type=search]').element as HTMLInputElement).value).toBe('blue joni')

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import type { LibraryAlbum } from '../api/types'
 import { usePhone, usePopup } from '../lib/async'
 import { albumCoverUrl } from '../lib/covers'
@@ -12,7 +12,6 @@ import { isGuide, issueName, releaseTypeName } from '../lib/tags'
 import { useBulk } from '../stores/bulk'
 import { useDownloads } from '../stores/downloads'
 import { useLibrary, type LibrarySort } from '../stores/library'
-import LibraryTabs from './LibraryTabs.vue'
 import Cover from './Cover.vue'
 import Icon from './Icon.vue'
 import Rotary from './Rotary.vue'
@@ -128,16 +127,18 @@ onBeforeUnmount(() => {
 <template>
   <section ref="root" class="win" aria-labelledby="lib-t">
     <div class="tb">
-      <h1 id="lib-t">Library</h1><span class="stripes"></span>
+      <h1 id="lib-t">Library</h1>
+      <RouterLink v-if="!phone" class="wbtn txt" to="/library/playlists">Playlists</RouterLink>
+      <span class="stripes"></span>
       <span v-if="library.index?.indexing" class="led run blink" title="Indexing"></span>
       <button v-if="phone" type="button" class="wbtn txt srcbtn" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell name">{{ filterName }}</span><Icon name="chevron" class="chev" /></button>
       <slot name="caps" />
     </div>
-    <LibraryTabs />
     <div class="top pad">
       <SearchField ref="searchEl" :model-value="library.query" label="Search the library" :placeholder="phone ? 'Album or artist' : 'Search'" @update:model-value="library.search($event)" @submit="submitSearch" @clear="clearSearch">
         <template #after>
-          <button v-if="!phone" type="button" class="key srcbtn tall" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell">{{ filterName }}</span><Icon name="chevron" /></button>
+          <RouterLink v-if="phone" class="key tall playlists" to="/library/playlists">Playlists</RouterLink>
+          <button v-else type="button" class="key srcbtn tall" :aria-expanded="menu" aria-haspopup="menu" :aria-label="`Filter: ${filterName}`" @click="menu = !menu"><span class="ell">{{ filterName }}</span><Icon name="chevron" /></button>
         </template>
       </SearchField>
       <div v-if="menu" ref="pop" class="pop filter-pop" role="menu" aria-label="Filter">
@@ -189,15 +190,35 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.rs .list { container: albums / inline-size; }
+.rs .top .playlists { padding-inline: 10px; }
 .rs .top { position: relative; } .rs .top .srcbtn { max-width: 170px; }
 .rs .filter-pop { top: 66px; left: 14px; right: 14px; max-height: min(520px, calc(100dvh - 180px)); overflow-y: auto; scrollbar-width: thin; }
 .rs .top-h { border-top: 0; } .rs .pick-all { display: inline-flex; align-items: center; gap: 8px; min-height: 30px; cursor: pointer; }
 .rs .tb .srcbtn { flex: 0 1 auto; min-width: 0; }
 .rs .name { max-width: 190px; }
 .rs .state { flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px; border-top: 1px solid var(--ink); }
-.rs .list-phone { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+/* Browser anchoring can move the restored scroll position as offscreen rows render. */
+.rs .list-phone { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-width: none; }
 .rs .lib-prow .two { gap: 3px; } .rs .lib-prow .q { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .rs .more { padding: 12px; } .rs .list-phone .more { width: calc(100% - 24px); margin: 12px; padding: 0; }
+@container albums (max-width: 540px) {
+  .rs .tb::before, .rs .tb::after { display: none; }
+  .rs .tb { gap: 8px; } .rs .tb .stripes { min-width: 0; }
+  .rs .tb :deep(.wbtn.txt) { padding-inline: 6px; }
+  .rs .tb :deep(.wbtn)::after { inset: -6px -3px; }
+}
+@container albums (max-width: 450px) {
+  .rs #lib-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@container albums (max-width: 365px) {
+  .rs .tb { padding-inline: 6px; gap: 6px; } .rs .tb > a { margin-right: auto; }
+  .rs .tb .stripes, .rs .top :deep(.slash) { display: none; }
+  .rs .tb :deep(.wbtn.txt) { padding-inline: 3px; letter-spacing: normal; }
+  .rs .top :deep(.field:has(button) > svg) { display: none; }
+  .rs .top :deep(.field) { gap: 2px; padding-inline: 8px 2px; }
+  .rs .top .srcbtn { max-width: 50%; padding-inline: 8px; gap: 4px; }
+}
 @media (max-width: 719px) { .rs .filter-pop { top: 6px; left: 8px; right: 8px; max-height: calc(100dvh - 180px); } }
 @media (max-width: 480px) { .rs .has-inbox .tb { gap: 6px; } .rs .has-inbox .tb .stripes { display: none; } .rs .has-inbox .tb #lib-t { margin-right: auto; } .rs .has-inbox .tb .srcbtn { gap: 5px; padding: 0 7px; } }
 @media (max-width: 360px) { .rs .tb { gap: 6px; } .rs .tb .stripes { display: none; } .rs .tb #lib-t { margin-right: auto; } .rs .tb .srcbtn { gap: 5px; padding: 0 7px; } }

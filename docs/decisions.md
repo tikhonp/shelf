@@ -97,6 +97,7 @@ The [design guide](ui/design/README.md) covers themes, layout, controls and noti
 | Notices and table density are per-browser settings on Status. Notices default to Failures. | A failure needs a person, and phone and desktop may want different levels. |
 | The fake source's covers are data URLs. | Any other host breaks the CSP. |
 | Library opens at `/` and for unknown paths. | Library works in every configuration. |
+| Library shows one button for the other list, Playlists or Albums. | Both lists gain a row of space. The desktop title bar leaves Search at full width, and the phone search row leaves room for the filter and Inbox above it. |
 | Album lists and search results load the next page on scroll. Load more remains available when automatic paging stalls or the browser lacks `IntersectionObserver`. | After a failure the user can retry without repeated requests on scroll. |
 | Desktop panels scroll under a fixed menu. Pages share keyboard shortcuts, Help and common field controls. | Users can navigate long lists without losing the menu or the current selection. |
 

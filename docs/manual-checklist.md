@@ -21,6 +21,7 @@ Start with `SHELF_DOWNLOADS_ENABLED=false`. Check that Search and Downloads are 
 4. Disable the Navidrome connection and save. Check the manual scan message. Simulate a failed scan request and a file conflict. Choose **Retry scan**. Check for "Requesting scan…" and verify that the file and conflicting draft stay intact.
 5. Check Day and Night on a narrow desktop and at 320 and 390 px with downloads and Inbox enabled. Check list scroll, selections, focus, group navigation, the phone dock, Save, confirmation dialogs and keyboard help. Save a file with a 240-character name. Return to the list and check that you can open a file while the save notice is visible.
 6. With a failed scan request, return to the list in landscape at 667 by 375 and 844 by 390 pixels. Scroll to the bottom. Check that you can read the message and choose **Retry scan**.
+7. Scroll several screens down the album list until the first visible album is partly cut off. Open **Playlists** and return with **Albums**. Repeat with the browser's Back button. The same album should stay in the same position on a phone and at both desktop row densities.
 
 ## Downloads
 

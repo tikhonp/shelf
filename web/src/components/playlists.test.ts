@@ -2,10 +2,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createMemoryHistory, RouterView } from 'vue-router'
 import { setAuthHandling } from '../api/client'
 import { keyColumns, keyPageForRoute } from '../lib/keys'
-import PlaylistsPage from '../pages/PlaylistsPage.vue'
 import { createAppRouter } from '../router'
 import { endpoint, usePlaylists, type Draft, type Field, type Playlist } from '../stores/playlists'
 import { Reply, stubApi } from '../testing/api'
@@ -22,13 +21,12 @@ const press = (key: string, opts: KeyboardEventInit = {}) => { const e = new Key
 const err409 = (reason: string, error = 'Changed') => new Reply(409, { reason, error })
 const err422 = (error: string, errors?: { node_id?: string; field?: string; message: string }[]) => new Reply(422, { error, ...(errors ? { errors } : {}) })
 const setPhone = (w = 390) => vi.stubGlobal('matchMedia', (q: string) => ({ matches: q.includes('max-width') && w <= Number(q.match(/\d+/)?.[0]), addEventListener() {}, removeEventListener() {} }))
-const plRoutes = [['', 'playlists'], ['/new', 'playlist-new'], ['/:id', 'playlist']].map(([p, name]) => ({ path: '/library/playlists' + p, name, component: PlaylistsPage }))
 beforeEach(() => { setActivePinia(createPinia()); setAuthHandling(() => {}, () => false) })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 async function open(path: string, routes: Record<string, unknown> = {}) {
   const calls = stubApi({ [endpoint]: page, [endpoint + '/one']: file(), [endpoint + '/preview']: { text: 'preview' }, '/api/library/genres': { genres: [], ready: true }, ...routes })
-  const router = createRouter({ history: createMemoryHistory(), routes: plRoutes })
+  const router = createAppRouter(createMemoryHistory())
   await router.push('/library/playlists' + path)
   const w = mount(RouterView, { attachTo: document.body, global: { plugins: [router] } })
   await flushPromises()
@@ -185,13 +183,17 @@ test('import previews preserve local bytes, start private and export exact read-
   } finally { objectURL.mockRestore(); click.mockRestore(); store.leave() }
 })
 
-test('list navigation, search state, LibraryTabs, empty/error states and pagination refresh', async () => {
+test('list navigation, search state, empty/error states and pagination refresh', async () => {
   const { w, store, router, click, set, txt } = await open('')
-  expect(w.findAll('[aria-label="Library view"] button').map(b => [b.text(), b.attributes('aria-pressed')])).toEqual([['Albums', 'false'], ['Playlists', 'true']])
+  expect(w.get('.pl-list .tb a').attributes('href')).toBe('/library')
   await w.get('input[type=search]').trigger('keydown', { key: 'ArrowDown' }); expect(store.cursor).toBe(-1)
   press('ArrowDown'); expect(store.cursor).toBe(0)
   await set('[aria-label="Search playlists"]', 'Folk'); await click('.pl-tools .sun', true)
   expect([router.currentRoute.value.name, store.draft!.public]).toEqual(['playlist-new', false])
+  await click('.pl-list .tb a', true)
+  expect(txt('[role=alertdialog]')).toContain('Keep editing')
+  await click('.ask-keys button', true)
+  expect(router.currentRoute.value.name).toBe('playlist-new')
   const back = router.push('/library/playlists'); await flushPromises(); await w.findAll('.ask-keys .key')[1]!.trigger('click'); await back; expect(store.query).toBe('Folk')
   stubApi({ [endpoint]: { ...page, files: [], total: 0 } })
   for (const [q, msg] of [['', 'No playlists here yet'], ['unknown', 'No matching playlists']] as const) {
